@@ -6,10 +6,8 @@ import { IconArrowUp } from "central-icons/IconArrowUp";
 import { IconCheckmark2Small } from "central-icons/IconCheckmark2Small";
 import { IconChevronDownSmall } from "central-icons/IconChevronDownSmall";
 import { IconCrossSmall } from "central-icons/IconCrossSmall";
-import { IconFileText } from "central-icons/IconFileText";
 import { IconMicrophone } from "central-icons/IconMicrophone";
 import { IconNoteText } from "central-icons/IconNoteText";
-import { IconPlusMedium } from "central-icons/IconPlusMedium";
 import { IconShieldCheck } from "central-icons/IconShieldCheck";
 import { IconShieldCrossed } from "central-icons/IconShieldCrossed";
 import { IconStop } from "central-icons/IconStop";
@@ -135,6 +133,10 @@ import {
 } from "./agent-workspace-config";
 import { ComposerEditor, type ComposerEditorHandle } from "./composer/ComposerEditor";
 import { AgentAttachmentTile } from "./composer/AgentAttachmentTile";
+import {
+  AgentComposerAttachButton,
+  AgentComposerAttachFiles,
+} from "./composer/AgentComposerAttachmentControls";
 import { agentComposerClearance } from "./composer/layout";
 import {
   ComposerModelPicker,
@@ -3493,19 +3495,12 @@ function AgentComposer({
           }}
         />
         <div className="agent-composer-toolbar">
-          <button
-            type="button"
-            ref={attachTriggerRef}
-            className="agent-composer-attach"
-            aria-label="Add files or notes"
-            title="Add"
-            aria-haspopup="menu"
-            aria-expanded={attachOpen}
-            data-open={attachOpen || undefined}
+          <AgentComposerAttachButton
+            buttonRef={attachTriggerRef}
+            label="Add files or notes"
+            open={attachOpen}
             onClick={() => setAttachOpen((open) => !open)}
-          >
-            <IconPlusMedium size={18} />
-          </button>
+          />
           {hero ? (
             <button
               ref={safetyTriggerRef}
@@ -3619,19 +3614,12 @@ function AgentComposer({
           role="menu"
           aria-label="Add files or notes"
         >
-          <button
-            type="button"
-            role="menuitem"
+          <AgentComposerAttachFiles
             onClick={() => {
               setAttachOpen(false);
               void onPickAttachments();
             }}
-          >
-            <span className="agent-attach-menu-icon">
-              <IconFileText size={16} aria-hidden />
-            </span>
-            <span className="agent-attach-menu-label">Attach files</span>
-          </button>
+          />
           <button
             type="button"
             role="menuitem"

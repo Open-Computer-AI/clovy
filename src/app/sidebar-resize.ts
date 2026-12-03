@@ -10,24 +10,35 @@ type SidebarResizeConfig = {
   onStart: () => void;
   onEnd: (width: number) => void;
   commit?: (fn: () => void) => void;
+  projectWidth?: (deltaX: number) => number;
 };
 
 export function handleSidebarResizeStart(
   event: ReactPointerEvent<HTMLDivElement>,
   currentWidth: number,
-  { collapseWidth, minWidth, maxWidth, onStart, onEnd, commit = flushSync }: SidebarResizeConfig,
+  {
+    collapseWidth,
+    minWidth,
+    maxWidth,
+    onStart,
+    onEnd,
+    commit = flushSync,
+    projectWidth,
+  }: SidebarResizeConfig,
 ) {
   if (event.button !== 0) return;
   event.preventDefault();
   onStart();
   const handle = event.currentTarget;
   const shell = handle.closest(".app-shell") as HTMLElement | null;
+  const pointer = event.pointerId;
   const startX = event.clientX;
   const startWidth = currentWidth;
   let latestWidth = currentWidth;
   let collapsed = currentWidth === 0;
   let opening = false;
   let snapTweening = false;
+  let finished = false;
 
   function setPreview(preview: SidebarResizePreview) {
     shell?.setAttribute("data-sidebar-preview", preview);
@@ -83,7 +94,9 @@ export function handleSidebarResizeStart(
   }
 
   function onPointerMove(moveEvent: PointerEvent) {
-    const rawWidth = startWidth + moveEvent.clientX - startX;
+    if (moveEvent.pointerId !== pointer) return;
+    const deltaX = moveEvent.clientX - startX;
+    const rawWidth = projectWidth?.(deltaX) ?? startWidth + deltaX;
 
     if (rawWidth <= collapseWidth) {
       // Below the threshold: collapse to 0. Only kick the smooth transition on
@@ -121,19 +134,30 @@ export function handleSidebarResizeStart(
     }
   }
 
-  function onPointerUp() {
+  function finish(width: number, shouldCommit = true) {
+    if (finished) return;
+    finished = true;
     window.removeEventListener("pointermove", onPointerMove);
-    window.removeEventListener("pointerup", onPointerUp);
+    window.removeEventListener("pointerup", onPointerEnd);
+    window.removeEventListener("pointercancel", onPointerEnd);
     shell?.removeEventListener("transitionend", onSnapTweenEnd);
     // Hand control back to React-driven styling. Drop the inline snap transition
     // and commit synchronously so the collapsed/expanded state (which pins
     // --sidebar-w-current to its final value) lands in the DOM in the same
     // frame, then drop the transient preview attribute.
     shell?.style.removeProperty("transition");
-    commit(() => onEnd(latestWidth));
+    if (width !== latestWidth) applyWidth(width);
+    if (shouldCommit) commit(() => onEnd(width));
     shell?.removeAttribute("data-sidebar-preview");
   }
 
+  function onPointerEnd(endEvent: PointerEvent) {
+    if (endEvent.pointerId !== pointer) return;
+    finish(endEvent.type === "pointercancel" ? startWidth : latestWidth);
+  }
+
   window.addEventListener("pointermove", onPointerMove);
-  window.addEventListener("pointerup", onPointerUp, { once: true });
+  window.addEventListener("pointerup", onPointerEnd);
+  window.addEventListener("pointercancel", onPointerEnd);
+  return () => finish(startWidth, false);
 }

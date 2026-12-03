@@ -1,0 +1,8 @@
+{
+  "identifier": "dot-login",
+  "description": "Pass the completed ChatGPT sign-in to the local Dot bridge.",
+  "windows": ["dot-login"],
+  "local": false,
+  "remote": { "urls": ["https://chatgpt.com/*"] },
+  "permissions": ["allow-finish-dot-login"]
+}

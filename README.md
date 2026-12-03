@@ -1,3 +1,5 @@
+> **Mossline desktop fork.** See [the Mossline plan and local run instructions](MOSSLINE.md). The upstream Clovy documentation below is retained for reference.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="public/clovy-wordmark.svg">

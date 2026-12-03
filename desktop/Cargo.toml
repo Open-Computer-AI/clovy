@@ -1,0 +1,11 @@
+[package]
+name = "mossline-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Mossline local inbox"
+
+[build-dependencies]
+tauri-build = "=2.6.3"
+
+[dependencies]
+tauri = "=2.11.3"

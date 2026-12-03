@@ -16,6 +16,10 @@ export default defineConfig({
     // Falls back to 1421 for a bare `pnpm dev`.
     port: Number.parseInt(process.env.VITE_PORT ?? "", 10) || 1421,
     strictPort: true,
+    proxy: {
+      "/api": { target: "http://127.0.0.1:4391", changeOrigin: true },
+      "/connect": { target: "http://127.0.0.1:4391", changeOrigin: true },
+    },
     // Vite's file watcher must not descend into the Rust build-output dirs.
     // On Windows, cargo locks `.exe`/pdb files in `target/` while linking, and
     // `fs.watch` throws EBUSY on locked files. An unhandled watcher error
@@ -33,9 +37,6 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: fileURLToPath(new URL("./index.html", import.meta.url)),
-        hud: fileURLToPath(new URL("./hud.html", import.meta.url)),
-        "agent-hud": fileURLToPath(new URL("./agent-hud.html", import.meta.url)),
-        "meeting-hud": fileURLToPath(new URL("./meeting-hud.html", import.meta.url)),
       },
       output: {
         manualChunks(id) {

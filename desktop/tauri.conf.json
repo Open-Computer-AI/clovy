@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Clovy",
+  "version": "0.1.0",
+  "identifier": "app.mossline.inbox",
+  "build": {
+    "devUrl": "http://127.0.0.1:1421"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Clovy",
+        "width": 1180,
+        "height": 780,
+        "minWidth": 520,
+        "minHeight": 460,
+        "resizable": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws://127.0.0.1:1421; frame-src http://localhost:4391; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws://127.0.0.1:1421; frame-src http://localhost:4391; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.png"] }
+}

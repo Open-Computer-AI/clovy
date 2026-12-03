@@ -1,0 +1,264 @@
+import type { AgentChatToolPart } from "../lib/agent-chat-runtime";
+
+export const agents = {
+  instinct: { name: "Instinct", channel: "iMessage", delay: 3600 },
+  fo: { name: "Fo", channel: "iMessage", delay: 14800 },
+  boardy: { name: "Boardy", channel: "iMessage", delay: 4200 },
+  dot: { name: "Dot", channel: "ChatGPT", delay: 4000 },
+  grok: { name: "Grok Bot", channel: "Nuncio", delay: 4500 },
+} as const;
+export type BuiltinAgentId = keyof typeof agents;
+export type DotAgentId = "dot" | `dot-${string}`;
+export type AgentId = BuiltinAgentId | DotAgentId | `grok-${string}`;
+export const agentIds = Object.keys(agents) as BuiltinAgentId[];
+export type GrokBot = { id: "grok" | `grok-${string}`; name: string };
+export type DotProfile = {
+  name?: string;
+  avatar?: string;
+  activityKey?: string;
+  accountLabel?: string;
+};
+
+export function isBuiltinAgent(id: AgentId): id is BuiltinAgentId {
+  return Object.hasOwn(agents, id);
+}
+
+export function isGrok(id: AgentId) {
+  return id === "grok" || id.startsWith("grok-");
+}
+
+export function isDot(id: AgentId): id is DotAgentId {
+  return id === "dot" || id.startsWith("dot-");
+}
+
+export function agentInfo(id: AgentId, bots: GrokBot[], dot?: DotProfile) {
+  if (isDot(id)) {
+    const name = dot?.name || "Dot";
+    return { ...agents.dot, name: dot?.accountLabel ? `${name} · ${dot.accountLabel}` : name };
+  }
+  const bot = bots.find((candidate) => candidate.id === id);
+  if (bot) return { ...agents.grok, name: bot.name };
+  return isBuiltinAgent(id) ? agents[id] : agents.grok;
+}
+
+export const providers = {
+  imessage: {
+    label: "iMessage",
+    agents: ["instinct", "fo", "boardy"],
+    hint: "Choose the conversations you already use in Messages.",
+  },
+  dot: {
+    label: "ChatGPT Dot",
+    agents: ["dot"],
+    hint: "Use the ChatGPT account that owns your primary Dot.",
+  },
+  grok: {
+    label: "Grok Bot",
+    agents: ["grok"],
+    hint: "Reuse your existing Nuncio sign-in on this Mac.",
+  },
+} as const;
+export type Provider = keyof typeof providers;
+
+export type Message = {
+  id: string;
+  clientNonce?: string;
+  text: string;
+  displayText?: string;
+  self: boolean;
+  timestamp?: string | null;
+  attachment?: boolean;
+  attachmentName?: string;
+};
+export type Entry =
+  | Message
+  | { id: string; activities: AgentChatToolPart[] }
+  | { id: string; approval: string };
+export type Connection = {
+  label: string;
+  ready: boolean;
+  detail?: string;
+  canLink?: boolean;
+  feed?: boolean;
+  older?: boolean;
+  archiveKey?: string;
+  dotProfile?: DotProfile;
+  dotComputer?: boolean;
+  dotLive?: boolean;
+  attachmentLimit?: number;
+};
+export type Connections = Partial<Record<AgentId, Connection>>;
+export function dotIds(connections: Connections) {
+  const ids = Object.keys(connections)
+    .filter((id): id is DotAgentId => id.startsWith("dot-"))
+    .sort();
+  return ["dot" as const, ...ids];
+}
+export type GrokProfile = { shape?: string; color?: string };
+export type GrokActivity = "idle" | "working" | "waiting";
+export type GrokPresentation = { profile?: GrokProfile; activity?: GrokActivity | null };
+export type GrokUpdate = {
+  revision: number;
+  reset?: boolean;
+  bots?: Partial<Record<AgentId, GrokPresentation & { messages?: Message[] }>>;
+};
+export type ConversationSync = {
+  messages?: Message[];
+  error?: string;
+};
+export type InboxSync = Partial<Record<AgentId, ConversationSync>>;
+export const syncLabels = {
+  checking: "Checking connection…",
+  setup: "Needs setup",
+  syncing: "Syncing history…",
+  paused: "Sync paused",
+  ready: "Up to date",
+} as const;
+export type SyncPhase = keyof typeof syncLabels;
+
+export function conversationPhase(
+  connection?: Connection,
+  sync?: ConversationSync,
+  serviceError?: string,
+): SyncPhase {
+  if (serviceError) return "paused";
+  if (!connection || ["Checking", "Starting", "Waiting for Dot"].includes(connection.label)) {
+    return "checking";
+  }
+  if (!connection.ready) return "setup";
+  if (sync?.error) return "paused";
+  return sync?.messages ? "ready" : "syncing";
+}
+
+export type Mode = "sample" | "live";
+export type Pending = {
+  id: string;
+  state: "sending" | "accepted" | "queued";
+  since: number;
+  known?: Set<string>;
+};
+export type Appearance = "system" | "light" | "dark";
+
+const entries = (id: AgentId, lines: [boolean, string][]) =>
+  lines.map(
+    ([self, text], index): Message => ({
+      id: `${id}-${index}`,
+      self,
+      text,
+      timestamp: new Date(Date.now() - (17 - index * 2) * 60000).toISOString(),
+    }),
+  );
+
+function action(index: number, name: string, text: string): AgentChatToolPart {
+  return { id: `dot-action-${index}`, name, text, status: "complete", type: "tool" };
+}
+
+export const sampleThreads: Record<BuiltinAgentId, Entry[]> = {
+  instinct: entries("instinct", [
+    [true, "Can you help me get tomorrow into a shape I can actually follow?"],
+    [
+      false,
+      "Start with the proposal review. Send the scope note right after, and leave a short block for the handoff. The research notes can wait until Friday.",
+    ],
+    [true, "Perfect. Could you make that a checklist?"],
+    [
+      false,
+      "• Review the proposal before 10\n• Send the scope note after the review\n• Keep 30 minutes open for the handoff",
+    ],
+  ]),
+  fo: entries("fo", [
+    [true, "Help me follow up after yesterday’s meeting. Two lines, friendly."],
+    [
+      false,
+      "Really enjoyed talking yesterday. I’ll send a cleaner version of the scope tomorrow so we can pick it up from there.",
+    ],
+  ]),
+  boardy: entries("boardy", [
+    [true, "What should I include when I ask for an intro?"],
+    [false, "Give me the kind of person you want to meet and one clear reason to connect."],
+  ]),
+  dot: (() => {
+    const [request, reply] = entries("dot", [
+      [true, "Pull my notes together for tomorrow’s review."],
+      [
+        false,
+        "Start with the scope decision, then confirm who owns the pilot and what date works. I put the open questions under the agenda.",
+      ],
+    ]);
+    return [
+      request,
+      {
+        id: "dot-fixture-activities",
+        activities: [
+          action(
+            1,
+            "Read review notes",
+            "Collected the decisions and open questions from the sample notes.",
+          ),
+          action(2, "Group decisions", "Sorted decisions by owner."),
+          action(3, "Draft agenda", "Put the scope decision first."),
+          action(4, "Check open questions", "One question still needs a date."),
+        ],
+      },
+      reply,
+    ];
+  })(),
+  grok: [
+    ...entries("grok", [
+      [true, "Give me the short version of launch prep."],
+      [false, "The checklist is ready. The release note is drafted. The demo needs one last pass."],
+    ]),
+    { id: "grok-preview-approval", approval: "Review the draft before the agent shares it." },
+  ],
+};
+
+export const sampleReplies: Record<BuiltinAgentId, string> = {
+  instinct:
+    "Keep the first block for the proposal and put the handoff straight after lunch. That leaves the rest of the day flexible.",
+  fo: "I’d send: “Really enjoyed the conversation. I’ll send the revised scope tomorrow, and we can take it from there once you’ve had a look.”",
+  boardy:
+    "A sentence about what you’re working on and why you want to meet them is enough to get started.",
+  dot: "Keep the review to three points: what we decided, what needs an owner, and what we can test this week.",
+  grok: "The draft is ready for review. Open the checklist first and confirm the demo before sharing it.",
+};
+
+export function localValue<T>(key: string, fallback: T): T {
+  try {
+    const value = localStorage.getItem(`mossline:${key}`);
+    return value === null ? fallback : (JSON.parse(value) as T);
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveValue<T>(key: string, value: T) {
+  try {
+    localStorage.setItem(`mossline:${key}`, JSON.stringify(value));
+  } catch {
+    /* Preferences are optional. */
+  }
+}
+
+export function matchesAgent(
+  id: AgentId,
+  query: string,
+  thread: Entry[],
+  bots: GrokBot[] = [],
+  dot?: DotProfile,
+) {
+  const needle = query.trim().toLowerCase();
+  const { name, channel } = agentInfo(id, bots, dot);
+  return (
+    !needle ||
+    `${name} ${channel}`.toLowerCase().includes(needle) ||
+    thread.some((item) => "text" in item && item.text.toLowerCase().includes(needle))
+  );
+}
+
+export function waitMotion(id: string, elapsed: number) {
+  if (elapsed < 700) return undefined;
+  if (elapsed >= 35000) return "breathing";
+  const variants = ["working", "solving", "breathing"];
+  const seed = Array.from(id).reduce((value, char) => (value * 31 + char.charCodeAt(0)) >>> 0, 0);
+  return variants[((seed % variants.length) + (elapsed >= 12000 ? 1 : 0)) % variants.length];
+}

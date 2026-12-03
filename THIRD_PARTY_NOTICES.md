@@ -18,3 +18,20 @@ writes an index at
 The pinned Hermes Agent tarball currently includes additional license or notice
 files for bundled plugins and skills. Preserve those files when redistributing
 the bundled runtime.
+
+## Mossline Thinking Orbs
+
+The original `engine.es.js` and its runtime chunk come from the published
+`thinking-orbs@0.3.2` package by Jakub Antalik. The MIT license is in
+`src/mossline/orbs/LICENSE`.
+
+## Agent icons
+
+The agent icons in `public/agent-icons/` identify their respective services.
+The artwork belongs to its respective rights holders. Mossline uses resized
+copies of the following published artwork.
+
+- [Instinct touch icon](https://instinct.com/apple-touch-icon.png)
+- [Fo by Wajo Google Play icon](https://play.google.com/store/apps/details?id=ai.wajo.mobile)
+- [OpenAI Dots product artwork](https://chatgpt.com/features/dots/)
+- [Grok Bot App Store icon](https://apps.apple.com/us/app/grok-bot/id6794501026)

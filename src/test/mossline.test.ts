@@ -1,0 +1,990 @@
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { createElement } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Mossline } from "../mossline/App";
+import { matchesAgent, sampleThreads, waitMotion } from "../mossline/model";
+
+beforeEach(() => {
+  localStorage.clear();
+  localStorage.setItem("mossline:mode", '"sample"');
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  vi.stubGlobal("matchMedia", () => ({
+    matches: false,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe("Mossline", () => {
+  it("opens Instinct with Boardy and the existing agents in the sidebar", () => {
+    render(createElement(Mossline));
+    expect(screen.getByRole("region", { name: "Instinct conversation" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Home" })).toBeNull();
+    expect(screen.queryByText("Conversations")).toBeNull();
+    expect(screen.getByRole("img", { name: "Clovy" })).toBeVisible();
+    const inbox = screen.getByRole("navigation", { name: "Inbox" });
+    for (const name of ["Instinct", "Fo", "Boardy", "Dot", "Grok Bot"]) {
+      expect(inbox.textContent).toContain(name);
+    }
+    expect(Array.from(inbox.querySelectorAll("img"), (icon) => icon.getAttribute("src"))).toEqual(
+      ["instinct", "instinct", "fo", "boardy", "dot", "grok"].map((id) => `/agent-icons/${id}.png`),
+    );
+    expect(screen.getByRole("textbox", { name: "Message Instinct" })).toBeVisible();
+  });
+
+  it("opens a Slack thread with the existing chat renderer and a thread-specific composer", () => {
+    render(createElement(Mossline));
+    fireEvent.click(screen.getByRole("button", { name: "Instinct · Slack" }));
+    const threads = screen.getByRole("navigation", { name: "Slack threads" });
+    expect(threads).toBeVisible();
+    fireEvent.click(within(threads).getByRole("button", { name: /voice AI meetup/ }));
+    expect(screen.getByRole("region", { name: "Instinct · Slack conversation" })).toBeVisible();
+    expect(screen.getByText(/offer a short demo on a call flow/)).toBeVisible();
+    expect(screen.getByPlaceholderText("Reply in thread…")).toBeVisible();
+  });
+
+  it("sends from the signed-in Slack composer and shows its confirmed reply live", async () => {
+    localStorage.setItem("mossline:mode", '"live"');
+    vi.useFakeTimers();
+    const root = "1796109100.846839";
+    vi.setSystemTime(new Date(Number(root) * 1000));
+    const native = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("isTauri", true);
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke: native });
+    const parent = { id: root, text: "Plan the pilot", self: true, replies: 2, lastReply: root };
+    const standalone = {
+      id: "1796109099.846839",
+      text: "Standalone update",
+      self: false,
+      replies: 0,
+      lastReply: "1796109099.846839",
+    };
+    const confirmation = { id: "1796109101.846839", text: "Can we use Friday?", self: true };
+    const reply = { id: "1796109102.846839", text: "Friday works.", self: false };
+    const target = {
+      url: "https://example.slack.com/messages/D123/p1796109100846839?thread_ts=1796109100.846839",
+      root,
+      team: "T123",
+      channel: "D123",
+    };
+    let emit = (_: Response) => {};
+    let received = false;
+    const transport = vi.fn(async (path: string) => {
+      if (path === "/api/slack/status") return Response.json({ ready: true, live: true });
+      if (path.startsWith("/api/slack/updates")) {
+        return new Promise<Response>((resolve) => {
+          emit = resolve;
+        });
+      }
+      if (path.startsWith("/api/slack/threads?")) {
+        return Response.json({ threads: [parent, standalone] });
+      }
+      if (path === `/api/slack/threads/${root}/composer`) return Response.json(target);
+      if (path.startsWith(`/api/slack/threads/${root}`)) {
+        return Response.json({ messages: received ? [parent, confirmation, reply] : [parent] });
+      }
+      return Response.json(path === "/api/session" ? { service: "agent-hub" } : { statuses: {} });
+    });
+    vi.stubGlobal("fetch", transport);
+    await act(async () => render(createElement(Mossline)));
+    fireEvent.click(screen.getByRole("button", { name: "Instinct · Slack" }));
+    const threads = within(screen.getByRole("navigation", { name: "Slack threads" }));
+    const filter = threads.getByRole("button", { name: "All messages" });
+    expect(threads.queryByRole("button", { name: "Standalone update" })).toBeNull();
+    fireEvent.click(filter);
+    expect(threads.getByRole("button", { name: "Standalone update" })).toBeVisible();
+    fireEvent.click(filter);
+    expect(threads.queryByRole("button", { name: "Standalone update" })).toBeNull();
+    await act(async () => fireEvent.click(threads.getByRole("button", { name: /Plan the pilot/ })));
+    fireEvent.change(screen.getByPlaceholderText("Reply in thread…"), {
+      target: { value: confirmation.text },
+    });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send message" })));
+    expect(native).toHaveBeenCalledWith(
+      "open_slack_composer",
+      { ...target, text: confirmation.text },
+      undefined,
+    );
+    expect(screen.getByRole("textbox", { name: "Message Instinct on Slack" })).toHaveValue(
+      confirmation.text,
+    );
+    received = true;
+    await act(async () =>
+      emit(
+        Response.json({
+          revision: 1,
+          live: true,
+          events: [{ thread: root, incoming: true, ts: reply.id }],
+        }),
+      ),
+    );
+    await act(async () => vi.advanceTimersByTime(350));
+    expect(screen.getByText(reply.text)).toBeVisible();
+    expect(screen.getAllByText(confirmation.text)).toHaveLength(1);
+    expect(native).toHaveBeenCalledWith("close_slack_composer", {}, undefined);
+  });
+
+  it("shows the original Clovy bubble immediately and renders replies as Markdown in the agent thread", async () => {
+    localStorage.removeItem("mossline:mode");
+    const rows = [{ id: "old", text: "Earlier reply", self: false }];
+    let confirm: ((response: Response) => void) | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, request?: RequestInit) => {
+        if (path === "/api/status") {
+          return Response.json({ statuses: { instinct: { label: "Connected", ready: true } } });
+        }
+        if (path === "/api/messages/instinct") {
+          return request?.method === "POST"
+            ? new Promise<Response>((resolve) => {
+                confirm = resolve;
+              })
+            : Response.json(rows);
+        }
+        return Response.json({});
+      }),
+    );
+    render(createElement(Mossline));
+    const draft = await screen.findByPlaceholderText("Message Instinct…");
+    fireEvent.change(draft, { target: { value: "Quick check" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    const outgoing = await screen.findByText("Quick check", { selector: ".agent-user-turn p" });
+    expect(outgoing.closest(".agent-timeline")).toHaveAttribute("data-home", "true");
+    expect(outgoing.closest(".agent-user-turn")).toHaveAttribute("data-user-run-end", "true");
+    expect(screen.getByRole("region", { name: "Instinct conversation" })).toBeVisible();
+    expect(document.querySelector(".agent-typing-dots")).toBeInTheDocument();
+
+    rows.push({ id: "sent", text: "Quick check", self: true });
+    rows.push({ id: "answer", text: "**Checked**\n\n- One item", self: false });
+    await act(async () => confirm?.(Response.json({ queued: false })));
+    const answer = await screen.findByText("Checked");
+    expect(answer.tagName).toBe("STRONG");
+    expect(answer.closest(".agent-assistant-turn-body")).toBeInTheDocument();
+    expect(screen.getAllByText("Quick check")).toHaveLength(1);
+    expect(screen.getByText("One item").closest("li")).toBeInTheDocument();
+  });
+
+  it.each([
+    "feed first",
+    "receipt first",
+  ])("keeps one clean Grok bubble when the confirmation contains a delivery header (%s)", async (order) => {
+    localStorage.removeItem("mossline:mode");
+    const prompt = "How would you shorten the ad hook?";
+    const tagged = `[Runtime: Codex · Session: codex:fixture · Job: 12345678] ${prompt}`;
+    let publish: (response: Response) => void = () => {};
+    let confirm: (response: Response) => void = () => {};
+    const transport = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/api/session") return Response.json({ service: "agent-hub" });
+      if (path === "/api/status")
+        return Response.json({
+          statuses: { grok: { label: "Connected", ready: true, feed: true } },
+        });
+      if (path.startsWith("/api/grok/updates")) {
+        return new Promise<Response>((resolve) => {
+          publish = resolve;
+        });
+      }
+      if (init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          confirm = resolve;
+        });
+      }
+      return Response.json([]);
+    });
+    vi.stubGlobal("fetch", transport);
+    await act(async () => render(createElement(Mossline)));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Grok Bot" })));
+    await act(async () =>
+      publish(
+        Response.json({
+          revision: 1,
+          bots: { grok: { messages: [] } },
+        }),
+      ),
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "Message Grok Bot" }), {
+      target: { value: prompt },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(screen.getByText(prompt, { selector: ".agent-user-turn p" })).toBeVisible();
+
+    const deliver = () =>
+      publish(
+        Response.json({
+          revision: 2,
+          bots: {
+            grok: {
+              messages: [
+                {
+                  id: "groks-entry-id",
+                  clientNonce: "the-sent-id",
+                  text: tagged,
+                  displayText: prompt,
+                  self: true,
+                },
+                { id: "reply", text: "Who answers your phone at 9 PM?", self: false },
+              ],
+            },
+          },
+        }),
+      );
+    const acknowledge = () =>
+      confirm(Response.json({ queued: false, sentMessageId: "the-sent-id" }));
+    if (order === "feed first") {
+      await act(async () => deliver());
+      await act(async () => acknowledge());
+    } else {
+      await act(async () => acknowledge());
+      await act(async () => deliver());
+    }
+    const conversation = screen.getByRole("region", { name: "Grok Bot conversation" });
+    expect(conversation.querySelectorAll(".agent-user-turn")).toHaveLength(1);
+    expect(within(conversation).getByText(prompt)).toBeVisible();
+    expect(within(conversation).queryByText(tagged)).toBeNull();
+    expect(within(conversation).getByText("Who answers your phone at 9 PM?")).toBeVisible();
+    expect(conversation.querySelector(".agent-typing-dots")).toBeNull();
+    expect(transport.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
+  it("opens each linked Dot by its own route even when both have the same name", async () => {
+    localStorage.removeItem("mossline:mode");
+    const second = `dot-${"a".repeat(24)}`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/status") {
+          return Response.json({
+            statuses: {
+              dot: { label: "Connected", ready: true, dotProfile: { name: "Studio" } },
+              [second]: {
+                label: "Connected",
+                ready: true,
+                dotProfile: { name: "Studio", accountLabel: "Account 2" },
+              },
+            },
+          });
+        }
+        if (path === "/api/messages/dot" || path === `/api/messages/${second}`) {
+          const text = path.endsWith(second) ? "Secondary Dot only" : "Primary Dot only";
+          return Response.json([{ id: path, text, self: false }]);
+        }
+        return Response.json({});
+      }),
+    );
+    render(createElement(Mossline));
+    const sidebar = screen.getByRole("navigation", { name: "Inbox" });
+    const secondButton = await screen.findAllByRole("button", { name: "Studio · Account 2" });
+    const inSidebar = secondButton.find((button) => sidebar.contains(button));
+    if (!inSidebar) throw new Error("The second Dot is missing from the sidebar");
+    fireEvent.click(inSidebar);
+    expect(await screen.findByText("Secondary Dot only")).toBeVisible();
+    expect(screen.queryByText("Primary Dot only")).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Message Studio · Account 2" })).toBeVisible();
+  });
+
+  it("uses the linked Dot profile for navigation, search, and the thread", async () => {
+    localStorage.removeItem("mossline:mode");
+    const avatar = `/api/dot/avatar/${"a".repeat(64)}`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/status") {
+          return Response.json({
+            statuses: {
+              dot: { label: "Connected", ready: true, dotProfile: { name: "Studio Dot", avatar } },
+            },
+            beeper: "",
+          });
+        }
+        if (path === "/api/messages/dot") return Response.json([]);
+        return Response.json({ service: "agent-hub" });
+      }),
+    );
+    render(createElement(Mossline));
+    const shortcut = await screen.findByRole("button", { name: "Studio Dot" });
+    expect(shortcut.querySelector("img")).toHaveAttribute("src", avatar);
+    fireEvent.mouseDown(screen.getByRole("searchbox", { name: "Search" }));
+    const palette = screen.getByRole("dialog", { name: "Search" });
+    fireEvent.change(within(palette).getByRole("textbox", { name: "Search" }), {
+      target: { value: "Studio" },
+    });
+    expect(within(palette).queryByRole("button", { name: /Instinct/ })).toBeNull();
+    fireEvent.click(within(palette).getByRole("button", { name: /Studio Dot/ }));
+    expect(screen.queryByRole("dialog", { name: "Search" })).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Message Studio Dot" })).toBeVisible();
+    expect(document.querySelector(".mossline-agent-header img")).toHaveAttribute("src", avatar);
+  });
+
+  it("keeps a selected file on its Dot, sends it without a caption, and explains Grok support", async () => {
+    localStorage.removeItem("mossline:mode");
+    const transport = vi.fn(async (path: string, options?: { body?: FormData }) => {
+      if (path === "/api/session") return Response.json({ service: "agent-hub" });
+      if (path === "/api/status") {
+        return Response.json({
+          statuses: {
+            dot: { label: "Connected", ready: true, attachmentLimit: 20 * 1024 * 1024 },
+            grok: { label: "Connected", ready: true },
+          },
+          beeper: "",
+        });
+      }
+      if (path === "/api/messages/dot" && options?.body) return Response.json({ queued: false });
+      return Response.json([]);
+    });
+    vi.stubGlobal("fetch", transport);
+    await act(async () => render(createElement(Mossline)));
+    const inbox = screen.getByRole("navigation", { name: "Inbox" });
+    fireEvent.click(within(inbox).getByRole("button", { name: /^Dot/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Add attachments" }));
+    expect(screen.getByRole("menuitem", { name: "Attach files" })).toBeEnabled();
+    const picker = screen.getByLabelText("Choose an attachment");
+    const file = new File(["Clovy attachment test"], "report.txt", { type: "text/plain" });
+    fireEvent.change(picker, { target: { files: [file] } });
+    expect(screen.getByRole("button", { name: "Remove report.txt" })).toBeVisible();
+    expect(transport.mock.calls.some(([, options]) => options?.body)).toBe(false);
+
+    fireEvent.click(within(inbox).getByRole("button", { name: /^Grok Bot/ }));
+    expect(screen.queryByRole("button", { name: "Remove report.txt" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Add attachments" }));
+    expect(screen.getByRole("menuitem", { name: "Attach files" })).toBeDisabled();
+
+    fireEvent.click(within(inbox).getByRole("button", { name: /^Dot/ }));
+    expect(screen.getByRole("button", { name: "Remove report.txt" })).toBeVisible();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send message" })));
+    const uploads = transport.mock.calls.filter(([, options]) => options?.body instanceof FormData);
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0][0]).toBe("/api/messages/dot");
+    expect(uploads[0][1]?.body?.get("file")).toBe(file);
+    expect(uploads[0][1]?.body?.get("text")).toBe("");
+    expect(screen.queryByRole("button", { name: "Remove report.txt" })).toBeNull();
+    expect(screen.getByRole("group", { name: "Attachments" })).toHaveTextContent("report.txt");
+  });
+
+  it("keeps a local Dot name on the same conversation", () => {
+    render(createElement(Mossline));
+    const sidebar = screen.getByRole("navigation", { name: "Inbox" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: /^Dot/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Dot details" }));
+    const details = screen.getByRole("region", { name: "Dot details" });
+    fireEvent.change(within(details).getByRole("textbox", { name: "Display name in Clovy" }), {
+      target: { value: "Studio" },
+    });
+    fireEvent.click(within(details).getByRole("button", { name: "Save" }));
+    expect(screen.getByRole("textbox", { name: "Message Studio" })).toBeVisible();
+    expect(within(sidebar).getByRole("button", { name: /^Studio/ })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(JSON.parse(localStorage.getItem("mossline:agentAliases") || "{}")).toEqual({
+      dot: "Studio",
+    });
+  });
+
+  it("moves the Dot avatar only while its live typing signal is active", async () => {
+    localStorage.removeItem("mossline:mode");
+    const updates = new Map<string, (response: Response) => void>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/status") {
+          return Response.json({
+            statuses: {
+              dot: { label: "Connected", ready: true, dotLive: true },
+            },
+            beeper: "",
+          });
+        }
+        if (path === "/api/messages/dot") return Response.json([]);
+        if (path.startsWith("/api/dot/updates")) {
+          return new Promise<Response>((resolve) => updates.set(path, resolve));
+        }
+        return Response.json({ service: "agent-hub" });
+      }),
+    );
+    render(createElement(Mossline));
+    const shortcuts = await screen.findAllByRole("button", { name: "Dot" });
+    await act(async () => fireEvent.click(shortcuts[0]));
+    const avatar = document.querySelector(".mossline-agent-header .mossline-dot-avatar");
+    expect(avatar).not.toHaveAttribute("data-responding");
+    const route = "/api/dot/updates";
+    async function report(path: string, cursor: string, typing?: boolean) {
+      const resolve = updates.get(path);
+      expect(resolve).toBeDefined();
+      const signal = typing === undefined ? {} : { dot: typing };
+      await act(async () => resolve?.(Response.json({ cursor, changed: [], typing: signal })));
+    }
+    await report(route, "typing", true);
+    expect(avatar).toHaveAttribute("data-responding");
+    expect(screen.getByText("Responding…")).toBeVisible();
+    await report(`${route}?since=typing`, "unchanged");
+    expect(avatar).toHaveAttribute("data-responding");
+    await report(`${route}?since=unchanged`, "done", false);
+    expect(avatar).not.toHaveAttribute("data-responding");
+    expect(screen.queryByText("Responding…")).not.toBeInTheDocument();
+  });
+
+  it("opens and releases Dot’s view-only browser session from the chat", async () => {
+    localStorage.removeItem("mossline:mode");
+    const addTransceiver = vi.fn();
+    const setRemoteDescription = vi.fn();
+    const close = vi.fn();
+    let receiveVideo: ((event: { track: { kind: string } }) => void) | undefined;
+    vi.stubGlobal(
+      "RTCPeerConnection",
+      class {
+        addTransceiver = addTransceiver;
+        createDataChannel = vi.fn();
+        createOffer = async () => ({ type: "offer", sdp: "test offer" });
+        setLocalDescription = async () => {};
+        setRemoteDescription = setRemoteDescription;
+        close = close;
+        set ontrack(listener: typeof receiveVideo) {
+          receiveVideo = listener;
+        }
+      },
+    );
+    vi.stubGlobal(
+      "MediaStream",
+      class {
+        addTrack = vi.fn();
+      },
+    );
+    const transport = vi.fn(async (path: string) => {
+      if (path === "/api/status") {
+        return Response.json({
+          statuses: { dot: { label: "Connected", ready: true, dotComputer: true } },
+          beeper: "",
+        });
+      }
+      if (path === "/api/messages/dot") return Response.json([]);
+      if (path === "/api/dot/computer") return Response.json({ answer: "test answer" });
+      return Response.json({ service: "agent-hub" });
+    });
+    vi.stubGlobal("fetch", transport);
+    render(createElement(Mossline));
+    await act(async () => fireEvent.click(screen.getAllByRole("button", { name: "Dot" })[0]));
+    fireEvent.click(screen.getByRole("button", { name: "Dot details" }));
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "Your Dot’s browser" })),
+    );
+    expect(screen.getByRole("region", { name: "Dot conversation" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Open browser panel" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Close computer view" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    const viewer = screen.getByRole("region", { name: "Dot’s cloud browser" });
+    expect(viewer).toBeVisible();
+    expect(addTransceiver.mock.calls).toEqual([
+      ["audio", { direction: "inactive" }],
+      ["video", { direction: "recvonly" }],
+    ]);
+    expect(transport).toHaveBeenCalledWith(
+      "/api/dot/computer",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(setRemoteDescription).toHaveBeenCalledWith({ type: "answer", sdp: "test answer" });
+    const video = viewer.querySelector("video");
+    if (!video) throw new Error("Expected a video element");
+    const play = vi
+      .spyOn(video, "play")
+      .mockRejectedValueOnce(new DOMException("User gesture required", "NotAllowedError"))
+      .mockResolvedValue(undefined);
+    await act(async () => receiveVideo?.({ track: { kind: "video" } }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Play live video" })));
+    expect(play).toHaveBeenCalledTimes(2);
+    fireEvent.playing(video);
+    expect(video).toHaveAttribute("data-playing", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Close computer view" }));
+    expect(close).toHaveBeenCalled();
+    expect(screen.getByRole("textbox", { name: "Message Dot" })).toBeVisible();
+  });
+
+  it("prepares the shared Grok viewer only when requested", async () => {
+    localStorage.removeItem("mossline:mode");
+    const url = "http://localhost:4391/grok-viewer/opaque/index.html";
+    const transport = vi.fn(async (path: string) => {
+      if (path === "/api/status") {
+        return Response.json({
+          statuses: { grok: { label: "Connected", ready: true, feed: true } },
+          beeper: "",
+        });
+      }
+      if (path.startsWith("/api/grok/updates")) return new Promise<Response>(() => {});
+      if (path === "/api/grok/computer") return Response.json({ url });
+      if (path === "/api/messages/grok") return Response.json([]);
+      return Response.json({ service: "agent-hub" });
+    });
+    vi.stubGlobal("fetch", transport);
+    render(createElement(Mossline));
+    await act(async () => fireEvent.click(screen.getAllByRole("button", { name: "Grok Bot" })[0]));
+    expect(transport.mock.calls.some(([path]) => path === "/api/grok/computer")).toBe(false);
+    const toggle = screen.getByRole("button", { name: "Open browser panel" });
+    const composer = screen.getByRole("textbox", { name: "Message Grok Bot" });
+    fireEvent.change(composer, { target: { value: "Keep my draft\nSecond line" } });
+    await act(async () => fireEvent.click(toggle));
+    expect(screen.getByRole("button", { name: "Close computer view" })).toBe(toggle);
+    expect(screen.queryByRole("button", { name: "Open browser panel" })).toBeNull();
+    expect(screen.getByRole("region", { name: "Grok Bot conversation" })).toBeVisible();
+    const frame = screen.getByTitle("Live view of the shared Grok computer");
+    expect(frame).toHaveAttribute("src", url);
+
+    const grip = screen.getByRole("separator", { name: "Resize browser panel" });
+    const workspace = grip.parentElement;
+    if (!workspace) throw new Error("Resize grip is outside the workspace");
+    vi.spyOn(workspace, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1000, 600));
+    vi.spyOn(grip, "getBoundingClientRect").mockReturnValue(new DOMRect(568, 0, 12, 600));
+    vi.stubGlobal(
+      "PointerEvent",
+      class extends MouseEvent {
+        readonly pointerId: number;
+        constructor(name: string, options: PointerEventInit) {
+          super(name, options);
+          this.pointerId = options.pointerId ?? 0;
+        }
+      },
+    );
+    Object.defineProperty(grip, "setPointerCapture", { value: vi.fn() });
+    fireEvent.pointerDown(grip, { pointerId: 1, button: 0, clientX: 574 });
+    fireEvent.pointerMove(grip, { pointerId: 1, clientX: 494 });
+    expect(workspace.style.getPropertyValue("--mossline-browser-width")).toBe("500px");
+    expect(localStorage.getItem("mossline:browserPanelWidth")).toBeNull();
+    fireEvent.pointerUp(grip, { pointerId: 1 });
+    expect(localStorage.getItem("mossline:browserPanelWidth")).toBe('"500px"');
+    fireEvent.keyDown(grip, { key: "ArrowLeft" });
+    expect(grip).toHaveAttribute("aria-valuenow", "53");
+    expect(screen.getByTitle("Live view of the shared Grok computer")).toBe(frame);
+
+    const shell = workspace.closest(".app-shell");
+    fireEvent.pointerDown(grip, { pointerId: 2, button: 0, clientX: 574 });
+    fireEvent.pointerMove(grip, { pointerId: 2, clientX: 424 });
+    expect(shell).toHaveAttribute("data-sidebar-preview", "expanded");
+    fireEvent.pointerMove(grip, { pointerId: 2, clientX: 402 });
+    expect(shell).toHaveAttribute("data-sidebar-preview", "collapsed");
+    fireEvent.pointerMove(grip, { pointerId: 2, clientX: 424 });
+    expect(shell).toHaveAttribute("data-sidebar-preview", "opening");
+    fireEvent.pointerMove(grip, { pointerId: 2, clientX: 402 });
+    fireEvent.pointerUp(grip, { pointerId: 2 });
+    expect(shell).toHaveAttribute("data-sidebar", "collapsed");
+    expect(screen.getByTitle("Live view of the shared Grok computer")).toBe(frame);
+    fireEvent.click(screen.getByRole("button", { name: "Show sidebar" }));
+    expect(shell).toHaveAttribute("data-sidebar", "expanded");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(frame).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open browser panel" })).toBe(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveFocus();
+    expect(composer).toHaveValue("Keep my draft\nSecond line");
+  });
+
+  it("reuses setup cards to confirm a subset of the shared iMessage chats", () => {
+    render(createElement(Mossline));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(screen.getByRole("button", { name: "Connect iMessage" }));
+    fireEvent.click(screen.getByRole("button", { name: "Check Messages access" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Fo" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Boardy" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm selection" }));
+    expect(screen.getByRole("heading", { name: "Ready to chat" })).toBeVisible();
+    expect(JSON.parse(localStorage.getItem("mossline:sampleLinked") || "[]")).toEqual(["instinct"]);
+    fireEvent.click(screen.getByRole("button", { name: "Open chat" }));
+    expect(screen.getByRole("textbox", { name: "Message Instinct" })).toBeVisible();
+  });
+
+  it("keeps only inbox preferences in Settings and saves the theme", () => {
+    render(createElement(Mossline));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(screen.getByRole("region", { name: "Connections" })).toBeVisible();
+    expect(screen.queryByText(/billing|model picker|dictation|meetings/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dark" }));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    const animation = screen.getByRole("switch", { name: "Reply animation" });
+    fireEvent.click(animation);
+    expect(animation).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("keeps a sample draft with its intended agent and hands off from wait to reply", async () => {
+    localStorage.setItem("mossline:showOrb", "false");
+    vi.useFakeTimers();
+    render(createElement(Mossline));
+    fireEvent.change(screen.getByRole("textbox", { name: "Message Instinct" }), {
+      target: { value: "Instinct’s draft" },
+    });
+    const sidebar = screen.getByRole("navigation", { name: "Inbox" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: /^Fo/ }));
+    expect(screen.getByRole("textbox", { name: "Message Fo" })).toHaveValue("");
+    fireEvent.change(screen.getByRole("textbox", { name: "Message Fo" }), {
+      target: { value: "Make it shorter." },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    });
+    expect(screen.getByRole("status")).toHaveTextContent("Waiting for reply");
+    await act(async () => {
+      vi.advanceTimersByTime(14850);
+    });
+    expect(screen.getByText(/I’d send/)).toBeVisible();
+    expect(screen.queryByText("Waiting for reply")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Instinct" }));
+    expect(screen.getByRole("textbox", { name: "Message Instinct" })).toHaveValue(
+      "Instinct’s draft",
+    );
+  });
+
+  it.each([
+    "Fo",
+    "Boardy",
+  ])("keeps a background reply from %s unread until its chat opens", async (name) => {
+    localStorage.removeItem("mossline:mode");
+    vi.useFakeTimers();
+    const id = name.toLowerCase();
+    const ready = { label: "Connected", ready: true };
+    const messages = [{ id: "one", text: "Earlier reply", self: false }];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/session") return Response.json({ service: "agent-hub" });
+        if (path === "/api/status")
+          return Response.json({ statuses: { instinct: ready, [id]: ready }, beeper: "" });
+        return Response.json(
+          path === `/api/messages/${id}`
+            ? messages
+            : [{ id: "two", text: "Instinct reply", self: false }],
+        );
+      }),
+    );
+    const app = render(createElement(Mossline));
+    await act(async () => fireEvent.click(screen.getAllByRole("button", { name: "Instinct" })[0]));
+    expect(screen.getByText("Instinct reply")).toBeVisible();
+    expect(screen.getByRole("button", { name })).not.toHaveAccessibleDescription();
+    messages.push({ id: "mine", text: "A message I sent from my phone", self: true });
+    await act(async () => vi.advanceTimersByTime(5000));
+    expect(screen.getByRole("button", { name })).not.toHaveAccessibleDescription();
+    messages.push({ id: "three", text: "New iMessage reply", self: false });
+    await act(async () => vi.advanceTimersByTime(5000));
+    expect(screen.getByRole("button", { name })).toHaveAccessibleDescription("New reply");
+    app.unmount();
+    await act(async () => render(createElement(Mossline)));
+    expect(screen.getByRole("button", { name })).toHaveAccessibleDescription("New reply");
+    await act(async () => fireEvent.click(screen.getByRole("button", { name })));
+    expect(screen.getByRole("button", { name })).not.toHaveAccessibleDescription();
+    expect(screen.getByText("New iMessage reply")).toBeVisible();
+    messages.push({ id: "four", text: "A reply in the open chat", self: false });
+    await act(async () => vi.advanceTimersByTime(5000));
+    expect(screen.getByRole("button", { name })).not.toHaveAccessibleDescription();
+  });
+
+  it("marks the exact Dot account and Grok bot unread from their background feeds", async () => {
+    localStorage.removeItem("mossline:mode");
+    const otherDot = `dot-${"a".repeat(24)}`;
+    const worker = `grok-${"b".repeat(8)}-bbbb-bbbb-bbbb-bbbbbbbbbbbb`;
+    const dot: { id: string; self: boolean; text: string }[] = [];
+    const grok = [{ id: "existing", self: false, text: "Earlier Grok reply" }];
+    const ready = { label: "Connected", ready: true };
+    let pushDot = (_: Response) => {};
+    let pushGrok = (_: Response) => {};
+    let dotStarted = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/session") return Response.json({ service: "agent-hub" });
+        if (path === "/api/status") {
+          return Response.json({
+            statuses: {
+              instinct: ready,
+              dot: { ...ready, dotLive: true },
+              [otherDot]: { ...ready, dotLive: true, dotProfile: { accountLabel: "Account 2" } },
+              grok: ready,
+              [worker]: { ...ready, feed: true },
+            },
+            beeper: "",
+            grokBots: [
+              { id: "grok", name: "Grok Bot" },
+              { id: worker, name: "Research Bot" },
+            ],
+          });
+        }
+        if (path.startsWith("/api/dot/updates")) {
+          if (!dotStarted) {
+            dotStarted = true;
+            return Response.json({ cursor: "initial", changed: [], typing: {} });
+          }
+          return new Promise<Response>((resolve) => {
+            pushDot = resolve;
+          });
+        }
+        if (path.startsWith("/api/grok/updates")) {
+          if (path.endsWith("=-1")) {
+            return Response.json({
+              revision: 1,
+              bots: { [worker]: { messages: grok } },
+            });
+          }
+          return new Promise<Response>((resolve) => {
+            pushGrok = resolve;
+          });
+        }
+        return Response.json(path === `/api/messages/${otherDot}` ? dot : []);
+      }),
+    );
+    await act(async () => render(createElement(Mossline)));
+    const dotButton = screen.getByRole("button", { name: "Dot · Account 2" });
+    const grokButton = screen.getByRole("button", { name: "Research Bot" });
+    expect(dotButton).not.toHaveAccessibleDescription();
+    expect(grokButton).not.toHaveAccessibleDescription();
+
+    dot.push({ id: "dot-reply", self: false, text: "Reply from the second Dot" });
+    grok.push({ id: "grok-reply", self: false, text: "Reply from Research Bot" });
+    await act(async () => {
+      pushDot(Response.json({ cursor: "next", changed: [otherDot], typing: {} }));
+      pushGrok(Response.json({ revision: 2, bots: { [worker]: { messages: grok } } }));
+    });
+    expect(dotButton).toHaveAccessibleDescription("New reply");
+    expect(grokButton).toHaveAccessibleDescription("New reply");
+    expect(screen.getByRole("button", { name: "Dot" })).not.toHaveAccessibleDescription();
+    expect(screen.getByRole("button", { name: "Grok Bot" })).not.toHaveAccessibleDescription();
+    await act(async () => fireEvent.click(dotButton));
+    expect(dotButton).not.toHaveAccessibleDescription();
+    expect(grokButton).toHaveAccessibleDescription("New reply");
+  });
+
+  it("starts every newly connected history without waiting for Grok or opening the chat", async () => {
+    localStorage.removeItem("mossline:mode");
+    vi.useFakeTimers();
+    const ready = { label: "Connected", ready: true };
+    let dotConnected = false;
+    let finishGrok: (response: Response) => void = () => {};
+    const grok = new Promise<Response>((resolve) => {
+      finishGrok = resolve;
+    });
+    const transport = vi.fn(async (path: string) => {
+      if (path === "/api/session") return Response.json({ service: "agent-hub" });
+      if (path === "/api/status") {
+        return Response.json({
+          statuses: { instinct: ready, grok: ready, ...(dotConnected ? { dot: ready } : {}) },
+          beeper: "",
+        });
+      }
+      if (path === "/api/messages/grok") return grok;
+      return Response.json([{ id: path, text: "History loaded independently", self: false }]);
+    });
+    vi.stubGlobal("fetch", transport);
+    await act(async () => render(createElement(Mossline)));
+    expect(transport).toHaveBeenCalledWith("/api/messages/grok", expect.any(Object));
+    dotConnected = true;
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(transport).toHaveBeenCalledWith("/api/messages/dot", expect.any(Object));
+    expect(transport.mock.calls.filter(([path]) => path === "/api/messages/grok")).toHaveLength(1);
+    await act(async () => fireEvent.click(screen.getAllByRole("button", { name: "Grok Bot" })[0]));
+    expect(screen.getByRole("heading", { name: "Syncing history…" })).toBeVisible();
+    await act(async () => {
+      finishGrok(Response.json([{ id: "g", text: "Grok history", self: false }]));
+    });
+    expect(screen.queryByText("Up to date")).not.toBeInTheDocument();
+    expect(screen.getByText("Grok history")).toBeVisible();
+  });
+
+  it("keeps Grok avatars, activity, drafts, and messages separate by bot", async () => {
+    localStorage.removeItem("mossline:mode");
+    const research = "grok-3f0ac3f5-5ff8-4b46-8f81-0f79545d3ef9";
+    const ready = { label: "Connected", ready: true, feed: true };
+    let pushUpdate: (value: Response) => void = () => {};
+    let finishFallback: (value: Response) => void = () => {};
+    const transport = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/api/session") return Response.json({ service: "agent-hub" });
+      if (path === "/api/status")
+        return Response.json({
+          statuses: { grok: ready, [research]: ready },
+          beeper: "",
+          grokBots: [
+            { id: "grok", name: "Grok Bot" },
+            { id: research, name: "Research Bot" },
+          ],
+        });
+      if (path.startsWith("/api/grok/updates")) {
+        return new Promise<Response>((resolve) => {
+          pushUpdate = resolve;
+        });
+      }
+      if (init?.method === "POST") return Response.json({ queued: false });
+      return new Promise<Response>((resolve) => {
+        finishFallback = resolve;
+      });
+    });
+    vi.stubGlobal("fetch", transport);
+    await act(async () => render(createElement(Mossline)));
+    const profile = { shape: "blob", color: "black" };
+    await act(async () =>
+      pushUpdate(
+        Response.json({
+          revision: 1,
+          bots: {
+            grok: { profile, activity: "working", messages: [] },
+            [research]: {
+              profile: { shape: "hex", color: "blue" },
+              activity: "idle",
+              messages: [],
+            },
+          },
+        }),
+      ),
+    );
+    const inbox = screen.getByRole("navigation", { name: "Inbox" });
+    expect(inbox.querySelector('[data-shape="blob"]')).toHaveStyle({ color: "rgb(0, 0, 0)" });
+    fireEvent.click(screen.getAllByRole("button", { name: "Grok Bot" })[0]);
+    expect(screen.getByText("Working")).toBeVisible();
+    fireEvent.change(screen.getByRole("textbox", { name: "Message Grok Bot" }), {
+      target: { value: "Main draft" },
+    });
+    fireEvent.click(screen.getAllByRole("button", { name: "Research Bot" })[0]);
+    expect(screen.getByRole("textbox", { name: "Message Research Bot" })).toHaveValue("");
+    expect(screen.queryByText("Idle")).toBeNull();
+    await act(async () =>
+      pushUpdate(
+        Response.json({
+          revision: 2,
+          bots: {
+            [research]: {
+              activity: "waiting",
+              messages: [{ id: "reply", text: "Research reply", self: false }],
+            },
+          },
+        }),
+      ),
+    );
+    await act(async () => finishFallback(Response.json([])));
+    expect(screen.getByText("Waiting for input")).toBeVisible();
+    expect(screen.getByText("Research reply")).toBeVisible();
+    expect(transport).toHaveBeenCalledWith("/api/grok/updates?after=2", expect.any(Object));
+    fireEvent.change(screen.getByRole("textbox", { name: "Message Research Bot" }), {
+      target: { value: "Research draft" },
+    });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send message" })));
+    expect(transport).toHaveBeenCalledWith(
+      `/api/messages/${research}`,
+      expect.objectContaining({ method: "POST", body: '{"text":"Research draft"}' }),
+    );
+    fireEvent.click(screen.getAllByRole("button", { name: "Grok Bot" })[0]);
+    expect(screen.getByRole("textbox", { name: "Message Grok Bot" })).toHaveValue("Main draft");
+    expect(screen.queryByText("Research reply")).not.toBeInTheDocument();
+  });
+
+  it("matches cached message text and changes orb motion at stable boundaries", () => {
+    expect(matchesAgent("fo", "meeting", sampleThreads.fo)).toBe(true);
+    expect(matchesAgent("instinct", "meeting", sampleThreads.instinct)).toBe(false);
+    expect(waitMotion("message", 699)).toBeUndefined();
+    expect(waitMotion("message", 700)).toBe(waitMotion("message", 11999));
+    expect(waitMotion("message", 12000)).not.toBe(waitMotion("message", 700));
+    expect(waitMotion("message", 35000)).toBe("breathing");
+  });
+
+  it("loads older Dot pages above live messages and retains them after syncing", async () => {
+    localStorage.removeItem("mossline:mode");
+    vi.useFakeTimers();
+    const live = { id: "live", text: "Live Dot message", self: false };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/session") return Response.json({ service: "agent-hub" });
+        if (path === "/api/status")
+          return Response.json({
+            statuses: { dot: { label: "Connected", ready: true, older: true } },
+            beeper: "",
+          });
+        if (path === "/api/dot/older")
+          return Response.json({
+            before: "older/page",
+            messages: [{ id: "old", text: "Older Dot message", self: true }],
+          });
+        if (path === "/api/dot/older?before=older%2Fpage")
+          return Response.json({
+            before: "",
+            messages: [{ id: "oldest", text: "Oldest Dot message", self: false }],
+          });
+        return Response.json([live]);
+      }),
+    );
+    await act(async () => render(createElement(Mossline)));
+    fireEvent.click(screen.getAllByRole("button", { name: "Dot" })[0]);
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "Load older messages" })),
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(
+      Array.from(
+        document.querySelectorAll(
+          ".agent-timeline .agent-user-turn-body p, .agent-timeline .agent-assistant-turn-body p",
+        ),
+        (message) => message.textContent,
+      ),
+    ).toEqual(["Oldest Dot message", "Older Dot message", "Live Dot message"]);
+    expect(screen.queryByRole("button", { name: "Load older messages" })).not.toBeInTheDocument();
+    expect(screen.getByText("2 older messages loaded")).toBeVisible();
+  });
+
+  it("prepares a selected Dot chat even if the desktop starts covered", async () => {
+    localStorage.removeItem("mossline:mode");
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    try {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (path: string) => {
+          if (path === "/api/session") return Response.json({ service: "agent-hub" });
+          if (path.startsWith("/api/status"))
+            return Response.json({
+              statuses: { dot: { label: "Connected", ready: true, older: true } },
+              beeper: "",
+            });
+          return Response.json([]);
+        }),
+      );
+      await act(async () => render(createElement(Mossline)));
+      await act(async () => fireEvent.click(screen.getAllByRole("button", { name: "Dot" })[0]));
+      expect(screen.getByRole("button", { name: "Load older messages" })).toBeVisible();
+      expect(screen.queryByText("Up to date")).not.toBeInTheDocument();
+    } finally {
+      hidden.mockRestore();
+    }
+  });
+
+  it("preloads the saved Dot archive once and syncs live messages independently", async () => {
+    localStorage.removeItem("mossline:mode");
+    vi.useFakeTimers();
+    const saved = { id: "saved", text: "Saved Dot message", self: false };
+    const live = [{ id: "live", text: "Live Dot message", self: false }];
+    const transport = vi.fn(async (path: string) => {
+      if (path === "/api/session") return Response.json({ service: "agent-hub" });
+      if (path === "/api/status")
+        return Response.json({
+          statuses: { dot: { label: "Connected", ready: true, older: true, archiveKey: "linked" } },
+          beeper: "",
+        });
+      if (path === "/api/dot/archive") return Response.json({ messages: [saved], before: "" });
+      return Response.json(live);
+    });
+    vi.stubGlobal("fetch", transport);
+    await act(async () => render(createElement(Mossline)));
+    expect(transport).toHaveBeenCalledWith("/api/dot/archive", expect.any(Object));
+    fireEvent.click(screen.getAllByRole("button", { name: "Dot" })[0]);
+    expect(screen.getByText("Saved Dot message")).toBeVisible();
+    live.push({ id: "new", text: "New Dot message", self: false });
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(screen.getByText("New Dot message")).toBeVisible();
+    expect(transport.mock.calls.filter(([path]) => path === "/api/dot/archive")).toHaveLength(1);
+    expect(transport.mock.calls.some(([path]) => path.startsWith("/api/dot/older"))).toBe(false);
+  });
+});

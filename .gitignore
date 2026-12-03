@@ -55,3 +55,6 @@ CLAUDE.local.md
 # Local agent working files: task briefs and review/report scratch
 .briefs
 .reviews
+
+# Mossline local development output
+/.mossline/

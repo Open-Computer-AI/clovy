@@ -12,9 +12,13 @@ const AGENT_THINKING_OFFSET_PX = 2;
 export function AgentThinking({
   visible,
   variant = "label",
+  label = "Clovy is typing",
+  animate = true,
 }: {
   visible: boolean;
   variant?: "label" | "typing-bubble";
+  label?: string;
+  animate?: boolean;
 }) {
   const reduceMotion = useReducedMotion();
 
@@ -25,6 +29,7 @@ export function AgentThinking({
           key="agent-thinking"
           className="agent-thinking"
           data-variant={variant}
+          data-static={animate ? undefined : "true"}
           role="status"
           aria-live="polite"
           aria-atomic="true"
@@ -35,13 +40,13 @@ export function AgentThinking({
             // Framer Motion takes seconds; these mirror --t-fast/--t-med. The
             // Home typing dots drift in slowly — ephemeral presence, not a
             // status flip.
-            duration: reduceMotion ? 0.1 : variant === "typing-bubble" ? 0.55 : 0.16,
+            duration: !animate ? 0 : reduceMotion ? 0.1 : variant === "typing-bubble" ? 0.55 : 0.16,
             ease: [0.22, 1, 0.36, 1],
           }}
         >
           {variant === "typing-bubble" ? (
             <>
-              <span className="visually-hidden">Clovy is typing</span>
+              <span className="visually-hidden">{label}</span>
               <span className="agent-typing-dots" aria-hidden="true">
                 <span />
                 <span />
