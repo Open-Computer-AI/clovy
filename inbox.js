@@ -366,9 +366,25 @@ function renderComposer(resize = false) {
   const id = state.agent;
   const ready = statusOf(id).ready;
   const pending = state.pending[id];
+  const voice = id === 'grok' && globalThis.grokVoice ? grokVoice.statusFor(id) : {status: 'idle', error: ''};
+  const voiceButton = $('voice');
+  const canVoice = Boolean(!state.demo && id === 'grok' && ready && globalThis.grokVoice
+    && navigator.mediaDevices?.getUserMedia && 'AudioWorkletNode' in window);
+  voiceButton.hidden = !canVoice;
+  voiceButton.disabled = voice.status === 'connecting';
+  voiceButton.dataset.state = voice.status;
+  voiceButton.setAttribute('aria-label', voice.status === 'idle' || voice.status === 'error'
+    ? 'Start voice call with Grok Bot' : 'End voice call with Grok Bot');
+  voiceButton.title = voice.status === 'idle' || voice.status === 'error'
+    ? 'Talk to Grok Bot' : voice.status === 'connecting' ? 'Connecting to Grok Bot…' : 'End voice call';
+  $('composer').toggleAttribute('data-voice', canVoice);
   $('draft').placeholder = ready ? 'Message ' + AGENTS[id].name + '…' : 'Connect ' + AGENTS[id].name + ' to send…';
   $('send').disabled = !ready || !$('draft').value.trim() || Boolean(pending && (state.demo || pending.state === 'sending'));
-  $('composer-mode').textContent = state.demo ? 'Preview · sample replies' : ready ? '⌘↵ to send' : statusOf(id).label;
+  $('composer-mode').textContent = voice.status === 'error' ? voice.error
+    : voice.status === 'connecting' ? 'Connecting to Grok voice…'
+      : voice.status === 'listening' ? 'Listening · tap the mic to end'
+        : voice.status === 'speaking' ? 'Grok is speaking · tap the mic to end'
+          : state.demo ? 'Preview · sample replies' : ready ? '⌘↵ to send' : statusOf(id).label;
   $('notice').textContent = state.alerts[id] || '';
   if (resize) sizeDraft();
   renderWaiting();
@@ -389,6 +405,7 @@ function render({scroll = false, resize = false} = {}) {
 function choose(id) {
   if (!Object.hasOwn(AGENTS, id)) return;
   const changed = state.agent !== id;
+  if (changed) void globalThis.grokVoice?.stopIfOtherAgent(id);
   drafts()[state.agent] = $('draft').value;
   state.agent = id;
   state.unread[id] = false;
@@ -671,6 +688,10 @@ $('draft').addEventListener('keydown', event => {
   }
 });
 $('composer').addEventListener('submit', sendCurrent);
+$('voice').addEventListener('click', () => {
+  void globalThis.grokVoice?.toggle(state.agent).then(() => renderComposer());
+});
+window.addEventListener('grokvoicechange', () => renderComposer());
 $('message-scroll').addEventListener('scroll', () => { if (nearBottom()) $('jump-latest').hidden = true; });
 $('jump-latest').onclick = latest;
 $('details-button').onclick = () => setDetails($('details').hidden);

@@ -17,6 +17,8 @@ INSTALLED = SUPPORT / 'runtime/grokbot/node_modules/.bin/grokbot'
 FEED = Path(__file__).with_name('grok_feed.mjs')
 ATTACHMENT_SENDER = Path(__file__).with_name('grok_attachment.mjs')
 PROFILE_EDITOR = Path(__file__).with_name('grok_profile.mjs')
+VOICE_BRIDGE = Path(__file__).with_name('grok_voice.mjs')
+VOICE_TOOLS = frozenset({'search_conversations'})
 CACHE = SUPPORT / 'grok' / 'history-cache.json'
 
 
@@ -330,6 +332,73 @@ class Nuncio:
                 self.publish(agent, {'profile': reply['profile']})
         return {'name': reply['name'], 'avatarShape': reply.get('avatarShape'),
                 'avatarColor': reply.get('avatarColor'), 'profile': reply['profile']}
+
+    def voice_request(self, payload):
+        """Call Nuncio's signed-in Grok transport for one voice operation."""
+        if not self.node:
+            raise GrokError('Grok voice needs the signed-in Nuncio CLI and Node.js.')
+        cli = str(Path(self.executable).resolve())
+        try:
+            result = subprocess.run(
+                [self.node, str(VOICE_BRIDGE), cli], input=json.dumps(payload).encode(),
+                capture_output=True, timeout=45,
+            )
+            reply = json.loads(result.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            raise GrokError('Nuncio could not start Grok voice. Check its sign-in and try again.') from error
+        if result.returncode or not isinstance(reply, dict):
+            detail = reply.get('error') if isinstance(reply, dict) else None
+            raise GrokError(detail if isinstance(detail, str) else 'Grok voice could not reach the selected bot.')
+        return reply
+
+    def voice_session(self, route):
+        """Prepare a same-bot voice session and its short-lived browser credential."""
+        with self.lock:
+            agent = self.resolve(route)
+            name = self.bots[agent]
+        result = self.voice_request({
+            'action': 'start', 'agentId': agent, 'agentName': name, 'spokenLanguage': 'en',
+        })
+        if not isinstance(result.get('credential'), dict) or not isinstance(result.get('session'), dict):
+            raise GrokError('Grok did not return a complete voice session.')
+        return {'agentId': agent, 'agentName': name, **result}
+
+    def voice_tool(self, agent, call_id, name, tool_input):
+        """Run one voice tool through Nuncio, pinned to the resolved agent."""
+        if name not in VOICE_TOOLS:
+            raise GrokError('This Grok voice tool is not supported in Clovy yet.')
+        with self.lock:
+            if agent not in self.bots:
+                raise GrokError('This bot is no longer available in Nuncio.')
+        result = self.voice_request({
+            'action': 'tool', 'agentId': agent, 'callId': call_id, 'name': name, 'input': tool_input,
+            'line': {
+                'theyJustTalked': True, 'newsOwed': False, 'receiptOwed': False,
+                'alreadySpokeThisTurn': False,
+            },
+        })
+        if not isinstance(result, dict):
+            raise GrokError('Grok returned an invalid voice tool result.')
+        raw_kind = result.get('kind')
+        kinds = {
+            1: 'served', 2: 'unknown_tool', 3: 'invalid_input',
+            'VOICE_CALL_HARNESS_TOOL_OUTCOME_KIND_SERVED': 'served',
+            'VOICE_CALL_HARNESS_TOOL_OUTCOME_KIND_UNKNOWN_TOOL': 'unknown_tool',
+            'VOICE_CALL_HARNESS_TOOL_OUTCOME_KIND_INVALID_INPUT': 'invalid_input',
+        }
+        kind = (raw_kind if isinstance(raw_kind, str)
+                and raw_kind in {'served', 'unknown_tool', 'invalid_input'}
+                else kinds.get(raw_kind) if type(raw_kind) in {int, str} else None)
+        output = result.get('output') if kind == 'served' else {'ok': False, 'error': 'Voice search failed.'}
+        if output is None:
+            raise GrokError('Grok returned an empty voice tool result.')
+        try:
+            size = len(json.dumps(output, ensure_ascii=False).encode())
+        except (TypeError, ValueError) as error:
+            raise GrokError('Grok returned an invalid voice tool result.') from error
+        if size > 65000:
+            raise GrokError('Grok returned an oversized voice tool result.')
+        return {'output': output}
 
     def run(self, command, *arguments, route='grok'):
         with self.lock:

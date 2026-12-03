@@ -17,6 +17,8 @@ Open `http://127.0.0.1:4391/`. Use **Connections → Authorize Beeper** with Bee
 
 For Grok, pass `--grokbot /absolute/path/to/grokbot` after `inbox_server.py` if the signed-in Nuncio CLI is outside your PATH. Pass `--grok-agent` with the bot's name or ID to choose one explicitly. Otherwise Nuncio uses its usual targeting rules.
 
+When Grok is connected through Nuncio, the mic beside the composer starts a voice call with that same bot. Clovy obtains the bot's voice instructions and supported native tools through Nuncio, then mints a short-lived credential for the browser's realtime WebSocket to `api.x.ai`. Audio streams as 24 kHz PCM; conversation search returns through Nuncio, and ending the call closes the local session. This uses private, version-sensitive Grok Bot voice RPCs, so a Grok Bot or Nuncio update can change the behavior. The browser asks for microphone access when you start a call.
+
 The service binds to loopback. It keeps Beeper approval and the Fo lookup in memory for the local session. **Disconnect Beeper** removes the local API approval without disconnecting iMessage from Beeper. Existing conversation history stays with the source connectors. This local version depends on Beeper and Apple Messages for iMessage.
 
 ## Older Dot messages in Clovy Desktop
@@ -31,7 +33,11 @@ For **profile editing**, also apply `dot-profile.patch` (after the other two) be
 
 ```sh
 node --check inbox.js
+node --check grok_voice.js
+node --check grok_voice_worklet.js
+node --check grok_voice.mjs
 node --check orb.js
 node --test test_orb.cjs
+node --test test_grok_voice.cjs
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_inbox_server
 ```

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -230,6 +231,8 @@ class InboxTests(unittest.TestCase):
             for path, content in [
                 ('/?preview=1', b'vendor/thinking-orbs/engine.js'),
                 ('/orb.js', b'function waitMotion'),
+                ('/grok_voice.js', b'input_audio_buffer.append'),
+                ('/grok_voice_worklet.js', b'grok-voice-capture'),
                 ('/vendor/thinking-orbs/engine.js', b'exports.resolvePreset'),
             ]:
                 with self.subTest(path=path):
@@ -239,6 +242,8 @@ class InboxTests(unittest.TestCase):
                     self.assertEqual(code, 200)
                     self.assertIn(content, body)
                     self.assertIn('utf-8', kind)
+                    if path.startswith('/') and '?' in path:
+                        self.assertIn("connect-src 'self' wss://api.x.ai", response.call_args.kwargs['csp'])
             provider.assert_not_called()
 
     def test_second_loopback_frontend_gets_a_session_and_requires_exact_write_origin(self):
@@ -451,6 +456,106 @@ class NewConnectorTests(unittest.TestCase):
             connector.probe()
             with self.assertRaises(GrokError):
                 connector.run('send', '--', 'Must not send')
+
+    def test_grok_voice_pins_tools_to_the_started_bot_and_rejects_replays(self):
+        agent = '11111111-1111-1111-1111-111111111111'
+        connector = Nuncio('/unused')
+        connector.agent = agent
+        connector.bots = {agent: 'Research'}
+        inbox = Inbox('http://127.0.0.1:4391', None, None, nuncio=connector)
+        prepared = {
+            'agentId': agent,
+            'credential': {
+                'clientSecret': 'test-only-secret', 'expiresAtUnixSeconds': time.time() + 60,
+                'model': 'grok-voice-latest', 'websocketUrl': 'wss://api.x.ai/v1/realtime',
+            },
+            'session': {
+                'instructions': 'Speak naturally.',
+                'tools': [
+                    {'name': 'search_conversations', 'parameters': {'type': 'object'}},
+                    {'name': 'end_the_call', 'parameters': {'type': 'object'}},
+                    {'name': 'send_task', 'parameters': {'type': 'object'}},
+                    {'name': 'unreviewed_native_tool', 'parameters': {'type': 'object'}},
+                ],
+            },
+        }
+        with patch.object(connector, 'voice_session', return_value=prepared) as start, \
+                patch.object(connector, 'voice_tool', return_value={'kind': 1, 'output': {'ok': True}}) as tool:
+            result = inbox.start_grok_voice('grok')
+            start.assert_called_once_with('grok')
+            self.assertTrue(result['session']['instructions'].startswith('Speak naturally.'))
+            self.assertEqual([item['name'] for item in result['session']['tools']], [
+                'search_conversations', 'end_the_call',
+            ])
+            body = {
+                'callId': result['callId'], 'toolCallId': 'call_native_1',
+                'name': 'search_conversations', 'input': {'query': 'earlier notes'},
+            }
+            self.assertEqual(inbox.grok_voice_tool(body), {'kind': 1, 'output': {'ok': True}})
+            tool.assert_called_once_with(agent, result['callId'], 'search_conversations', {'query': 'earlier notes'})
+            with self.assertRaises(InboxError):
+                inbox.grok_voice_tool(body)
+            body['toolCallId'] = 'call_native_2'
+            body['name'] = 'unlisted_tool'
+            with self.assertRaises(InboxError):
+                inbox.grok_voice_tool(body)
+            body['name'] = 'send_task'
+            with self.assertRaises(InboxError):
+                inbox.grok_voice_tool(body)
+            self.assertEqual(tool.call_count, 1)
+            inbox.end_grok_voice(result['callId'])
+            body['name'] = 'search_conversations'
+            body['toolCallId'] = 'call_native_3'
+            with self.assertRaises(InboxError):
+                inbox.grok_voice_tool(body)
+
+    def test_nuncio_voice_tool_normalizes_harness_outcomes(self):
+        agent = '11111111-1111-1111-1111-111111111111'
+        connector = Nuncio('/unused')
+        connector.bots = {agent: 'Research'}
+        with patch.object(connector, 'voice_request', return_value={
+            'kind': 'VOICE_CALL_HARNESS_TOOL_OUTCOME_KIND_SERVED',
+            'output': {'matches': [{'title': 'Earlier note'}]},
+        }) as request:
+            result = connector.voice_tool(agent, 'call-id', 'search_conversations', {'query': 'notes'})
+            self.assertEqual(result, {'output': {'matches': [{'title': 'Earlier note'}]}})
+            self.assertEqual(request.call_args.args[0]['line'], {
+                'theyJustTalked': True, 'newsOwed': False, 'receiptOwed': False,
+                'alreadySpokeThisTurn': False,
+            })
+        with patch.object(connector, 'voice_request', return_value={
+            'kind': 'VOICE_CALL_HARNESS_TOOL_OUTCOME_KIND_UNKNOWN_TOOL', 'output': {'private': 'ignored'},
+        }):
+            self.assertEqual(connector.voice_tool(agent, 'call-id', 'search_conversations', {'query': 'notes'}), {
+                'output': {'ok': False, 'error': 'Voice search failed.'},
+            })
+        with self.assertRaises(GrokError):
+            connector.voice_tool(agent, 'call-id', 'send_task', {'request': 'not enabled'})
+
+    def test_grok_voice_session_endpoint_requires_the_local_write_origin(self):
+        connector = Nuncio('/unused')
+        inbox = Inbox('http://127.0.0.1:4391', None, None, nuncio=connector)
+        handler = Handler.__new__(Handler)
+        handler.server = type('Server', (), {'inbox': inbox})()
+        handler.command = 'POST'
+        handler.path = '/api/grok/voice/session'
+        handler.headers = {
+            'Host': '127.0.0.1:4391', 'Origin': inbox.origin,
+            'Cookie': f'inbox_session={inbox.session}',
+        }
+        with patch.object(handler, 'read_body', return_value={'agent': 'grok'}), \
+                patch.object(inbox, 'start_grok_voice', return_value={'callId': 'test'}) as start, \
+                patch.object(handler, 'json') as response:
+            handler.route()
+            start.assert_called_once_with('grok')
+            response.assert_called_once_with({'callId': 'test'})
+        handler.headers['Origin'] = 'http://127.0.0.1:9999'
+        with patch.object(handler, 'read_body', return_value={'agent': 'grok'}), \
+                patch.object(inbox, 'start_grok_voice') as start, \
+                patch.object(handler, 'json') as response:
+            handler.route()
+            start.assert_not_called()
+            self.assertEqual(response.call_args.args, ({'error': 'Send requests must come from Clovy.'}, 403))
 
     def test_grok_computer_uses_the_shared_viewer_and_rejects_external_sockets(self):
         connector = Nuncio('/test/grokbot')

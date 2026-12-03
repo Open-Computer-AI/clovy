@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="inbox.css">
   <script src="orb.js" defer></script>
   <script src="vendor/thinking-orbs/engine.js" defer></script>
+  <script src="grok_voice.js" defer></script>
   <script src="inbox.js" defer></script>
 </head>
 <body>
@@ -57,6 +58,9 @@
         <form id="composer" class="composer" autocomplete="off">
           <label for="draft" class="sr-only">Message</label>
           <textarea id="draft" rows="1" maxlength="10000" placeholder="Message Instinct…"></textarea>
+          <button id="voice" class="icon-button voice-button" type="button" aria-label="Start voice call with Grok Bot" title="Talk to Grok Bot" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3Z"/><path d="M19 11a7 7 0 0 1-14 0M12 18v4m-4 0h8"/></svg>
+          </button>
           <button id="send" type="submit" aria-label="Send message" title="Send message (⌘↵)" disabled>↑</button>
         </form>
         <p class="composer-caption" id="composer-mode"></p>

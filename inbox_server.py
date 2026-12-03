@@ -18,13 +18,14 @@ import signal
 import subprocess
 import threading
 import time
+from uuid import uuid4
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 from urllib.request import Request, build_opener, urlopen
 
 from dot_characters import CHARACTERS
 from dot_matrix import ATTACHMENT_LIMIT, DOT_ROUTE, DotError, DotMatrix, NoRedirect
-from grok_nuncio import GrokError, INSTALLED, Nuncio
+from grok_nuncio import GrokError, INSTALLED, Nuncio, VOICE_TOOLS
 from messages_mac import MacMessages, MessagesError
 from slack_direct import MANIFEST as SLACK_MANIFEST, TIMESTAMP as SLACK_TIMESTAMP, SlackDirect, SlackError
 
@@ -35,6 +36,8 @@ STATIC = {
     '/': ('index.html', 'text/html'),
     '/inbox.css': ('inbox.css', 'text/css'),
     '/inbox.js': ('inbox.js', 'text/javascript'),
+    '/grok_voice.js': ('grok_voice.js', 'text/javascript'),
+    '/grok_voice_worklet.js': ('grok_voice_worklet.js', 'text/javascript'),
     '/orb.js': ('orb.js', 'text/javascript'),
     '/vendor/thinking-orbs/engine.js': ('vendor/thinking-orbs/engine.js', 'text/javascript'),
 }
@@ -132,6 +135,94 @@ class Inbox:
         self.status_time = 0
         self.lock = threading.RLock()
         self.grok_viewers = {}
+        self.grok_voice = None
+        self.grok_voice_starting = False
+
+    def start_grok_voice(self, route):
+        if not self.nuncio:
+            raise InboxError('Set up the signed-in Nuncio CLI first.')
+        with self.lock:
+            if self.grok_voice and time.time() < self.grok_voice['expiresAt']:
+                raise InboxError('A Grok voice call is already active in this Clovy session.')
+            self.grok_voice = None
+            if self.grok_voice_starting:
+                raise InboxError('Grok voice is already connecting.')
+            self.grok_voice_starting = True
+        try:
+            prepared = self.nuncio.voice_session(route)
+            credential = prepared['credential']
+            session = prepared['session']
+            agent = prepared['agentId']
+            expires_at = float(credential.get('expiresAtUnixSeconds', 0))
+            if (not isinstance(credential.get('clientSecret'), str) or not credential['clientSecret']
+                    or not isinstance(credential.get('websocketUrl'), str)
+                    or not isinstance(credential.get('model'), str) or expires_at <= time.time() + 5
+                    or not isinstance(session.get('instructions'), str)
+                    or not isinstance(session.get('tools'), list)):
+                raise InboxError('Grok did not return a usable voice session.', 502)
+            supported = {'end_the_call', *VOICE_TOOLS}
+            declarations = [tool for tool in session['tools'] if isinstance(tool, dict)
+                            and tool.get('name') in supported]
+            tools = {tool['name'] for tool in declarations if tool['name'] in VOICE_TOOLS}
+            instructions = session['instructions'].rstrip() + (
+                '\n\nUse only tools included in this voice session. Other native tools are unavailable.'
+            )
+            call_id = str(uuid4())
+            with self.nuncio.lock:
+                if agent not in self.nuncio.bots or self.nuncio.resolve(route) != agent:
+                    raise InboxError('This bot changed while Grok voice was starting.', 409)
+            with self.lock:
+                self.grok_voice = {
+                    'agentId': agent, 'route': route, 'callId': call_id, 'expiresAt': expires_at,
+                    'tools': tools, 'toolCalls': set(),
+                }
+            return {
+                'callId': call_id,
+                'credential': credential,
+                'session': {
+                    'instructions': instructions, 'tools': declarations,
+                    **({'voice': session['voice']} if isinstance(session.get('voice'), str) else {}),
+                },
+            }
+        finally:
+            with self.lock:
+                self.grok_voice_starting = False
+
+    def grok_voice_tool(self, body):
+        call_id = body.get('callId')
+        tool_call_id = body.get('toolCallId')
+        name = body.get('name')
+        tool_input = body.get('input')
+        if (not isinstance(call_id, str) or not re.fullmatch(r'[0-9a-f-]{36}', call_id)
+                or not isinstance(tool_call_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,200}', tool_call_id)
+                or not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', name)
+                or not isinstance(tool_input, dict)
+                or len(json.dumps(tool_input, ensure_ascii=False).encode()) > 60000):
+            raise InboxError('The Grok voice tool request is invalid.', 400)
+        with self.lock:
+            active = self.grok_voice
+            if not active or time.time() >= active['expiresAt']:
+                self.grok_voice = None
+                raise InboxError('This Grok voice call has expired.', 409)
+            if call_id != active['callId']:
+                raise InboxError('This Grok voice call is no longer active.', 409)
+            if name not in active['tools']:
+                raise InboxError('Grok requested a tool that this bot did not declare.', 403)
+            if tool_call_id in active['toolCalls']:
+                raise InboxError('This Grok voice tool call was already handled.', 409)
+            if len(active['toolCalls']) >= 512:
+                raise InboxError('This Grok voice call has reached its tool limit.', 429)
+            active['toolCalls'].add(tool_call_id)
+            agent = active['agentId']
+        return self.nuncio.voice_tool(agent, call_id, name, tool_input)
+
+    def end_grok_voice(self, call_id):
+        if not isinstance(call_id, str):
+            raise InboxError('The Grok voice call ID is invalid.', 400)
+        with self.lock:
+            if self.grok_voice and secrets.compare_digest(self.grok_voice['callId'], call_id):
+                self.grok_voice = None
+        return {'ended': True}
 
     def open_grok_computer(self):
         viewer = self.nuncio.computer()
@@ -503,7 +594,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'GET' and url.path in STATIC:
                 name, kind = STATIC[url.path]
                 headers = {'Set_Cookie': f'inbox_session={self.inbox.session}; HttpOnly; SameSite=Lax; Path=/'} if url.path == '/' else {}
-                self.respond(200, kind + '; charset=utf-8', (ROOT / name).read_bytes(), **headers)
+                csp = None
+                if url.path == '/':
+                    csp = "default-src 'self'; connect-src 'self' wss://api.x.ai; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+                self.respond(200, kind + '; charset=utf-8', (ROOT / name).read_bytes(), csp=csp, **headers)
                 return
             if self.command == 'GET' and url.path == '/oauth/callback':
                 self.inbox.finish_connection(parse_qs(url.query))
@@ -639,6 +733,24 @@ class Handler(BaseHTTPRequestHandler):
                     if entries is not None:
                         bot['messages'] = grok_messages(entries)
                 self.json(state)
+                return
+            if self.command == 'POST' and url.path == '/api/grok/voice/session' and self.inbox.nuncio:
+                body = self.read_body()
+                if set(body) != {'agent'} or not isinstance(body.get('agent'), str):
+                    raise InboxError('Choose one Grok Bot for voice.', 400)
+                self.json(self.inbox.start_grok_voice(body['agent']))
+                return
+            if self.command == 'POST' and url.path == '/api/grok/voice/tool' and self.inbox.nuncio:
+                body = self.read_body()
+                if set(body) != {'callId', 'toolCallId', 'name', 'input'}:
+                    raise InboxError('The Grok voice tool request is invalid.', 400)
+                self.json(self.inbox.grok_voice_tool(body))
+                return
+            if self.command == 'POST' and url.path == '/api/grok/voice/end' and self.inbox.nuncio:
+                body = self.read_body()
+                if set(body) != {'callId'}:
+                    raise InboxError('The Grok voice call ID is invalid.', 400)
+                self.json(self.inbox.end_grok_voice(body.get('callId')))
                 return
             grok_profile = re.fullmatch(r'/api/(grok(?:-[0-9a-f-]{36})?)/profile', url.path)
             if grok_profile and self.inbox.nuncio and (grok_profile[1] == 'grok' or GROK_ROUTE.fullmatch(grok_profile[1])):

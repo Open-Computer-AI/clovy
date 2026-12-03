@@ -133,14 +133,23 @@ button:disabled { cursor: default; }
 .waiting canvas { width: 20px; height: 20px; }
 .composer-wrap { position: relative; width: min(100%, 704px); margin: 0 auto; padding: 7px 23px 11px; }
 .composer { display: grid; grid-template-columns: minmax(0, 1fr) 31px; gap: 4px; align-items: center; padding: 5px 6px 5px 12px; background: var(--card); border: 1px solid transparent; border-radius: 999px; box-shadow: var(--shadow), 0 0 0 1px var(--line); }
+.composer[data-voice] { grid-template-columns: minmax(0, 1fr) 34px 31px; }
 .composer:focus-within { box-shadow: var(--shadow), 0 0 0 1px color-mix(in oklch, var(--sage) 66%, var(--line)); }
 .composer[data-multiline] { border-radius: 17px; padding-top: 8px; }
 .composer[data-multiline] textarea { grid-column: 1 / -1; }
-.composer[data-multiline] #send { grid-column: 2; justify-self: end; }
+.composer[data-multiline]:not([data-voice]) #send { grid-column: 2; justify-self: end; }
+.composer[data-multiline][data-voice] #send { grid-column: 3; justify-self: end; }
+.composer[data-multiline] #voice { grid-column: 2; justify-self: center; }
 .composer textarea { display: block; min-height: 28px; max-height: 124px; width: 100%; padding: 3px 0; margin: 0; border: 0; outline: none; resize: none; color: var(--ink); background: transparent; font-size: 14px; line-height: 22px; }
 .composer textarea::placeholder { color: var(--muted); }
 #send { display: grid; place-items: center; width: 31px; height: 31px; background: var(--sage); color: var(--on-sage); font-size: 21px; line-height: 1; border: 0; border-radius: 50%; }
 #send:disabled { color: var(--muted); background: var(--subtle); }
+.voice-button { width: 32px; height: 32px; font-size: 16px; }
+.voice-button svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.voice-button[data-state="listening"] { color: var(--sage); background: var(--selection); }
+.voice-button[data-state="speaking"] { color: var(--on-sage); background: var(--sage); }
+.voice-button[data-state="connecting"] { opacity: .62; }
+.voice-button:disabled { cursor: progress; }
 .composer-caption { margin: 7px 2px 0; font-size: 10px; color: var(--muted); text-align: center; }
 .notice { color: var(--error); margin: 0 3px 8px; font-size: 12px; }
 .notice:empty { display: none; }
