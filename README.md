@@ -25,6 +25,8 @@ The desktop inbox offers **Load older messages** when it detects the history-ena
 
 For **Watch browser**, apply `dot-computer.patch` after `dot-history.patch`. Build with the same script and install the result as `chatgpt-dots-clovy` in the runtime directory. Clovy prefers this executable and exposes the viewer in the linked Dot conversation. The bridge negotiates the video session through the authenticated Dot room. Clovy receives the video directly over WebRTC, and leaving the viewer closes the connection.
 
+For **profile editing**, also apply `dot-profile.patch` (after the other two) before building `chatgpt-dots-clovy`. It adds `GET`/`PATCH /v3/clovy/profile/{room}`, which reads and changes Dot's name and character through ChatGPT's own `PATCH /backend-api/tbo/{id}`, and re-reads Dots' names and looks every 20 seconds. A character is one of the ready-made characters in the installed ChatGPT app (`dot_characters.py` reads them and their portraits from its bundle; the portrait is uploaded as the saved picture), or the user's own design, which Clovy keeps with its picture in `clovy-kept-characters.json` before replacing it. ChatGPT only accepts look changes for Dots on an active plan. The editor UI for characters is not built yet. Grok bots are renamed and restyled through Nuncio's gateway `updateAgent` (`grok_profile.mjs`).
+
 ## Checks
 
 ```sh

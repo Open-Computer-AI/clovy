@@ -22,6 +22,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 from urllib.request import Request, build_opener, urlopen
 
+from dot_characters import CHARACTERS
 from dot_matrix import ATTACHMENT_LIMIT, DOT_ROUTE, DotError, DotMatrix, NoRedirect
 from grok_nuncio import GrokError, INSTALLED, Nuncio
 from messages_mac import MacMessages, MessagesError
@@ -581,7 +582,15 @@ class Handler(BaseHTTPRequestHandler):
                     raise InboxError('The Dot live sync cursor is invalid.', 400)
                 self.json(self.inbox.dot.updates(since))
                 return
-            dot_path = re.fullmatch(r'/api/(dot(?:-[a-f0-9]{24})?)/(older|archive|computer|avatar/[a-f0-9]{64})', url.path)
+            portrait = re.fullmatch(r'/api/dot-characters/([a-z0-9_]{1,40})\.png', url.path)
+            if self.command == 'GET' and portrait:
+                image = CHARACTERS.portrait(portrait[1])
+                if image:
+                    self.respond(200, 'image/png', image)
+                else:
+                    self.json({'error': 'That character is not available.'}, 404)
+                return
+            dot_path = re.fullmatch(r'/api/(dot(?:-[a-f0-9]{24})?)/(older|archive|computer|profile|kept-character|avatar/[a-f0-9]{64})', url.path)
             if dot_path and self.inbox.dot:
                 target = self.inbox.dot.conversation(dot_path[1])
                 action = dot_path[2]
@@ -594,6 +603,16 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if self.command == 'POST' and action == 'computer':
                     self.json(target.computer(self.read_body().get('offer')))
+                    return
+                if action == 'profile':
+                    self.json(target.editable_profile(self.read_body() if self.command == 'POST' else None))
+                    return
+                if self.command == 'GET' and action == 'kept-character':
+                    picture = target.kept_picture()
+                    if picture:
+                        self.respond(200, *picture)
+                    else:
+                        self.json({'error': 'Your own character is not available.'}, 404)
                     return
                 if self.command == 'GET' and action.startswith('avatar/'):
                     avatar = target.avatar(action.split('/')[1])
@@ -620,6 +639,11 @@ class Handler(BaseHTTPRequestHandler):
                     if entries is not None:
                         bot['messages'] = grok_messages(entries)
                 self.json(state)
+                return
+            grok_profile = re.fullmatch(r'/api/(grok(?:-[0-9a-f-]{36})?)/profile', url.path)
+            if grok_profile and self.inbox.nuncio and (grok_profile[1] == 'grok' or GROK_ROUTE.fullmatch(grok_profile[1])):
+                change = self.read_body() if self.command == 'POST' else None
+                self.json(self.inbox.nuncio.profile(grok_profile[1], change))
                 return
             if self.command == 'POST' and url.path == '/api/grok/computer' and self.inbox.nuncio:
                 self.read_body()

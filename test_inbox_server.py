@@ -1,3 +1,4 @@
+import base64
 from contextlib import closing
 from email.message import Message
 from io import BytesIO
@@ -10,7 +11,7 @@ from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from inbox_server import Handler, Inbox, InboxError, grok_messages
-from dot_matrix import BOT, OWNER, DotConversation, DotError, DotMatrix
+from dot_matrix import BOT, OWNER, DotConversation, DotError, DotMatrix, message_from_event
 from grok_nuncio import GrokError, Nuncio
 from messages_mac import MacMessages, MessagesError, attributed_text
 
@@ -140,6 +141,31 @@ class InboxTests(unittest.TestCase):
             self.assertEqual(sent['attachmentName'], 'file.txt')
             self.assertEqual(sent['clientNonce'], receipt['sentMessageId'])
             self.assertFalse(any('someone-else/messages' in url for url, _ in self.calls))
+
+    def test_grok_profile_edits_the_exact_bot_and_updates_the_roster(self):
+        first = '11111111-1111-1111-1111-111111111111'
+        second = '22222222-2222-2222-2222-222222222222'
+        connector = Nuncio('/unused')
+        connector.node = 'node'
+        connector.agent = first
+        connector.bots = {first: 'First', second: 'Second'}
+        saved = {'name': 'Scout', 'avatarShape': 'hex', 'avatarColor': 'violet',
+                 'profile': {'shape': 'hex', 'color': '#9159fe'}}
+        with patch('grok_nuncio.subprocess.run') as run:
+            run.return_value = MagicMock(returncode=0, stdout=json.dumps(saved).encode())
+            self.assertEqual(connector.profile(f'grok-{second}', {'name': 'Scout', 'avatarShape': 'hex',
+                                                                   'avatarColor': 'violet', 'other': 'x'}), saved)
+            self.assertEqual(json.loads(run.call_args.kwargs['input']),
+                             {'agentId': second, 'name': 'Scout', 'avatarShape': 'hex', 'avatarColor': 'violet'})
+            for bad in ({}, {'name': 4}, {'other': 'x'}):
+                with self.assertRaises(GrokError):
+                    connector.profile('grok', bad)
+            self.assertEqual(run.call_count, 1)
+            run.return_value = MagicMock(returncode=1, stdout=b'{"error":"Unknown Grok avatar shape."}')
+            with self.assertRaisesRegex(GrokError, 'Unknown Grok avatar shape'):
+                connector.profile('grok', {'avatarShape': 'star'})
+        self.assertEqual(connector.bots[second], 'Scout')
+        self.assertEqual(connector.feed[second]['profile'], saved['profile'])
 
     def test_fo_phone_matches_only_the_exact_existing_chat(self):
         self.inbox.fo_contact = '+15555550123'
@@ -648,6 +674,101 @@ class NewConnectorTests(unittest.TestCase):
                 connector.computer(offer)
             provision.assert_called_once()
 
+    def test_dot_profile_reads_and_patches_through_the_linked_room(self):
+        with tempfile.TemporaryDirectory() as directory:
+            connector = DotMatrix(Path(directory))
+            connector.select_account('linked')
+            connector.room = '!dot:mossline.localhost'
+            connector.computer_available = True
+            reply = {'name': 'Moss', 'avatar': 'pirate', 'avatars': ['pirate', 'cowboy'], 'rendered': False}
+            with patch.object(connector, 'provision', return_value=reply) as provision, \
+                    patch('dot_matrix.CHARACTERS.list', return_value=[]), \
+                    patch('dot_matrix.CHARACTERS.appearances', return_value={}):
+                self.assertEqual(connector.editable_profile(), {**reply, 'character': None, 'characters': [],
+                                                                'kept': False, 'locked': False})
+                provision.assert_called_with('/clovy/profile/%21dot%3Amossline.localhost',
+                                             body=None, method=None, timeout=75)
+                connector.editable_profile({'name': 'Moss', 'extra': 'ignored'})
+                provision.assert_called_with('/clovy/profile/%21dot%3Amossline.localhost',
+                                             body={'name': 'Moss'}, method='PATCH', timeout=75)
+                for bad in ({}, {'name': 7}, {'avatar': 'pirate'}, {'character': ['alfred']}, {'character': 'kept'}):
+                    with self.assertRaises(DotError):
+                        connector.editable_profile(bad)
+                self.assertEqual(provision.call_count, 2)
+            with patch.object(connector, 'provision', return_value={**reply, 'avatar': 'unknown'}):
+                self.assertIsNone(connector.editable_profile()['avatar'])
+            connector.computer_available = False
+            with self.assertRaises(DotError):
+                connector.editable_profile()
+
+    def test_dot_character_uploads_a_preset_and_restores_the_kept_one(self):
+        own = {'schemaVersion': 2, 'shape': 'circle_two_ears', 'color': 'pink'}
+        alfred = {'schemaVersion': 3, 'shape': 'rounded_triangle', 'hereCharacter': {'id': 'alfred', 'name': 'Alfred'}}
+        catalog = [{'id': 'alfred', 'title': 'Alfred'}]
+        base = {'name': 'Dot', 'avatars': [], 'rendered': True, 'restorable': True}
+        wearing_own = {**base, 'appearance': own, 'bundle': 'b' * 64}
+        wearing_alfred = {**base, 'appearance': alfred, 'bundle': 'c' * 64, 'character': 'alfred'}
+        # A preset as ChatGPT ships it is not the user's own design; a restyled one is.
+        presets = {'alfred': alfred}
+        self.assertFalse(DotConversation.own_character(wearing_alfred, presets))
+        self.assertTrue(DotConversation.own_character({**wearing_alfred, 'appearance': {**alfred, 'color': 'pink'}}, presets))
+        self.assertTrue(DotConversation.own_character(wearing_own, presets))
+        with tempfile.TemporaryDirectory() as directory:
+            connector = DotMatrix(Path(directory))
+            connector.select_account('linked')
+            connector.room = '!dot:mossline.localhost'
+            connector.computer_available = True
+            connector.profile_media = ('key', 'media')
+            with patch.object(connector, 'provision', return_value=wearing_own) as provision, \
+                    patch.object(connector, 'avatar', return_value=('image/png', b'own-picture')), \
+                    patch('dot_matrix.CHARACTERS.list', return_value=catalog), \
+                    patch('dot_matrix.CHARACTERS.appearances', return_value={'alfred': alfred}), \
+                    patch('dot_matrix.CHARACTERS.bundle', return_value='c' * 64), \
+                    patch('dot_matrix.CHARACTERS.get', return_value=({'id': 'alfred', 'appearance': alfred}, b'portrait')):
+                profile = connector.editable_profile()
+                self.assertEqual((profile['character'], profile['kept'], profile['locked'], profile['characters']),
+                                 ('kept', True, False, catalog))
+                self.assertEqual(connector.kept_picture(), ('image/png', b'own-picture'))
+
+                provision.side_effect = [wearing_own, wearing_alfred]
+                profile = connector.editable_profile({'character': 'alfred'})
+                body = provision.call_args.kwargs['body']
+                self.assertEqual(body['character'], {'appearance': alfred, 'picture': 'cG9ydHJhaXQ=', 'bundle': 'c' * 64})
+                self.assertEqual((profile['character'], profile['kept'], profile['locked']), ('alfred', True, False))
+
+                # Reading the preset back keeps the user's design for later.
+                provision.side_effect = None
+                provision.return_value = wearing_alfred
+                connector.editable_profile()
+                self.assertEqual(connector.kept_picture(), ('image/png', b'own-picture'))
+
+                provision.return_value = wearing_own
+                self.assertEqual(connector.editable_profile({'character': 'kept'})['character'], 'kept')
+                self.assertEqual(provision.call_args.kwargs['body'], {'character': {
+                    'appearance': own, 'picture': base64.b64encode(b'own-picture').decode(), 'bundle': 'b' * 64}})
+            with patch('dot_matrix.CHARACTERS.get', return_value=(None, None)), \
+                    patch.object(connector, 'provision') as provision:
+                with self.assertRaises(DotError):
+                    connector.editable_profile({'character': 'stranger'})
+                provision.assert_not_called()
+
+    def test_dot_character_never_replaces_a_design_it_cannot_keep(self):
+        unsaveable = {'name': 'Dot', 'avatars': [], 'rendered': True, 'restorable': False}
+        with tempfile.TemporaryDirectory() as directory:
+            connector = DotMatrix(Path(directory))
+            connector.select_account('linked')
+            connector.room = '!dot:mossline.localhost'
+            connector.computer_available = True
+            with patch.object(connector, 'provision', return_value=unsaveable) as provision, \
+                    patch('dot_matrix.CHARACTERS.list', return_value=[{'id': 'alfred', 'title': 'Alfred'}]), \
+                    patch('dot_matrix.CHARACTERS.appearances', return_value={'alfred': {}}), \
+                    patch('dot_matrix.CHARACTERS.bundle', return_value=None), \
+                    patch('dot_matrix.CHARACTERS.get', return_value=({'id': 'alfred', 'appearance': {}}, b'portrait')):
+                self.assertTrue(connector.editable_profile()['locked'])
+                with self.assertRaises(DotError):
+                    connector.editable_profile({'character': 'alfred'})
+                self.assertEqual([call.kwargs['body'] for call in provision.call_args_list], [None, None])
+
     def test_dot_sync_uses_cursor_and_filters_unrelated_rooms(self):
         connector = DotMatrix()
         connector.room = '!dot:mossline.localhost'
@@ -669,6 +790,18 @@ class NewConnectorTests(unittest.TestCase):
             self.assertEqual([(row['id'], row['self']) for row in connector.history()],
                              [('$out', True), ('$reply', False)])
         self.assertEqual(parse_qs(urlsplit(matrix.call_args.args[0]).query)['since'], ['first'])
+
+    def test_dot_messages_typed_in_chatgpt_are_the_users_own(self):
+        def sent_by(sender):
+            event = {'type': 'm.room.message', 'event_id': '$one', 'sender': sender,
+                     'origin_server_ts': 1600000000000, 'content': {'msgtype': 'm.text', 'body': 'Hi'}}
+            return message_from_event(event)[1]['self']
+
+        self.assertTrue(sent_by(OWNER))
+        self.assertTrue(sent_by('@dots_human=3aaccount=3auser:mossline.localhost'))
+        self.assertFalse(sent_by('@dots_dot=3aaccount=3adot:mossline.localhost'))
+        self.assertFalse(sent_by('@dots_human=3aaccount=3auser:elsewhere.example'))
+        self.assertFalse(sent_by(BOT))
 
     def test_dot_older_messages_keep_the_cursor_and_matrix_owner_separate(self):
         with tempfile.TemporaryDirectory() as scratch:

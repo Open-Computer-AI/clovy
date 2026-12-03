@@ -16,6 +16,7 @@ from dot_matrix import SUPPORT, write_private
 INSTALLED = SUPPORT / 'runtime/grokbot/node_modules/.bin/grokbot'
 FEED = Path(__file__).with_name('grok_feed.mjs')
 ATTACHMENT_SENDER = Path(__file__).with_name('grok_attachment.mjs')
+PROFILE_EDITOR = Path(__file__).with_name('grok_profile.mjs')
 CACHE = SUPPORT / 'grok' / 'history-cache.json'
 
 
@@ -298,6 +299,37 @@ class Nuncio:
         if result.returncode != 0:
             raise GrokError(receipt.get('error', 'Grok did not confirm the attachment send.'))
         return {**receipt, 'sentMessageId': nonce}
+
+    def profile(self, route, change=None):
+        """Read a bot's name and avatar, or change them through Nuncio's gateway updateAgent."""
+        if not self.node:
+            raise GrokError('Editing bots is unavailable through this Grok connection.')
+        with self.lock:
+            agent = self.resolve(route)
+        edit = {}
+        if change is not None:
+            edit = {key: change[key] for key in ('name', 'avatarShape', 'avatarColor')
+                    if isinstance(change, dict) and change.get(key) is not None}
+            if not edit or not all(isinstance(value, str) for value in edit.values()):
+                raise GrokError('Send a name or an avatar.')
+        cli = str(Path(self.executable).resolve())
+        try:
+            result = subprocess.run(
+                [self.node, str(PROFILE_EDITOR), cli],
+                input=json.dumps({'agentId': agent, **edit}).encode(), capture_output=True, timeout=45,
+            )
+            reply = json.loads(result.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            raise GrokError('Grok did not answer. Try again in a moment.') from error
+        if result.returncode != 0 or not isinstance(reply, dict) or not isinstance(reply.get('name'), str):
+            raise GrokError(reply.get('error') if isinstance(reply, dict) and isinstance(reply.get('error'), str)
+                            else 'Grok could not update this bot.')
+        with self.lock:
+            if agent in self.bots:
+                self.bots[agent] = reply['name']
+                self.publish(agent, {'profile': reply['profile']})
+        return {'name': reply['name'], 'avatarShape': reply.get('avatarShape'),
+                'avatarColor': reply.get('avatarColor'), 'profile': reply['profile']}
 
     def run(self, command, *arguments, route='grok'):
         with self.lock:

@@ -1,5 +1,6 @@
 """Run the local Dot bridge and read its Matrix portal."""
 
+import base64
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -15,6 +16,8 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from dot_characters import CHARACTERS
+
 
 SUPPORT = Path.home() / 'Library/Application Support/Mossline'
 SERVER = 'mossline.localhost'
@@ -24,10 +27,16 @@ MATRIX = f'http://127.0.0.1:{MATRIX_PORT}'
 BRIDGE = f'http://127.0.0.1:{BRIDGE_PORT}/_matrix/provision/v3'
 OWNER = f'@mossline:{SERVER}'
 BOT = f'@dotsbot:{SERVER}'
+# Messages typed in the ChatGPT app reach Matrix from the bridge's ghost for the
+# signed-in ChatGPT user ("human:<account>:<user>"), not from OWNER.
+HUMAN_GHOST = re.compile(r'@dots_human=3a[^:]+:' + re.escape(SERVER))
 PROVISION_OWNER = '?' + urlencode({'user_id': OWNER})
 AVATAR_LIMIT = 4 << 20
 ATTACHMENT_LIMIT = 20 << 20  # chatgpt-dots MaxUploadSize
 DOT_ROUTE = re.compile(r'dot(?:-[a-f0-9]{24})?')
+# A custom character Clovy replaced with a preset, kept so it can be put back.
+KEPT_CHARACTERS = 'clovy-kept-characters.json'
+KEPT_LOCK = threading.Lock()
 
 
 class DotError(Exception):
@@ -241,6 +250,145 @@ class DotConversation:
         if not isinstance(answer, str) or not answer.startswith('v=0'):
             raise DotError('Dot returned an invalid video answer.')
         return {'answer': answer}
+
+    def editable_profile(self, change=None):
+        """Read Dot's name and character from ChatGPT, or change them first.
+
+        The patched bridge PATCHes ChatGPT's /tbo/{id}, the same call ChatGPT's own
+        Dot editor makes, then re-syncs the room's name and avatar into Matrix. A
+        character is one of ChatGPT's presets, whose portrait is uploaded as its saved
+        picture the way ChatGPT's editor uploads its render, or the user's own design,
+        which Clovy keeps with its picture before replacing it so it can be saved back."""
+        with self.lock:
+            if not self.room or not self.computer_available:
+                raise DotError('Connect your Dot to edit it.')
+            room, account = self.room, self.account
+        kept_key = hashlib.sha256(f'{account}\0{room}'.encode()).hexdigest()
+        body = None
+        if change is not None:
+            name, character = change.get('name'), change.get('character')
+            if (name is None and character is None or name is not None and not isinstance(name, str)
+                    or character is not None and not isinstance(character, str)):
+                raise DotError('Send a name or a character.')
+            body = {} if name is None else {'name': name}
+            if character == 'kept':
+                kept = self.kept_character(kept_key)
+                if not kept or not kept.get('picture'):
+                    raise DotError('Your own character is no longer available.')
+                body['character'] = {'appearance': kept['appearance'], 'picture': kept['picture'],
+                                     **({'bundle': kept['bundle']} if kept.get('bundle') else {})}
+            elif character is not None:
+                preset, picture = CHARACTERS.get(character)
+                if not preset:
+                    raise DotError('That character is not available in your ChatGPT app.')
+                bundle = CHARACTERS.bundle()
+                body['character'] = {'appearance': preset['appearance'],
+                                     'picture': base64.b64encode(picture).decode(),
+                                     **({'bundle': bundle} if bundle else {})}
+        presets = CHARACTERS.appearances()
+        if body and 'character' in body and change.get('character') != 'kept':
+            # Never replace the user's own design unless Clovy holds a copy to put back.
+            current = self.provision_profile(room, None)
+            if self.own_character(current, presets) and not self.keep_character(kept_key, current):
+                raise DotError('Clovy can\'t keep a copy of this character to switch back to, '
+                               'so change it in the ChatGPT app.')
+        result = self.provision_profile(room, body)
+        with self.lock:
+            if self.room != room or self.account != account:
+                raise DotError('The linked Dot changed.')
+        avatars = result.get('avatars') if isinstance(result, dict) else None
+        if not isinstance(avatars, list) or not all(isinstance(item, str) for item in avatars):
+            raise DotError('ChatGPT returned an unexpected Dot profile.')
+        characters = CHARACTERS.list()
+        own = self.own_character(result, presets)
+        current = None if own else result.get('character')
+        if not isinstance(current, str) or current not in presets:
+            current = None
+        if own and body is None:
+            self.keep_character(kept_key, result)
+        kept = self.kept_character(kept_key)
+        restorable = bool(kept and kept.get('picture'))
+        if own and restorable and kept['appearance'] == result.get('appearance'):
+            current = 'kept'
+        avatar = result.get('avatar')
+        return {'name': str(result.get('name') or ''), 'avatar': avatar if avatar in avatars else None,
+                'avatars': avatars, 'rendered': result.get('rendered') is True,
+                'character': current, 'characters': characters, 'kept': restorable,
+                # A design Clovy cannot save back is left alone.
+                'locked': own and current != 'kept'}
+
+    @staticmethod
+    def own_character(profile, presets):
+        """Whether the Dot wears a character of the user's own rather than a preset as
+        ChatGPT ships it; a preset with a changed texture or color counts as their own."""
+        if not isinstance(profile, dict) or profile.get('rendered') is not True:
+            return False
+        preset = presets.get(profile.get('character'))
+        return preset is None or preset != profile.get('appearance')
+
+    def provision_profile(self, room, body):
+        try:
+            return self.provision('/clovy/profile/' + quote(room, safe=''), body=body,
+                                  method='PATCH' if body else None, timeout=75)
+        except HTTPError as error:
+            detail = error.read(180).decode(errors='replace').strip()
+            if error.code == 400 and detail and len(detail) < 120:
+                raise DotError(detail.rstrip('.') + '.') from error
+            if re.fullmatch(r'ChatGPT rejected the Dot profile request \(HTTP [1-5][0-9]{2}\)', detail):
+                raise DotError(detail + '.') from error
+            raise DotError('Could not reach ChatGPT to update Dot.') from error
+        except (OSError, ValueError) as error:
+            raise DotError('Could not reach ChatGPT to update Dot.') from error
+
+    def kept_characters(self):
+        try:
+            kept = json.loads((self.data / KEPT_CHARACTERS).read_text())
+        except (OSError, ValueError):
+            return {}
+        return kept if isinstance(kept, dict) else {}
+
+    def kept_character(self, key):
+        with KEPT_LOCK:
+            entry = self.kept_characters().get(key)
+        if not isinstance(entry, dict) or not isinstance(entry.get('appearance'), dict):
+            return None
+        return entry
+
+    def keep_character(self, key, profile):
+        """Keep the user's own character and its current picture; True if it is kept."""
+        appearance = profile.get('appearance')
+        if profile.get('restorable') is not True or not isinstance(appearance, dict):
+            return False
+        bundle = profile.get('bundle') if isinstance(profile.get('bundle'), str) else ''
+        with KEPT_LOCK:
+            entry = self.kept_characters().get(key)
+        if isinstance(entry, dict) and entry.get('appearance') == appearance and entry.get('picture'):
+            return True
+        with self.lock:
+            media = self.profile_media
+        picture = self.avatar(media[0]) if media else None
+        if not picture or picture[0] != 'image/png':
+            return False
+        with KEPT_LOCK:
+            kept = self.kept_characters()
+            kept[key] = {'appearance': appearance, 'bundle': bundle, 'type': picture[0],
+                         'picture': base64.b64encode(picture[1]).decode()}
+            self.data.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_private(self.data / KEPT_CHARACTERS, kept, compact=True)
+        return True
+
+    def kept_picture(self):
+        with self.lock:
+            if not self.room or not self.account:
+                return None
+            key = hashlib.sha256(f'{self.account}\0{self.room}'.encode()).hexdigest()
+        entry = self.kept_character(key)
+        if not entry or entry.get('type') not in ('image/png', 'image/jpeg', 'image/gif'):
+            return None
+        try:
+            return entry['type'], base64.b64decode(entry['picture'], validate=True)
+        except (KeyError, TypeError, ValueError):
+            return None
 
     def history(self):
         with self.lock:
@@ -645,8 +793,10 @@ def message_from_event(event):
     timestamp = event.get('origin_server_ts')
     attachment = bool(content.get('url') or content.get('file'))
     filename = content.get('filename') if attachment else None
+    sender = event.get('sender') or ''
     return event['event_id'], {
-        'id': event['event_id'], 'text': body, 'self': event.get('sender') == OWNER,
+        'id': event['event_id'], 'text': body,
+        'self': sender == OWNER or bool(HUMAN_GHOST.fullmatch(sender)),
         'timestamp': datetime.fromtimestamp(timestamp / 1000, timezone.utc).isoformat() if timestamp else None,
         **({'attachment': True} if attachment else {}),
         **({'attachmentName': filename} if isinstance(filename, str) and filename else {}),

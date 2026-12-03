@@ -1,5 +1,5 @@
-const shapes = ["blob", "pebble", "squircle", "tablet", "wedge", "hex", "cloud", "teardrop"];
-const colors = new Map([
+export const shapes = ["blob", "pebble", "squircle", "tablet", "wedge", "hex", "cloud", "teardrop"];
+export const colors = new Map([
   ["brown", "#936439"], ["red", "#ff263c"], ["orange", "#ff6700"], ["yellow", "#ff9800"],
   ["green", "#00c972"], ["cyan", "#00bca6"], ["blue", "#1084fe"], ["violet", "#9159fe"],
   ["magenta", "#ff309b"], ["gray", "#777777"],
