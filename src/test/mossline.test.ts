@@ -376,12 +376,14 @@ describe("Mossline", () => {
     render(createElement(Mossline));
     const sidebar = screen.getByRole("navigation", { name: "Inbox" });
     fireEvent.click(within(sidebar).getByRole("button", { name: /^Dot/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Dot details" }));
-    const details = screen.getByRole("region", { name: "Dot details" });
-    fireEvent.change(within(details).getByRole("textbox", { name: "Display name in Clovy" }), {
-      target: { value: "Studio" },
+    fireEvent.click(screen.getByRole("button", { name: "Edit Dot" }));
+    const editor = screen.getByRole("dialog", { name: "Edit Dot" });
+    expect(editor).toHaveTextContent("Only in Clovy.");
+    fireEvent.change(within(editor).getByRole("textbox", { name: "Name" }), {
+      target: { value: "  Studio " },
     });
-    fireEvent.click(within(details).getByRole("button", { name: "Save" }));
+    fireEvent.click(within(editor).getByRole("button", { name: "Save" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.getByRole("textbox", { name: "Message Studio" })).toBeVisible();
     expect(within(sidebar).getByRole("button", { name: /^Studio/ })).toHaveAttribute(
       "aria-current",
@@ -475,12 +477,11 @@ describe("Mossline", () => {
     vi.stubGlobal("fetch", transport);
     render(createElement(Mossline));
     await act(async () => fireEvent.click(screen.getAllByRole("button", { name: "Dot" })[0]));
-    fireEvent.click(screen.getByRole("button", { name: "Dot details" }));
     await act(async () =>
-      fireEvent.click(screen.getByRole("button", { name: "Your Dot’s browser" })),
+      fireEvent.click(screen.getByRole("button", { name: "Open Your Dot’s browser" })),
     );
     expect(screen.getByRole("region", { name: "Dot conversation" })).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Open browser panel" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open Your Dot’s browser" })).toBeNull();
     expect(screen.getByRole("button", { name: "Close computer view" })).toHaveAttribute(
       "aria-expanded",
       "true",
@@ -531,12 +532,12 @@ describe("Mossline", () => {
     render(createElement(Mossline));
     await act(async () => fireEvent.click(screen.getAllByRole("button", { name: "Grok Bot" })[0]));
     expect(transport.mock.calls.some(([path]) => path === "/api/grok/computer")).toBe(false);
-    const toggle = screen.getByRole("button", { name: "Open browser panel" });
+    const toggle = screen.getByRole("button", { name: "Open Shared Grok computer" });
     const composer = screen.getByRole("textbox", { name: "Message Grok Bot" });
     fireEvent.change(composer, { target: { value: "Keep my draft\nSecond line" } });
     await act(async () => fireEvent.click(toggle));
     expect(screen.getByRole("button", { name: "Close computer view" })).toBe(toggle);
-    expect(screen.queryByRole("button", { name: "Open browser panel" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open Shared Grok computer" })).toBeNull();
     expect(screen.getByRole("region", { name: "Grok Bot conversation" })).toBeVisible();
     const frame = screen.getByTitle("Live view of the shared Grok computer");
     expect(frame).toHaveAttribute("src", url);
@@ -584,10 +585,94 @@ describe("Mossline", () => {
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(frame).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Open browser panel" })).toBe(toggle);
+    expect(screen.getByRole("button", { name: "Open Shared Grok computer" })).toBe(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(toggle).toHaveFocus();
     expect(composer).toHaveValue("Keep my draft\nSecond line");
+  });
+
+  it("renames a live Dot in ChatGPT and shows its character avatar as read-only", async () => {
+    localStorage.removeItem("mossline:mode");
+    localStorage.setItem("mossline:agentAliases", JSON.stringify({ dot: "Old alias" }));
+    const transport = vi.fn(async (path: string, options?: RequestInit) => {
+      if (path.startsWith("/api/status")) {
+        return Response.json({
+          statuses: { dot: { label: "Connected", ready: true, dotComputer: true } },
+          beeper: "",
+        });
+      }
+      if (path === "/api/messages/dot") return Response.json([]);
+      if (path === "/api/dot/profile") {
+        const body = options?.body ? JSON.parse(String(options.body)) : {};
+        return Response.json({ name: body.name ?? "dot", rendered: true });
+      }
+      return Response.json({ service: "agent-hub" });
+    });
+    vi.stubGlobal("fetch", transport);
+    render(createElement(Mossline));
+    await act(async () => fireEvent.click(screen.getAllByRole("button", { name: "Old alias" })[0]));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Edit Old alias" })));
+    const editor = screen.getByRole("dialog", { name: "Edit Old alias" });
+    const field = within(editor).getByRole("textbox", { name: "Name" });
+    expect(field).toHaveValue("dot");
+    expect(editor).toHaveTextContent("Renames your Dot in ChatGPT too.");
+    expect(editor).toHaveTextContent("This Dot is a ChatGPT character.");
+    expect(within(editor).queryByRole("radio")).toBeNull();
+    const save = within(editor).getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+    fireEvent.change(field, { target: { value: "Moss" } });
+    await act(async () => fireEvent.click(save));
+    const writes = transport.mock.calls.filter(
+      ([path, options]) => path === "/api/dot/profile" && options?.body,
+    );
+    expect(writes.map(([, options]) => JSON.parse(String(options?.body)))).toEqual([
+      { name: "Moss" },
+    ]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(JSON.parse(localStorage.getItem("mossline:agentAliases") || "{}")).toEqual({});
+  });
+
+  it("changes a Grok bot's name, shape and color through Nuncio", async () => {
+    localStorage.removeItem("mossline:mode");
+    const transport = vi.fn(async (path: string, options?: RequestInit) => {
+      if (path === "/api/status") {
+        return Response.json({
+          statuses: { grok: { label: "Connected", ready: true, feed: true } },
+          beeper: "",
+        });
+      }
+      if (path.startsWith("/api/grok/updates")) return new Promise<Response>(() => {});
+      if (path === "/api/messages/grok") return Response.json([]);
+      if (path === "/api/grok/profile") {
+        if (options?.body)
+          return Response.json({ error: "Unknown Grok avatar shape." }, { status: 400 });
+        return Response.json({ name: "Grok Bot", avatarShape: "blob", avatarColor: "black" });
+      }
+      return Response.json({ service: "agent-hub" });
+    });
+    vi.stubGlobal("fetch", transport);
+    render(createElement(Mossline));
+    await act(async () => fireEvent.click(screen.getAllByRole("button", { name: "Grok Bot" })[0]));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Edit Grok Bot" })));
+    const editor = screen.getByRole("dialog", { name: "Edit Grok Bot" });
+    expect(within(editor).getByRole("radio", { name: "Shape blob" })).toBeChecked();
+    expect(within(editor).getByRole("radio", { name: "Color black" })).toBeChecked();
+    fireEvent.click(within(editor).getByRole("radio", { name: "Shape hex" }));
+    fireEvent.click(within(editor).getByRole("radio", { name: "Color violet" }));
+    expect(editor.querySelector(".mossline-editor-hero [data-shape]")).toHaveAttribute(
+      "data-shape",
+      "hex",
+    );
+    await act(async () => fireEvent.click(within(editor).getByRole("button", { name: "Save" })));
+    const write = transport.mock.calls.find(
+      ([path, options]) => path === "/api/grok/profile" && options?.body,
+    );
+    expect(JSON.parse(String(write?.[1]?.body))).toEqual({
+      avatarShape: "hex",
+      avatarColor: "violet",
+    });
+    expect(within(editor).getByRole("alert")).toHaveTextContent("Unknown Grok avatar shape.");
+    expect(screen.getByRole("dialog", { name: "Edit Grok Bot" })).toBe(editor);
   });
 
   it("reuses setup cards to confirm a subset of the shared iMessage chats", () => {

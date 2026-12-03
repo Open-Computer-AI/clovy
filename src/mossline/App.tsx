@@ -5,7 +5,7 @@ import { IconChevronLeftSmall } from "central-icons/IconChevronLeftSmall";
 import { IconCrossSmall } from "central-icons/IconCrossSmall";
 import { IconGlobe } from "central-icons/IconGlobe";
 import { IconSettingsGear4 } from "central-icons/IconSettingsGear4";
-import { IconSidebarSimpleRightWide } from "central-icons/IconSidebarSimpleRightWide";
+import { IconStudioDisplay } from "central-icons/IconStudioDisplay";
 import {
   type CSSProperties,
   Fragment,
@@ -41,7 +41,7 @@ import { clovyHomeDayKey, clovyHomeDayLabel } from "../lib/clovy-home";
 import { isMacLikePlatform, isPrimaryShortcut } from "../lib/platform";
 import { useDismiss } from "../lib/use-dismiss";
 import { useScrollFade } from "../lib/use-scroll-fade";
-import { AgentDetails } from "./AgentDetails";
+import { AgentEditor, type EditorTarget } from "./AgentEditor";
 import { BrowserResizeHandle } from "./BrowserResizeHandle";
 import { DotComputer } from "./DotComputer";
 import { GrokComputer } from "./GrokComputer";
@@ -556,7 +556,7 @@ function Thread({
 export function Mossline() {
   const nativeTitlebar = isTauri() && isMacLikePlatform();
   const [view, setView] = useState<View>("instinct");
-  const [agentPanel, setAgentPanel] = useState<"details" | "computer" | null>(null);
+  const [agentPanel, setAgentPanel] = useState<"editor" | "computer" | null>(null);
   const [lastAgent, setLastAgent] = useState<AgentId>("instinct");
   const [narrowChat, setNarrowChat] = useState(false);
   const [narrowLayout, setNarrowLayout] = useState(() => matchMedia("(max-width: 620px)").matches);
@@ -581,14 +581,12 @@ export function Mossline() {
   const [provider, setProvider] = useState<Provider | null>(null);
   const search = useRef<HTMLInputElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
-  const profile = useRef<HTMLElement>(null);
   const browserButton = useRef<HTMLButtonElement>(null);
   const sidebarButton = useRef<HTMLButtonElement>(null);
   const active = view === "settings" || view === "instinctSlack" ? lastAgent : view;
-  const closeDetails = useCallback(() => {
-    setAgentPanel((current) => (current === "details" ? null : current));
+  const closeEditor = useCallback(() => {
+    setAgentPanel((current) => (current === "editor" ? null : current));
   }, []);
-  useDismiss(profile, agentPanel === "details", closeDetails);
   const openSearch = useCallback(() => {
     setQuery("");
     setActiveResult(0);
@@ -798,6 +796,18 @@ export function Mossline() {
     const next = { ...aliases, [active]: label || undefined };
     setAliases(next);
     saveValue("agentAliases", next);
+  };
+  // Dot and Grok rename at the provider; iMessage and Slack agents only in Clovy.
+  const editorTarget: EditorTarget =
+    usingLive && isDot(active) && connection?.dotComputer
+      ? { kind: "dot", route: active }
+      : usingLive && isGrok(active) && connection?.ready && connection.feed
+        ? { kind: "grok", route: active }
+        : { kind: "local" };
+  const profileSaved = () => {
+    inbox.recheck();
+    // The Dots bridge copies ChatGPT's new name into Matrix on its next poll.
+    if (isDot(active)) window.setTimeout(inbox.recheck, 4000);
   };
   const phase = usingLive ? conversationPhase(connection, sync, inbox.serviceNotice) : "ready";
   const ready = !usingLive || Boolean(connection?.ready && sync?.messages && !inbox.serviceNotice);
@@ -1055,28 +1065,24 @@ export function Mossline() {
             {viewerLabel && (
               <HoverTip
                 className="mossline-browser-toggle"
-                tip={viewing ? "Close computer view" : viewerLabel}
+                tip={viewing ? "Close computer" : viewerLabel}
                 compact
               >
                 <button
                   type="button"
                   className="icon-button"
                   ref={browserButton}
-                  aria-label={viewing ? "Close computer view" : "Open browser panel"}
+                  aria-label={viewing ? "Close computer view" : `Open ${viewerLabel}`}
                   aria-expanded={viewing}
                   aria-controls={viewing ? "mossline-browser-panel" : undefined}
                   onClick={viewing ? closeViewer : showViewer}
                 >
-                  {viewing ? (
-                    <IconCrossSmall size={16} />
-                  ) : (
-                    <IconSidebarSimpleRightWide size={18} />
-                  )}
+                  {viewing ? <IconCrossSmall size={16} /> : <IconStudioDisplay size={18} />}
                 </button>
               </HoverTip>
             )}
             <div className="mossline-conversation">
-              <header className="detail-bar mossline-agent-header" ref={profile}>
+              <header className="detail-bar mossline-agent-header">
                 <button
                   type="button"
                   className="icon-button mossline-back"
@@ -1091,10 +1097,10 @@ export function Mossline() {
                 <button
                   type="button"
                   className="mossline-agent-identity"
-                  aria-label={`${name} details`}
-                  aria-controls={agentPanel === "details" ? "mossline-profile" : undefined}
-                  aria-expanded={agentPanel === "details"}
-                  onClick={() => setAgentPanel(agentPanel === "details" ? null : "details")}
+                  aria-label={`Edit ${name}`}
+                  aria-haspopup="dialog"
+                  aria-expanded={agentPanel === "editor"}
+                  onClick={() => setAgentPanel("editor")}
                 >
                   <Avatar
                     id={active}
@@ -1103,7 +1109,19 @@ export function Mossline() {
                     grok={grok[active]}
                     animate={showOrb}
                   />
-                  <span>{name}</span>
+                  <span className="mossline-agent-name">
+                    <span>{name}</span>
+                    {/* Matches the Messages header chevron: 3.5 × 9.5 pt, 1.5 pt stroke. */}
+                    <svg width="5" height="11" viewBox="0 0 5 11" fill="none" aria-hidden="true">
+                      <path
+                        d="M1 1l3 4.5L1 10"
+                        stroke="currentColor"
+                        strokeWidth="1.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </span>
                 </button>
                 <span className="mossline-sr" aria-live="polite">
                   {responding
@@ -1112,25 +1130,27 @@ export function Mossline() {
                       ? grokActivityLabels[activity]
                       : ""}
                 </span>
-                {agentPanel === "details" && (
-                  <AgentDetails
+                {agentPanel === "editor" && (
+                  <AgentEditor
                     key={active}
+                    target={editorTarget}
                     name={name}
-                    providerName={info.name}
-                    channel={info.channel}
-                    activity={
-                      responding
-                        ? "Responding…"
-                        : activity && activity !== "idle"
-                          ? grokActivityLabels[activity]
-                          : undefined
+                    providerName={
+                      // Dot's own name, without the "· Account 2" tag Clovy adds.
+                      editorTarget.kind === "dot" ? dot?.name || "Dot" : info.name
                     }
-                    avatar={<Avatar id={active} dot={dot} grok={grok[active]} />}
+                    channel={info.channel}
                     alias={aliases[active] || ""}
-                    viewerLabel={viewerLabel}
-                    onOpenViewer={showViewer}
-                    onClose={closeDetails}
+                    renderAvatar={(preview) => (
+                      <Avatar
+                        id={active}
+                        dot={dot}
+                        grok={preview ? { profile: preview } : grok[active]}
+                      />
+                    )}
                     onRename={rename}
+                    onSaved={profileSaved}
+                    onClose={closeEditor}
                   />
                 )}
               </header>

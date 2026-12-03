@@ -95,6 +95,38 @@ export function dotIds(connections: Connections) {
   return ["dot" as const, ...ids];
 }
 export type GrokProfile = { shape?: string; color?: string };
+/** The shapes and colors Grok's sidebar draws (same values as Agent Hub's grok_avatar.mjs). */
+export const grokAvatarShapes = [
+  "blob",
+  "pebble",
+  "squircle",
+  "tablet",
+  "wedge",
+  "hex",
+  "cloud",
+  "teardrop",
+] as const;
+export const grokAvatarColors = {
+  black: "#000",
+  gray: "#777777",
+  brown: "#936439",
+  red: "#ff263c",
+  orange: "#ff6700",
+  yellow: "#ff9800",
+  green: "#00c972",
+  cyan: "#00bca6",
+  blue: "#1084fe",
+  violet: "#9159fe",
+  magenta: "#ff309b",
+} as const;
+export type GrokAvatarColor = keyof typeof grokAvatarColors;
+/** What the profile editor reads and writes for a Grok bot or a Dot. */
+export type EditableProfile = {
+  name: string;
+  avatarShape?: string | null;
+  avatarColor?: string | null;
+  rendered?: boolean;
+};
 export type GrokActivity = "idle" | "working" | "waiting";
 export type GrokPresentation = { profile?: GrokProfile; activity?: GrokActivity | null };
 export type GrokUpdate = {
