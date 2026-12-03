@@ -1,0 +1,653 @@
+"""Run the local Dot bridge and read its Matrix portal."""
+
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import threading
+import time
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+SUPPORT = Path.home() / 'Library/Application Support/Mossline'
+SERVER = 'mossline.localhost'
+MATRIX_PORT = 8396
+BRIDGE_PORT = 8397
+MATRIX = f'http://127.0.0.1:{MATRIX_PORT}'
+BRIDGE = f'http://127.0.0.1:{BRIDGE_PORT}/_matrix/provision/v3'
+OWNER = f'@mossline:{SERVER}'
+BOT = f'@dotsbot:{SERVER}'
+PROVISION_OWNER = '?' + urlencode({'user_id': OWNER})
+AVATAR_LIMIT = 4 << 20
+ATTACHMENT_LIMIT = 20 << 20  # chatgpt-dots MaxUploadSize
+DOT_ROUTE = re.compile(r'dot(?:-[a-f0-9]{24})?')
+
+
+class DotError(Exception):
+    """A Dot failure with UI-safe text."""
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def request(url, *, token=None, body=None, content_type='application/json', method=None, timeout=5):
+    headers = {'Accept': 'application/json'}
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    if body is not None:
+        headers['Content-Type'] = content_type
+        if not isinstance(body, bytes):
+            body = json.dumps(body).encode()
+    with build_opener(NoRedirect()).open(
+        Request(url, data=body, headers=headers, method=method), timeout=timeout,
+    ) as response:
+        return json.load(response)
+
+
+def write_private(path, data, *, compact=False):
+    temporary = path.with_suffix('.new')
+    with open(temporary, 'w', opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
+        if compact:
+            json.dump(data, out, separators=(',', ':'), ensure_ascii=False)
+        else:
+            json.dump(data, out, indent=2)
+    temporary.replace(path)
+
+
+class DotConversation:
+    def __init__(self, data, *, route='dot', token=None):
+        self.data = data
+        self.route = route
+        self.lock = threading.RLock()
+        self.archive_lock = threading.Lock()
+        self.token = token
+        self.room = None
+        self.account = None
+        self.cursor = None
+        self.timeline = {}
+        self.older_available = False
+        self.computer_available = False
+        self.archive_state = None
+        archive_file = 'history-cache.json' if route == 'dot' else f'{route}-history.json'
+        self.archive_path = data / archive_file
+        self.profile_media = None
+        self.typing_source = None
+
+    def matrix(self, endpoint, **kwargs):
+        return request(MATRIX + '/_matrix/client/v3' + endpoint, token=self.token, **kwargs)
+
+    def provision(self, endpoint, *, query=None, **kwargs):
+        params = urlencode({**(query or {}), 'user_id': OWNER})
+        return request(BRIDGE + endpoint + '?' + params, token=self.token, **kwargs)
+
+    def select_account(self, account):
+        with self.lock:
+            if self.account != account:
+                self.account = account
+                self.room = self.cursor = None
+                self.profile_media = None
+                self.typing_source = None
+                self.timeline.clear()
+
+    def archive_key(self):
+        with self.lock:
+            if not self.account or not self.room or not self.older_available:
+                return None
+            return hashlib.sha256(f'{self.account}\0{self.room}'.encode()).hexdigest()
+
+    def bridge_channel(self, events):
+        for item in events:
+            if item.get('type') not in ('m.bridge', 'uk.half-shot.bridge') or item.get('sender') != BOT:
+                continue
+            content = item.get('content', {})
+            channel = content.get('channel', {})
+            if (content.get('protocol', {}).get('id') == 'chatgpt-dots'
+                    and channel.get('fi.mau.receiver') == self.account):
+                return channel
+        return {}
+
+    def find_room(self, rooms=None):
+        if rooms is None:
+            rooms = self.joined_room_state()
+        matching = [room for room, events in rooms.items() if self.bridge_channel(events)]
+        return matching[0] if len(matching) == 1 else None
+
+    def joined_room_state(self):
+        scope = {'room': {'timeline': {'limit': 0}, 'state': {'types': ['m.bridge', 'm.room.member']}}}
+        rooms = self.matrix('/sync?' + urlencode({'timeout': 0, 'filter': json.dumps(scope)})).get('rooms', {})
+        for room, invite in rooms.get('invite', {}).items():
+            events = invite.get('invite_state', {}).get('events', [])
+            if any(event.get('type') == 'm.room.member' and event.get('state_key') == OWNER
+                   and event.get('sender') == BOT for event in events):
+                self.matrix('/join/' + quote(room, safe=''), body={})
+        rooms = {}
+        for room in self.matrix('/joined_rooms').get('joined_rooms', []):
+            events = self.matrix('/rooms/' + quote(room, safe='') + '/state')
+            if any(item.get('type') == 'm.room.create' and item.get('content', {}).get('type') == 'm.space'
+                   for item in events):
+                continue
+            rooms[room] = events
+        return rooms
+
+    def profile(self):
+        with self.lock:
+            self.profile_media = None
+            self.typing_source = None
+            if not self.account or not self.room:
+                return {}
+            try:
+                events = self.matrix('/rooms/' + quote(self.room, safe='') + '/state')
+            except (OSError, ValueError):
+                return {}
+            channel = self.bridge_channel(events)
+            name = channel.get('displayname')
+            image = channel.get('avatar_url')
+            profile = {'name': name.strip()} if isinstance(name, str) and name.strip() else {}
+            if channel:
+                members = [event['state_key'] for event in events
+                           if event.get('type') == 'm.room.member'
+                           and event.get('content', {}).get('membership') == 'join'
+                           and event.get('state_key', '').startswith('@dots_dot=3a')]
+                if len(members) == 1:
+                    key = hashlib.sha256(f'{self.account}\0{self.room}'.encode()).hexdigest()
+                    self.typing_source = (key, self.room, members[0])
+                    profile['activityKey'] = key
+            local = re.fullmatch(r'mxc://' + re.escape(SERVER) + r'/([A-Za-z0-9_-]+)',
+                                 image if isinstance(image, str) else '')
+            if local:
+                key = hashlib.sha256(f'{self.room}\0{image}'.encode()).hexdigest()
+                self.profile_media = (key, local[1])
+                profile['avatar'] = f'/api/{self.route}/avatar/{key}'
+            return profile
+
+    def avatar(self, key):
+        with self.lock:
+            media = self.profile_media
+            if not self.token or not media or media[0] != key:
+                return None
+            token = self.token
+        url = f'{MATRIX}/_matrix/client/v1/media/download/{SERVER}/{media[1]}'
+        source = Request(url, headers={'Authorization': 'Bearer ' + token})
+        try:
+            with build_opener(NoRedirect()).open(source, timeout=5) as response:
+                kind = response.headers.get_content_type()
+                if kind not in ('image/png', 'image/jpeg', 'image/gif'):
+                    return None
+                image = response.read(AVATAR_LIMIT + 1)
+        except OSError:
+            return None
+        with self.lock:
+            if image and len(image) <= AVATAR_LIMIT and self.profile_media == media:
+                return kind, image
+        return None
+
+    def activity(self, key, since):
+        with self.lock:
+            source = self.typing_source
+            if not source or source[0] != key or not self.token:
+                return None
+            token = self.token
+        _, room, member = source
+        exclude = {'types': []}
+        scope = {'presence': exclude, 'account_data': exclude, 'room': {
+            'rooms': [room], 'timeline': {'types': [], 'limit': 0}, 'state': exclude,
+            'account_data': exclude, 'ephemeral': {'types': ['m.typing']},
+        }}
+        params = {'timeout': 15000 if since else 0, 'filter': json.dumps(scope)}
+        if since:
+            params['since'] = since
+        result = request(MATRIX + '/_matrix/client/v3/sync?' + urlencode(params), token=token, timeout=20)
+        with self.lock:
+            if self.typing_source != source:
+                return None
+        updates = {'cursor': result['next_batch']}
+        if not since:
+            updates['typing'] = False
+        ephemeral = result.get('rooms', {}).get('join', {}).get(room, {}).get('ephemeral', {})
+        for event in ephemeral.get('events', []):
+            if event.get('type') == 'm.typing':
+                updates['typing'] = member in event.get('content', {}).get('user_ids', [])
+        return updates
+
+    def computer(self, offer):
+        with self.lock:
+            if not self.room or not self.computer_available:
+                raise DotError('Connect your Dot to open its cloud browser.')
+            room, account = self.room, self.account
+        if not isinstance(offer, str) or not offer.startswith('v=0\r\n') or len(offer) > 65536:
+            raise DotError('A browser video offer is required.')
+        try:
+            result = self.provision('/clovy/computer/' + quote(room, safe=''), body={'offer': offer}, timeout=50)
+            answer = result['answer']
+        except HTTPError as error:
+            detail = error.read(180).decode(errors='replace').strip()
+            if re.fullmatch(r'ChatGPT rejected the Dot viewer request \(HTTP [1-5][0-9]{2}\)', detail):
+                raise DotError(detail + '.') from error
+            raise DotError('Could not connect to Dot’s cloud browser.') from error
+        except (OSError, ValueError, KeyError) as error:
+            raise DotError('Could not connect to Dot’s cloud browser.') from error
+        with self.lock:
+            if self.room != room or self.account != account:
+                raise DotError('The linked Dot changed.')
+        if not isinstance(answer, str) or not answer.startswith('v=0'):
+            raise DotError('Dot returned an invalid video answer.')
+        return {'answer': answer}
+
+    def history(self):
+        with self.lock:
+            if not self.room:
+                raise DotError('Connect your existing Dot in Settings.')
+            scope = {'room': {'rooms': [self.room], 'timeline': {'limit': 100},
+                              'state': {'types': []}, 'ephemeral': {'types': []}}}
+            params = {'timeout': 0, 'filter': json.dumps(scope)}
+            if self.cursor:
+                params['since'] = self.cursor
+            result = self.matrix('/sync?' + urlencode(params))
+            room = result.get('rooms', {}).get('join', {}).get(self.room, {})
+            timeline = room.get('timeline', {})
+            events = timeline.get('events', [])
+            if timeline.get('limited'):
+                endpoint = '/rooms/' + quote(self.room, safe='') + '/messages?dir=b&limit=100'
+                events = list(reversed(self.matrix(endpoint).get('chunk', [])))
+                self.timeline.clear()
+            for event in events:
+                item = message_from_event(event)
+                if item:
+                    identifier, content = item
+                    self.timeline[identifier] = content
+                if event.get('type') == 'm.room.redaction':
+                    self.timeline.pop(event.get('redacts') or event.get('content', {}).get('redacts'), None)
+            self.cursor = result['next_batch']
+            output = sorted(self.timeline.values(), key=lambda message: message['timestamp'] or '')[-100:]
+            self.timeline = {entry['id']: entry for entry in output}
+            return output
+
+    def send(self, text, attachment=None):
+        with self.lock:
+            if not self.room:
+                raise DotError('Connect your existing Dot in Settings.')
+            room, account = self.room, self.account
+        content = {'msgtype': 'm.text', 'body': text}
+        if attachment:
+            name, mime, data = attachment
+            upload = MATRIX + '/_matrix/media/v3/upload?' + urlencode({'filename': name})
+            try:
+                mxc = request(upload, token=self.token, body=data, content_type=mime,
+                              method='POST', timeout=45)['content_uri']
+                if not isinstance(mxc, str) or not mxc.startswith('mxc://'):
+                    raise ValueError('Invalid Matrix media URI')
+            except HTTPError as error:
+                if error.code == 413:
+                    raise DotError('The Matrix server rejected this file size. Try a smaller file.') from error
+                raise DotError('Could not upload the attachment to the local Matrix server.') from error
+            except (OSError, KeyError, ValueError) as error:
+                raise DotError('Could not upload the attachment to the local Matrix server.') from error
+            media_type = mime.split('/', 1)[0]
+            content = {
+                'msgtype': 'm.' + (media_type if media_type in {'image', 'audio', 'video'} else 'file'),
+                'body': text or name, 'filename': name, 'url': mxc,
+                'info': {'mimetype': mime, 'size': len(data)},
+            }
+        with self.lock:
+            if (self.room, self.account) != (room, account):
+                raise DotError('The Dot account changed. Check the active chat before sending again.')
+            endpoint = f'/rooms/{quote(room, safe="")}/send/m.room.message/{secrets.token_hex(16)}'
+            self.matrix(endpoint, body=content, method='PUT')
+
+    def read_archive(self, key):
+        if not self.archive_state or self.archive_state['key'] != key:
+            try:
+                saved = json.loads((self.archive_path).read_text())
+                if (not isinstance(saved, dict) or saved.get('key') != key or
+                        not isinstance(saved.get('messages'), list) or
+                        (saved.get('before') is not None and not isinstance(saved['before'], str))):
+                    saved = None
+            except (OSError, ValueError):
+                saved = None
+            self.archive_state = saved or {'key': key, 'messages': [], 'before': None}
+        return self.archive_state
+
+    def cached_history(self):
+        with self.archive_lock:
+            key = self.archive_key()
+            if not key:
+                raise DotError('Connect Dot to load older messages.')
+            cache = self.read_archive(key)
+            if key != self.archive_key():
+                raise DotError('The linked Dot changed. Reload the chat.')
+            return {'messages': cache['messages'], 'before': cache['before']}
+
+    def older(self, before):
+        with self.lock:
+            room, key = self.room, self.archive_key()
+        if not key:
+            raise DotError('Connect Dot to load older messages.')
+        if len(before) > 512:
+            raise DotError('The message history cursor is invalid. Reload the Dot chat.')
+        with self.archive_lock:
+            if key != self.archive_key():
+                raise DotError('The linked Dot changed. Reload the chat.')
+            cache = self.read_archive(key)
+            cursor = cache['before']
+            if cursor is not None and (not cursor or before != cursor):
+                return {'messages': cache['messages'], 'before': cursor}
+            if cursor is None and before:
+                raise DotError('The message history cursor is invalid. Reload the Dot chat.')
+            endpoint = '/clovy/history/' + quote(room, safe='')
+            try:
+                page = self.provision(endpoint, query={'before': before} if before else None, timeout=14)
+                if key != self.archive_key():
+                    raise DotError('The linked Dot changed. Reload the chat.')
+                following = page['before']
+                if following == before:
+                    following = ''
+                messages = {message['id']: message for message in (*page['messages'], *cache['messages'])}
+                updated = {'key': key, 'messages': list(messages.values()), 'before': following}
+                write_private(self.archive_path, updated, compact=True)
+                self.archive_state = updated
+                return {'messages': page['messages'], 'before': following}
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                raise DotError('Could not load and cache older Dot messages. Try again.') from error
+
+
+class DotMatrix(DotConversation):
+    def __init__(self, data=SUPPORT / 'dot', runtime=SUPPORT / 'runtime'):
+        super().__init__(data)
+        self.runtime = runtime
+        self.processes = []
+        self.stop_event = threading.Event()
+        self.failure = ''
+        self.login = None
+        self.login_lock = threading.Lock()
+        self.accounts_lock = threading.Lock()
+        self.accounts = {'dot': self}
+        self.primary_path = data / 'primary-account.json'
+
+    def connection(self):
+        return self.connections()['dot'][1]
+
+    def connections(self):
+        if self.failure:
+            return {'dot': (self, ('Service unavailable', self.failure, False))}
+        if not self.token:
+            return {'dot': (self, ('Starting', 'Starting the local Matrix server and Dots bridge.', False))}
+        try:
+            with self.accounts_lock:
+                return self.refresh_accounts()
+        except (OSError, ValueError, KeyError):
+            return {'dot': (self, ('Service unavailable', 'The local Dots bridge did not respond.', False))}
+
+    def refresh_accounts(self):
+        logins = self.provision('/whoami')['logins']
+        try:
+            primary = json.loads(self.primary_path.read_text())['id']
+        except FileNotFoundError:
+            primary = None
+        if not primary and logins:
+            primary = logins[0]['id']
+            write_private(self.primary_path, {'id': primary})
+        sign_in = ('Sign in', 'Sign in with the ChatGPT account that owns your Dot.', False)
+        result = {'dot': (self, sign_in)}
+        next_accounts = {'dot': self}
+        pending = []
+        for login in logins:
+            account = login['id']
+            route = 'dot' if account == primary else 'dot-' + hashlib.sha256(account.encode()).hexdigest()[:24]
+            target = self.accounts.get(route)
+            if target is None:
+                target = DotConversation(self.data, route=route, token=self.token)
+                target.older_available = self.older_available
+                target.computer_available = self.computer_available
+            next_accounts[route] = target
+            state = login.get('state') or {}
+            if state.get('state_event') in ('BAD_CREDENTIALS', 'LOGGED_OUT'):
+                target.select_account(None)
+                result[route] = (target, ('Sign in', 'The ChatGPT session needs to be renewed.', False))
+                continue
+            target.select_account(account)
+            pending.append((route, target))
+        if not any(login['id'] == primary for login in logins):
+            self.select_account(None)
+        for route, target in self.accounts.items():
+            if route not in next_accounts:
+                target.select_account(None)
+        rooms = self.joined_room_state() if any(not target.room for _, target in pending) else {}
+        for route, target in pending:
+            with target.lock:
+                if not target.room:
+                    target.room = target.find_room(rooms)
+                label = ('Connected', 'Syncing through the local Dots bridge.', True) if target.room else (
+                    'Waiting for Dot', 'The bridge is creating your Dot conversation.', False,
+                )
+                result[route] = (target, label)
+        self.accounts = next_accounts
+        return result
+
+    def conversation(self, route):
+        with self.accounts_lock:
+            target = self.accounts.get(route)
+        if target is None:
+            raise DotError('This Dot account is no longer linked.')
+        return target
+
+    def updates(self, since):
+        with self.accounts_lock:
+            targets = tuple(self.accounts.items())
+        watched = {}
+        for route, target in targets:
+            with target.lock:
+                if target.room:
+                    member = target.typing_source[2] if target.typing_source else None
+                    watched[target.room] = (route, target, target.account, member)
+        if not watched:
+            raise DotError('Link a Dot before starting live sync.')
+        exclude = {'types': []}
+        scope = {'presence': exclude, 'account_data': exclude, 'room': {
+            'rooms': list(watched), 'timeline': {'types': ['m.room.message', 'm.room.redaction'], 'limit': 30},
+            'state': exclude, 'account_data': exclude, 'ephemeral': {'types': ['m.typing']},
+        }}
+        params = {'timeout': 15000 if since else 0, 'filter': json.dumps(scope), 'set_presence': 'offline'}
+        if since:
+            params['since'] = since
+        try:
+            result = self.matrix('/sync?' + urlencode(params), timeout=20)
+            updates = {'cursor': result['next_batch'], 'changed': [], 'typing': {}}
+        except (OSError, ValueError, KeyError) as error:
+            raise DotError('Dot live sync paused. Clovy will try again.') from error
+        joined = result.get('rooms', {}).get('join', {})
+        for room, (route, target, account, member) in watched.items():
+            with target.lock:
+                if target.room != room or target.account != account:
+                    continue
+            data = joined.get(room, {})
+            timeline = data.get('timeline', {})
+            if not since or timeline.get('events') or timeline.get('limited'):
+                updates['changed'].append(route)
+            if not since:
+                updates['typing'][route] = False
+            for event in data.get('ephemeral', {}).get('events', []):
+                if member and event.get('type') == 'm.typing':
+                    updates['typing'][route] = member in event.get('content', {}).get('user_ids', [])
+        return updates
+
+    def start(self):
+        threading.Thread(target=self.bootstrap, daemon=True).start()
+
+    def bootstrap(self):
+        try:
+            self.prepare()
+        except (DotError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            self.failure = str(error) if isinstance(error, DotError) else 'The local Dot service could not start.'
+            self.stop()
+
+    def prepare(self):
+        python = self.runtime / 'synapse/bin/python'
+        binary = self.runtime / 'chatgpt-dots'
+        history_binary = self.runtime / 'chatgpt-dots-history'
+        computer_binary = self.runtime / 'chatgpt-dots-clovy'
+        if computer_binary.is_file():
+            binary = computer_binary
+        elif history_binary.is_file():
+            binary = history_binary
+        if not python.is_file() or not binary.is_file():
+            raise DotError('Install the local Synapse and Dots bridge runtimes.')
+        self.data.mkdir(mode=0o700, parents=True, exist_ok=True)
+        config = self.data / 'bridge.json'
+        registration = self.data / 'registration.yaml'
+        homeserver = self.data / 'homeserver.json'
+        owner = self.data / 'owner.json'
+        if not owner.exists():
+            write_private(owner, {'password': secrets.token_urlsafe(32), 'registration': secrets.token_urlsafe(32)})
+        credentials = json.loads(owner.read_text())
+        if not config.exists():
+            write_private(config, {
+                'network': {},
+                'bridge': {'permissions': {OWNER: 'admin'}, 'split_portals': True, 'async_events': False},
+                'backfill': {'enabled': False, 'queue': {'enabled': False}},
+                'database': {'type': 'sqlite3-fk-wal', 'uri': 'file:bridge.db?_txlock=immediate'},
+                'homeserver': {'address': MATRIX, 'domain': SERVER, 'software': 'standard'},
+                'appservice': {'address': f'http://127.0.0.1:{BRIDGE_PORT}', 'hostname': '127.0.0.1',
+                               'port': BRIDGE_PORT, 'id': 'mossline-dots', 'bot': {'username': 'dotsbot'},
+                               'username_template': 'dots_{{.}}', 'as_token': secrets.token_urlsafe(32),
+                               'hs_token': secrets.token_urlsafe(32)},
+                'provisioning': {'allow_matrix_auth': True, 'debug_endpoints': False},
+                'encryption': {'allow': False, 'default': False, 'require': False},
+                'logging': {'min_level': 'warn', 'writers': [{'type': 'stdout', 'format': 'json'}]},
+            })
+        if not registration.exists():
+            subprocess.run([binary, '-c', config, '-r', registration, '-g'], cwd=self.data,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=12)
+        if not homeserver.exists():
+            write_private(homeserver, {
+                'server_name': SERVER, 'report_stats': False, 'enable_registration': False,
+                'registration_shared_secret': credentials['registration'],
+                'macaroon_secret_key': secrets.token_urlsafe(32),
+                'signing_key_path': str(self.data / 'server.signing.key'),
+                'trusted_key_servers': [], 'federation_domain_whitelist': [],
+                'listeners': [{'port': MATRIX_PORT, 'type': 'http', 'tls': False,
+                               'bind_addresses': ['127.0.0.1'], 'resources': [{'names': ['client']}]}],
+                'database': {'name': 'sqlite3', 'args': {'database': str(self.data / 'homeserver.db')}},
+                'media_store_path': str(self.data / 'media'),
+                'app_service_config_files': [str(registration)],
+            })
+        self.launch([python, '-m', 'synapse.app.homeserver', '--config-path', homeserver], 'synapse')
+        self.wait_for(MATRIX + '/_matrix/client/versions')
+        token = credentials.get('token')
+        if token:
+            request(MATRIX + '/_matrix/client/v3/account/whoami', token=token)
+        else:
+            token = self.register_owner(credentials)
+            write_private(owner, {**credentials, 'token': token})
+        self.launch([binary, '-c', config, '-n'], 'bridge')
+        self.wait_for(BRIDGE + '/login/flows' + PROVISION_OWNER, token=token)
+        self.older_available = binary in (history_binary, computer_binary)
+        self.computer_available = binary == computer_binary
+        self.token = token
+
+    def launch(self, argv, label):
+        if self.stop_event.is_set():
+            raise DotError('The local Dot service stopped.')
+        with (self.data / f'{label}.log').open('a') as log:
+            self.processes.append(subprocess.Popen(argv, cwd=self.data, stdout=log, stderr=log))
+
+    def wait_for(self, url, token=None):
+        deadline = time.monotonic() + 25
+        while not self.stop_event.is_set() and time.monotonic() < deadline:
+            if any(process.poll() is not None for process in self.processes):
+                break
+            try:
+                request(url, token=token, timeout=1)
+                return
+            except OSError:
+                self.stop_event.wait(0.25)
+        raise DotError('The local Dot service did not become ready. Check its startup logs.')
+
+    def register_owner(self, credentials):
+        registration = MATRIX + '/_synapse/admin/v1/register'
+        nonce = request(registration)['nonce']
+        username = 'mossline'
+        password = credentials['password']
+        signature = hmac.new(credentials['registration'].encode(),
+                             '\0'.join([nonce, username, password, 'notadmin']).encode(),
+                             hashlib.sha1).hexdigest()
+        try:
+            return request(registration, body={'nonce': nonce, 'username': username, 'password': password,
+                                               'admin': False, 'mac': signature})['access_token']
+        except HTTPError as error:
+            if error.code != 400:
+                raise
+            return request(MATRIX + '/_matrix/client/v3/login', body={
+                'type': 'm.login.password', 'identifier': {'type': 'm.id.user', 'user': username},
+                'password': password,
+            })['access_token']
+
+    def stop(self):
+        self.stop_event.set()
+        for process in reversed(self.processes):
+            if process.poll() is None:
+                process.terminate()
+        for process in reversed(self.processes):
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+    def begin_login(self):
+        if not self.token:
+            raise DotError('The local Dots bridge is still starting.')
+        with self.login_lock:
+            self.login = None
+            try:
+                step = self.provision('/login/start/cookies', body={})
+                if step.get('step_id') != 'chatgpt-dots.cookies':
+                    raise DotError('The Dots bridge returned an unexpected sign-in step.')
+                self.login = step['login_id']
+            except (OSError, KeyError, ValueError) as error:
+                raise DotError('Could not start ChatGPT sign-in.') from error
+
+    def finish_login(self, access, session):
+        if not all(isinstance(value, str) and 0 < len(value) < 24000 for value in (access, session)):
+            raise DotError('ChatGPT did not return a renewable sign-in.')
+        with self.login_lock:
+            if not self.login:
+                raise DotError('Start ChatGPT sign-in again in Clovy.')
+            login, self.login = self.login, None
+            endpoint = f'/login/step/{quote(login, safe="")}/chatgpt-dots.cookies/cookies'
+            try:
+                result = self.provision(endpoint, body={'access_token': access, 'session_token': session}, timeout=55)
+                if result.get('type') != 'complete':
+                    raise DotError('The bridge could not finish ChatGPT sign-in.')
+            except (OSError, ValueError, KeyError) as error:
+                raise DotError('The bridge could not link your Dot. Check the ChatGPT account and try again.') from error
+
+def message_from_event(event):
+    if event.get('type') != 'm.room.message' or not event.get('event_id'):
+        return None
+    content = event.get('content') or {}
+    relation = content.get('m.relates_to') or {}
+    if relation.get('rel_type') == 'm.replace':
+        return None
+    if content.get('msgtype') in ('m.notice', 'm.server_notice'):
+        return None
+    body = content.get('body')
+    if not isinstance(body, str) or not body.strip():
+        return None
+    timestamp = event.get('origin_server_ts')
+    attachment = bool(content.get('url') or content.get('file'))
+    filename = content.get('filename') if attachment else None
+    return event['event_id'], {
+        'id': event['event_id'], 'text': body, 'self': event.get('sender') == OWNER,
+        'timestamp': datetime.fromtimestamp(timestamp / 1000, timezone.utc).isoformat() if timestamp else None,
+        **({'attachment': True} if attachment else {}),
+        **({'attachmentName': filename} if isinstance(filename, str) and filename else {}),
+    }
