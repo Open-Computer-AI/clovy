@@ -9,15 +9,11 @@ body {
 }
 .mossline-shell {
   --mossline-titlebar-inset: var(--titlebar-h);
-  /* The card rises into the titlebar row, like the conversation in ChatGPT;
-   * everything that must stay where it was moves down by the same amount. */
-  --mossline-card-lift: var(--mossline-titlebar-inset);
   display: grid;
   grid-template-columns: max(var(--sidebar-w-current), var(--sp-3)) minmax(0, 1fr);
   height: 100dvh;
   overflow: hidden;
-  padding: calc(var(--sp-2) + var(--mossline-titlebar-inset) - var(--mossline-card-lift))
-    var(--sp-2) var(--sp-2) 0;
+  padding: calc(var(--sp-2) + var(--mossline-titlebar-inset)) var(--sp-2) var(--sp-2) 0;
   /* One surface with the sidebar, so the strip and gutters around the card match it. */
   background: var(--sidebar);
   color: var(--foreground);
@@ -51,7 +47,7 @@ body {
   min-width: 0;
   min-height: 0;
   gap: var(--sp-3);
-  padding: calc(var(--sp-1) + var(--mossline-card-lift)) var(--sp-3) var(--sp-5);
+  padding: var(--sp-1) var(--sp-3) var(--sp-5);
 }
 .mossline-agents {
   min-height: 0;
@@ -212,17 +208,8 @@ body {
   border: 1px solid var(--border-subtle);
   border-radius: var(--r-window);
 }
-/* Settings and Slack keep their content clear of the titlebar row. */
-.mossline-panel:not(:has(> .mossline-agent-layout)) {
-  padding-top: var(--mossline-card-lift);
-}
 .mossline-agent-layout {
-  --mossline-agent-header-height: calc(
-    var(--control-xl) +
-    var(--control-lg) +
-    var(--sp-6) +
-    var(--mossline-card-lift)
-  );
+  --mossline-agent-header-height: calc(var(--control-xl) + var(--control-lg) + var(--sp-6));
   --mossline-chat-gutter: var(--sp-8);
   --mossline-composer-overlap: var(--sp-8);
   --mossline-workspace-foot: var(--sp-5);
@@ -247,7 +234,7 @@ body {
   place-items: start center;
   height: var(--mossline-agent-header-height);
   margin: 0;
-  padding: calc(var(--sp-3) + var(--mossline-card-lift)) var(--sp-6) 0;
+  padding: var(--sp-3) var(--sp-6) 0;
   border: 0;
   background: none;
   backdrop-filter: none;
@@ -341,7 +328,7 @@ body {
 }
 .mossline-browser-toggle {
   position: absolute;
-  inset: calc(var(--sp-4) + var(--mossline-card-lift)) var(--sp-4) auto auto;
+  inset: var(--sp-4) var(--sp-4) auto auto;
   z-index: 7;
   pointer-events: auto;
 }
@@ -546,7 +533,7 @@ body {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  margin: calc(var(--sp-3) + var(--mossline-card-lift)) var(--sp-3) var(--mossline-workspace-foot) 0;
+  margin: var(--sp-3) var(--sp-3) var(--mossline-workspace-foot) 0;
 }
 .mossline-viewer-toolbar {
   display: grid;
@@ -1046,7 +1033,6 @@ body {
 }
 @media (max-width: 620px) {
   .mossline-shell {
-    --mossline-card-lift: 0px;
     display: block;
     padding: var(--mossline-titlebar-inset) 0 0;
   }
