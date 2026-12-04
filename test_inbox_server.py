@@ -1262,6 +1262,14 @@ class NewConnectorTests(unittest.TestCase):
             with self.assertRaises(DotError):
                 target.open_file('$pick', opener=opener)
 
+    def test_dot_accounts_keep_their_numbers_when_another_signs_in(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            connector = DotMatrix(data=Path(scratch))
+            self.assertEqual(connector.account_numbers(['dot', 'dot-bbb']), {'dot': 1, 'dot-bbb': 2})
+            numbers = connector.account_numbers(['dot', 'dot-aaa', 'dot-bbb', 'dot-ccc'])
+            self.assertEqual(numbers, {'dot': 1, 'dot-bbb': 2, 'dot-aaa': 3, 'dot-ccc': 4})
+            self.assertEqual(DotMatrix(data=Path(scratch)).account_numbers(['dot', 'dot-ccc'])['dot-ccc'], 4)
+
     def test_dot_messages_typed_in_chatgpt_are_the_users_own(self):
         def sent_by(sender):
             event = {'type': 'm.room.message', 'event_id': '$one', 'sender': sender,

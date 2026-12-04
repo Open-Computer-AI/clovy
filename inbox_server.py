@@ -455,7 +455,9 @@ try {
                         statuses[bot['id']]['attachmentLimit'] = ATTACHMENT_LIMIT
             if self.dot:
                 accounts = self.dot.connections()
-                for index, route in enumerate(sorted(accounts), start=1):
+                numbers = self.dot.account_numbers(accounts)
+                for route in sorted(accounts, key=lambda route: numbers.get(route, 0)):
+                    index = numbers.get(route, 1)
                     target, connection = accounts[route]
                     entry = statuses[route] = status(*connection)
                     if entry['ready']:

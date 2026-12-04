@@ -709,6 +709,25 @@ class DotMatrix(DotConversation):
         self.accounts = next_accounts
         return result
 
+    def account_numbers(self, routes):
+        """The number each account is shown with. The primary account is 1; every
+        other keeps the number it got when Clovy first saw it, so signing in to
+        another account never renumbers the ones you already know."""
+        path = self.data / 'account-order.json'
+        with self.accounts_lock:
+            try:
+                saved = json.loads(path.read_text())
+            except (FileNotFoundError, ValueError):
+                saved = []
+            order = [route for route in saved if isinstance(route, str) and route != 'dot'] \
+                if isinstance(saved, list) else []
+            fresh = [route for route in sorted(routes) if route != 'dot' and route not in order]
+            if fresh:
+                order += fresh
+                self.data.mkdir(mode=0o700, parents=True, exist_ok=True)
+                write_private(path, order)
+        return {'dot': 1, **{route: number for number, route in enumerate(order, start=2)}}
+
     def conversation(self, route):
         with self.accounts_lock:
             target = self.accounts.get(route)
