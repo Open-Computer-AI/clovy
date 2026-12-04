@@ -108,6 +108,18 @@ def write_private(path, data, *, compact=False):
     temporary.replace(path)
 
 
+def fresh_sync(homeserver):
+    """Turn off Synapse's two-minute sync response cache. Clovy is its only
+    client, and it asks the same initial sync every few seconds to catch the
+    invite to a newly linked Dot's room; with the cache on, that answer stays
+    two minutes old, so a new account took two minutes to appear."""
+    settings = json.loads(homeserver.read_text())
+    caches = settings.setdefault('caches', {})
+    if caches.get('sync_response_cache_duration') != 0:
+        caches['sync_response_cache_duration'] = 0
+        write_private(homeserver, settings)
+
+
 def route_of(account, primary):
     """The inbox route for a bridge login: plain 'dot' for the primary account."""
     return 'dot' if account == primary else 'dot-' + hashlib.sha256(account.encode()).hexdigest()[:24]
@@ -868,6 +880,7 @@ class DotMatrix(DotConversation):
                 'media_store_path': str(self.data / 'media'),
                 'app_service_config_files': [str(registration)],
             })
+        fresh_sync(homeserver)
         self.launch([python, '-m', 'synapse.app.homeserver', '--config-path', homeserver], 'synapse')
         self.wait_for(MATRIX + '/_matrix/client/versions')
         token = credentials.get('token')

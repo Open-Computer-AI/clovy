@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from grok_nuncio import cached_entry
 from inbox_server import Handler, Inbox, InboxError, grok_messages
-from dot_matrix import BOT, OWNER, DotConversation, DotError, DotMatrix, message_from_event, route_of
+from dot_matrix import BOT, OWNER, DotConversation, DotError, DotMatrix, fresh_sync, message_from_event, route_of
 from grok_nuncio import GrokError, Nuncio
 from messages_mac import URL_BALLOON, MacMessages, MessagesError, attributed_text, rich_link
 
@@ -975,6 +975,19 @@ class NewConnectorTests(unittest.TestCase):
                 params = parse_qs(urlsplit(sync.call_args.args[0]).query)
                 self.assertEqual(set(json.loads(params['filter'][0])['room']['rooms']), set(rooms))
                 self.assertEqual(params['since'], ['cursor-1'])
+
+    def test_synapse_answers_every_sync_fresh(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            homeserver = Path(scratch) / 'homeserver.json'
+            homeserver.write_text(json.dumps({'server_name': 'mossline.localhost', 'caches': {'global_factor': 1}}))
+            fresh_sync(homeserver)
+            settings = json.loads(homeserver.read_text())
+            self.assertEqual(settings['caches'], {'global_factor': 1, 'sync_response_cache_duration': 0})
+            self.assertEqual(settings['server_name'], 'mossline.localhost')
+            self.assertEqual(homeserver.stat().st_mode & 0o777, 0o600)
+            written = homeserver.stat().st_mtime_ns
+            fresh_sync(homeserver)
+            self.assertEqual(homeserver.stat().st_mtime_ns, written)
 
     def test_failed_dot_sign_in_says_why_and_can_be_tried_again(self):
         from urllib.error import HTTPError
