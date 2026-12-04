@@ -2133,9 +2133,7 @@ button.mossline-reply-quote:focus-visible {
   place-items: center;
   width: var(--control-lg);
   height: var(--control-lg);
-  border-radius: 50%;
-  object-fit: cover;
-  background: var(--muted);
+  object-fit: contain;
 }
 .mossline-account-text {
   display: grid;
@@ -2235,6 +2233,7 @@ button.mossline-reply-quote:focus-visible {
   background: color-mix(in oklch, var(--foreground) 4%, transparent);
 }
 .mossline-account-add .mossline-account-face {
+  border-radius: 50%;
   border: 1px dashed color-mix(in oklch, var(--foreground) 28%, transparent);
   background: transparent;
   color: var(--muted-foreground);
