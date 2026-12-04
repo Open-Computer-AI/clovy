@@ -2,7 +2,7 @@ import { IconArrowsRepeat } from "central-icons/IconArrowsRepeat";
 import { IconBranch } from "central-icons/IconBranch";
 import { IconChevronRightSmall } from "central-icons/IconChevronRightSmall";
 import { IconConcise } from "central-icons/IconConcise";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
   displayedComposerUserMessageText,
   stripRenderedMediaReferences,
@@ -85,6 +85,7 @@ export function AgentChatTurnRow({
   onOpenHomeTaskSession,
   onRetryHomeTask,
   homeUserRunEnd,
+  reactions,
   turn,
 }: {
   activeThinkingKey?: string;
@@ -131,6 +132,9 @@ export function AgentChatTurnRow({
   onOpenHomeTaskSession?: (storedSessionId: string, title: string) => void;
   onRetryHomeTask?: (handoff: HomeTaskHandoff) => void;
   homeUserRunEnd?: boolean;
+  /** Tapbacks on this message (Clovy's iMessage threads). They sit outside the
+   * bubble, because the bubble's curl mask would clip them. */
+  reactions?: ReactNode;
   turn: AgentChatTurn;
 }) {
   const textParts = turn.parts.filter(
@@ -462,6 +466,7 @@ export function AgentChatTurnRow({
         className="agent-user-turn"
         data-scheduled-run={turn.isScheduledRun ? "true" : undefined}
         data-user-run-end={homeUserRunEnd ? "true" : undefined}
+        data-reacted={reactions ? "true" : undefined}
       >
         {turn.isScheduledRun ? (
           <span className="agent-user-turn-eyebrow">
@@ -469,6 +474,7 @@ export function AgentChatTurnRow({
             Scheduled routine run
           </span>
         ) : null}
+        {reactions}
         <div className="agent-user-turn-body">
           {textParts.map((part, index) => {
             const markdown = displayedComposerUserMessageText(part.text);
@@ -491,7 +497,12 @@ export function AgentChatTurnRow({
   }
 
   return (
-    <article className="agent-assistant-turn" data-status={turn.status}>
+    <article
+      className="agent-assistant-turn"
+      data-status={turn.status}
+      data-reacted={reactions ? "true" : undefined}
+    >
+      {reactions}
       <div
         className={`agent-assistant-turn-body${
           hasActionCard ? " agent-assistant-turn-body-action-card" : ""

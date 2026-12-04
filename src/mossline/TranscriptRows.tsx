@@ -18,6 +18,7 @@ import type {
   Entry,
   GrokAsk,
   Message,
+  Reaction,
   TranscriptEvent,
 } from "./model";
 
@@ -727,5 +728,44 @@ export function BotExchange({
         </div>
       </details>
     </Turn>
+  );
+}
+
+/**
+ * Tapbacks, the way Messages draws them: a small round bubble on the message's
+ * top corner with a two-dot tail pointing back at it. On your messages they sit
+ * at the top left; on the agent's, at the top right.
+ */
+export function Tapbacks({
+  reactions,
+  name,
+  side,
+}: {
+  reactions: Reaction[];
+  name: string;
+  side: "user" | "agent";
+}) {
+  const label = reactions
+    .map((reaction) => `${reaction.self ? "You" : name} reacted ${reaction.emoji}`)
+    .join(", ");
+  return (
+    <span
+      className="mossline-tapbacks"
+      data-side={side}
+      role="img"
+      aria-label={label}
+      title={label}
+    >
+      {reactions.map((reaction) => (
+        <span
+          key={`${reaction.self}`}
+          className="mossline-tapback"
+          data-self={reaction.self || undefined}
+          aria-hidden
+        >
+          {reaction.emoji}
+        </span>
+      ))}
+    </span>
   );
 }

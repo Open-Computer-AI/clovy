@@ -1345,3 +1345,104 @@ span.mossline-transcript-file {
 .mossline-ask .agent-clarify-form .mossline-ask-back {
   margin-right: auto;
 }
+
+/* Tapbacks. A reaction is a small round bubble that rises over the message's
+ * top corner, ringed in the canvas colour so it reads as sitting on top, with
+ * two shrinking dots as its tail back to the message. The agent's reaction is
+ * the soft grey of a received bubble; yours is the white of your own. */
+.agent-user-turn[data-reacted="true"] {
+  padding-top: var(--sp-5);
+}
+
+.agent-assistant-turn[data-reacted="true"] {
+  display: flex;
+  flex-direction: row-reverse;
+  justify-content: flex-end;
+  align-items: flex-start;
+  padding-top: var(--sp-3);
+}
+
+.mossline-tapbacks {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex: none;
+  align-self: flex-start;
+  margin-top: calc(-1 * var(--sp-5));
+}
+
+.mossline-tapbacks[data-side="user"] {
+  /* Overlap the bubble's top-left corner. */
+  margin-inline-end: calc(-1 * var(--sp-4));
+}
+
+.mossline-tapbacks[data-side="agent"] {
+  flex-direction: row-reverse;
+  margin-inline-start: var(--sp-2);
+  filter: var(--drop-shadow-md);
+}
+
+.mossline-tapback {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: var(--control-lg);
+  height: var(--control-lg);
+  border: var(--sp-px) solid var(--background);
+  border-radius: 50%;
+  background: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+}
+
+.mossline-tapback[data-self] {
+  background: var(--card);
+}
+
+.mossline-tapback + .mossline-tapback {
+  margin-inline-start: calc(-1 * var(--sp-4));
+}
+
+.mossline-tapback::before,
+.mossline-tapback::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  border: var(--sp-px) solid var(--background);
+  border-radius: 50%;
+  background: inherit;
+}
+
+.mossline-tapback::before {
+  width: 7px;
+  height: 7px;
+  bottom: -5px;
+}
+
+.mossline-tapback::after {
+  width: 3px;
+  height: 3px;
+  bottom: -11px;
+}
+
+.mossline-tapbacks[data-side="user"] .mossline-tapback::before {
+  right: -3px;
+}
+
+.mossline-tapbacks[data-side="user"] .mossline-tapback::after {
+  right: -8px;
+}
+
+.mossline-tapbacks[data-side="agent"] .mossline-tapback::before {
+  left: -3px;
+}
+
+.mossline-tapbacks[data-side="agent"] .mossline-tapback::after {
+  left: -8px;
+}
+
+/* Only the reaction nearest the message speaks the tail. */
+.mossline-tapback:not(:last-child)::before,
+.mossline-tapback:not(:last-child)::after {
+  display: none;
+}

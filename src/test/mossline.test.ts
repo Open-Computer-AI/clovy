@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Mossline } from "../mossline/App";
-import { matchesAgent, sampleThreads, waitMotion } from "../mossline/model";
+import { matchesAgent, responses, sampleThreads, waitMotion } from "../mossline/model";
 
 beforeEach(() => {
   localStorage.clear();
@@ -966,6 +966,17 @@ describe("Mossline", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Grok Bot" })[0]);
     expect(screen.getByRole("textbox", { name: "Message Grok Bot" })).toHaveValue("Main draft");
     expect(screen.queryByText("Research reply")).not.toBeInTheDocument();
+  });
+
+  it("counts the agent's reactions, not yours, as answers that end the wait", () => {
+    const sent = { id: "sent", text: "Check this", self: true };
+    expect(responses([sent])).toEqual([]);
+    expect(
+      responses([
+        { ...sent, reactions: [{ emoji: "👀", self: false }] },
+        { id: "theirs", text: "On it", self: false, reactions: [{ emoji: "👍", self: true }] },
+      ]),
+    ).toEqual(["sent 👀", "theirs"]);
   });
 
   it("matches cached message text and changes orb motion at stable boundaries", () => {

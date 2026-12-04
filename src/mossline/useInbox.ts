@@ -20,6 +20,7 @@ import {
   type Message,
   type Mode,
   type Pending,
+  responses,
   sampleReplies,
   sampleThreads,
   saveValue,
@@ -214,7 +215,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       if (
         awaiting &&
         awaiting.state !== "sending" &&
-        messages.some((message) => isReply(message) && !awaiting.known?.has(message.id))
+        responses(messages).some((key) => !awaiting.known?.has(key))
       ) {
         pendingRef.current = { ...pendingRef.current, [id]: undefined };
         setPending(pendingRef.current);
@@ -720,7 +721,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       ...current,
       [id]: [...(current[id] ?? []), { message: outgoing, known: knownOutgoing }],
     }));
-    const known = new Set((live[id]?.messages || []).filter(isReply).map((message) => message.id));
+    const known = new Set(responses(live[id]?.messages || []));
     updatePending(id, { id: identifier, state: "sending", since: Date.now(), known });
     try {
       let payload: { text: string } | FormData = { text };
@@ -750,7 +751,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
             ),
           );
         }
-        if (latest.some((item) => isReply(item) && !known.has(item.id))) {
+        if (responses(latest).some((key) => !known.has(key))) {
           updatePending(id, undefined);
         } else {
           updatePending(id, {

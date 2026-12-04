@@ -87,6 +87,7 @@ import {
   itemMessages,
   TranscriptEventRow,
   type GrokActions,
+  Tapbacks,
   VoiceRun,
 } from "./TranscriptRows";
 import { useInbox } from "./useInbox";
@@ -563,6 +564,15 @@ function Thread({
                     <AgentChatTurnRow
                       turn={turn}
                       homeUserRunEnd={turn.role === "user" && !continuesUserRun}
+                      reactions={
+                        "reactions" in entry && entry.reactions?.length ? (
+                          <Tapbacks
+                            reactions={entry.reactions}
+                            name={name}
+                            side={turn.role === "user" ? "user" : "agent"}
+                          />
+                        ) : undefined
+                      }
                       approvalSubmitting={noSubmission}
                       clarifySubmitting={noSubmission}
                       sudoSubmitting={noSubmission}

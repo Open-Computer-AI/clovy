@@ -80,7 +80,10 @@ export type Message = {
   to?: BotLink;
   /** A Grok transcript row that is not a chat message. */
   event?: TranscriptEvent;
+  /** Tapbacks on this message, one per person: the agent's first, then yours. */
+  reactions?: Reaction[];
 };
+export type Reaction = { emoji: string; self: boolean };
 export type BotLink = { id: AgentId; name: string };
 export type TranscriptEvent =
   | {
@@ -126,6 +129,19 @@ export function isReply(message: Message) {
     !message.self &&
     (!message.event || message.event.type === "file" || message.event.type === "ask")
   );
+}
+/**
+ * Everything the agent has answered with: its replies, plus each reaction it
+ * put on a message. A reaction is an answer too (👀 means it saw the message,
+ * ✅ that it's done), so it also ends the wait for a reply.
+ */
+export function responses(messages: Message[]) {
+  return messages.flatMap((message) => [
+    ...(isReply(message) ? [message.id] : []),
+    ...(message.reactions ?? [])
+      .filter((reaction) => !reaction.self)
+      .map((reaction) => `${message.id} ${reaction.emoji}`),
+  ]);
 }
 export type Entry =
   | Message
