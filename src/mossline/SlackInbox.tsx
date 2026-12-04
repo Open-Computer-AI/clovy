@@ -1,6 +1,7 @@
 import { IconChevronLeftSmall } from "central-icons/IconChevronLeftSmall";
 import { type ReactNode, useRef, useState } from "react";
 import { useScrollFade } from "../lib/use-scroll-fade";
+import { UnreadCount, unreadLabel } from "./UnreadCount";
 import type { useSlackInbox } from "./useSlackInbox";
 
 type Inbox = ReturnType<typeof useSlackInbox>;
@@ -126,6 +127,7 @@ export function SlackInbox({
   const fade = useScrollFade(list);
   const [includeStandalone, setIncludeStandalone] = useState(false);
   const connected = slack.sample || slack.status?.ready;
+  const threadUnread = (id: string) => Math.max(1, slack.unread[id]?.count ?? 1);
   const threads = includeStandalone
     ? slack.threads
     : slack.threads.filter((thread) => thread.replies > 0);
@@ -175,7 +177,7 @@ export function SlackInbox({
                   aria-current={thread.id === slack.selected ? "page" : undefined}
                   aria-label={
                     slack.unread[thread.id]?.unread
-                      ? `${threadTitle(thread.text)}, new reply`
+                      ? `${threadTitle(thread.text)}, ${unreadLabel(threadUnread(thread.id))}`
                       : undefined
                   }
                   data-active={thread.id === slack.selected || undefined}
@@ -191,12 +193,7 @@ export function SlackInbox({
                     )}
                   </span>
                   {slack.unread[thread.id]?.unread && (
-                    <span
-                      className="agent-sidebar-working"
-                      data-status="unread"
-                      title="New reply"
-                      aria-hidden="true"
-                    />
+                    <UnreadCount count={threadUnread(thread.id)} />
                   )}
                 </button>
               ))}

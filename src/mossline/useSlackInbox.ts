@@ -23,7 +23,8 @@ type Update = {
   missed: boolean;
   events: { reset?: boolean; thread?: string; incoming?: boolean; ts?: string }[];
 };
-type Mark = { seen?: string; unread?: boolean };
+/** `count` is how many replies came in since you last read the thread. */
+type Mark = { seen?: string; unread?: boolean; count?: number };
 
 function merge<T extends { id: string }>(previous: T[], incoming: T[]) {
   return Array.from(new Map([...previous, ...incoming].map((item) => [item.id, item])).values());
@@ -153,7 +154,12 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
               thread.lastReply > marker.seen &&
               !(location.current.visible && location.current.selected === thread.id)
             ) {
-              next[thread.id] = { seen: thread.lastReply, unread: true };
+              // The list only says something new arrived, not how much: at least one.
+              next[thread.id] = {
+                seen: thread.lastReply,
+                unread: true,
+                count: marker.unread ? (marker.count ?? 1) : 1,
+              };
             }
           }
           return next;
@@ -262,13 +268,12 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
               if (!event.thread || !event.ts) continue;
               const marker = next[event.thread];
               const reading = current.visible && current.selected === event.thread;
+              const fresh = Boolean(event.incoming && (!marker?.seen || event.ts > marker.seen));
+              const unread = !reading && Boolean(marker?.unread || fresh);
               next[event.thread] = {
                 seen: marker?.seen && marker.seen > event.ts ? marker.seen : event.ts,
-                unread:
-                  !reading &&
-                  Boolean(
-                    marker?.unread || (event.incoming && (!marker?.seen || event.ts > marker.seen)),
-                  ),
+                unread,
+                count: unread ? (marker?.unread ? (marker.count ?? 1) : 0) + (fresh ? 1 : 0) : 0,
               };
             }
             return update.events.some((event) => event.thread) ? next : previous;
@@ -311,7 +316,9 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
     setError("");
     setMarks((current) => {
       const marker = current[selected];
-      return marker?.unread ? { ...current, [selected]: { ...marker, unread: false } } : current;
+      return marker?.unread
+        ? { ...current, [selected]: { ...marker, unread: false, count: 0 } }
+        : current;
     });
     const ctrl = new AbortController();
     setLoading(true);
@@ -359,8 +366,15 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
             void openComposer(selected).catch(fail);
           }
         : undefined,
-    unread: sample ? { "2": { unread: visible && selected !== "2" } } : marks,
+    unread: sample ? { "2": { unread: visible && selected !== "2", count: 2 } } : marks,
     hasUnread: !sample && Object.values(marks).some((mark) => mark.unread),
+    /** Replies waiting across every thread, for the sidebar's Slack row. */
+    unreadTotal: sample
+      ? 0
+      : Object.values(marks).reduce(
+          (sum, mark) => sum + (mark.unread ? Math.max(1, mark.count ?? 1) : 0),
+          0,
+        ),
     moreThreads: !sample && list.next ? () => void fetchList(list.next) : undefined,
     moreReplies:
       !sample && selected && history[selected]?.next

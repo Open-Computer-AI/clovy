@@ -99,6 +99,7 @@ import {
   VoiceRun,
 } from "./TranscriptRows";
 import { useInbox } from "./useInbox";
+import { UnreadCount, unreadLabel } from "./UnreadCount";
 import { useSlackInbox } from "./useSlackInbox";
 
 type View = "settings" | "instinctSlack" | AgentId;
@@ -118,28 +119,6 @@ const grokShapes = new Set([
 
 /** In sample mode, how many replies each unread sample chat shows. */
 const sampleUnreadCounts: Partial<Record<AgentId, number>> = { fo: 3, dot: 1 };
-
-function unreadLabel(count: number) {
-  return count === 1 ? "1 new reply" : `${count} new replies`;
-}
-
-/**
- * The count of replies waiting in a chat, as a small pill where the dot used to
- * be. The number is keyed so a new reply bumps it instead of swapping silently.
- */
-function UnreadCount({ count }: { count: number }) {
-  const text = count > 99 ? "99+" : String(count);
-  return (
-    <span
-      className="mossline-nav-status mossline-unread"
-      data-status="unread"
-      data-wide={text.length > 1 || undefined}
-      aria-hidden="true"
-    >
-      <span key={text}>{text}</span>
-    </span>
-  );
-}
 
 function Avatar({
   id,
@@ -1154,13 +1133,11 @@ export function Mossline() {
                     >
                       <span className="mossline-nav-thread" aria-hidden="true" />
                       <span className="sidebar-nav-label">Slack</span>
-                      {slack.hasUnread && (
-                        <span
-                          className="agent-sidebar-working mossline-nav-status"
-                          data-status="unread"
-                          title="New reply"
-                          aria-hidden="true"
-                        />
+                      {slack.unreadTotal > 0 && (
+                        <>
+                          <UnreadCount count={slack.unreadTotal} />
+                          <span className="mossline-sr">{unreadLabel(slack.unreadTotal)}</span>
+                        </>
                       )}
                     </button>
                   )}
