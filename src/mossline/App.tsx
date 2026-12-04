@@ -1,10 +1,11 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { IconArrowDown } from "central-icons/IconArrowDown";
 import { IconArrowUp } from "central-icons/IconArrowUp";
+import { IconCall } from "central-icons/IconCall";
+import { IconCallCancel } from "central-icons/IconCallCancel";
 import { IconChevronLeftSmall } from "central-icons/IconChevronLeftSmall";
 import { IconCrossSmall } from "central-icons/IconCrossSmall";
 import { IconGlobe } from "central-icons/IconGlobe";
-import { IconMicrophone } from "central-icons/IconMicrophone";
 import { IconSettingsGear4 } from "central-icons/IconSettingsGear4";
 import { IconStudioDisplay } from "central-icons/IconStudioDisplay";
 import {
@@ -195,7 +196,7 @@ function Composer({
   attachmentLimit,
   attachmentHelp,
   setAttachment,
-  voice,
+  voiceStatus,
 }: {
   name: string;
   value: string;
@@ -209,7 +210,7 @@ function Composer({
   attachmentLimit?: number;
   attachmentHelp?: string;
   setAttachment: (file?: File) => void;
-  voice?: { status: VoiceStatus; toggle: () => void };
+  voiceStatus?: VoiceStatus;
 }) {
   const field = useRef<HTMLTextAreaElement>(null);
   const box = useRef<HTMLDivElement>(null);
@@ -315,30 +316,6 @@ function Composer({
           />
         </div>
         <div className="agent-composer-actions">
-          {voice && (
-            <button
-              type="button"
-              className="agent-composer-mic mossline-voice"
-              data-state={voice.status}
-              aria-pressed={voice.status === "listening" || voice.status === "speaking"}
-              aria-label={
-                voice.status === "idle" || voice.status === "error"
-                  ? `Start voice call with ${name}`
-                  : `End voice call with ${name}`
-              }
-              title={
-                voice.status === "idle" || voice.status === "error"
-                  ? `Talk to ${name}`
-                  : voice.status === "connecting"
-                    ? `Connecting to ${name}…`
-                    : "End voice call"
-              }
-              disabled={voice.status === "connecting"}
-              onClick={voice.toggle}
-            >
-              <IconMicrophone size={18} />
-            </button>
-          )}
           <button
             type="submit"
             className="agent-composer-send"
@@ -392,13 +369,13 @@ function Composer({
           }}
         />
       )}
-      {voice && voice.status !== "idle" && voice.status !== "error" ? (
+      {voiceStatus && voiceStatus !== "idle" && voiceStatus !== "error" ? (
         <p className="mossline-compose-caption" role="status">
-          {voice.status === "connecting"
-            ? `Connecting to ${name}…`
-            : voice.status === "listening"
-              ? "Listening · tap the mic to end"
-              : `${name} is speaking · tap the mic to end`}
+          {voiceStatus === "connecting"
+            ? `Calling ${name}…`
+            : voiceStatus === "listening"
+              ? `On a call with ${name} · listening`
+              : `On a call with ${name} · speaking`}
         </p>
       ) : (
         mode === "sample" && <p className="mossline-compose-caption">Sample replies</p>
@@ -1113,24 +1090,60 @@ export function Mossline() {
             data-home="true"
             data-viewing={viewing || undefined}
           >
-            {viewerLabel && (
-              <HoverTip
-                className="mossline-browser-toggle"
-                tip={viewing ? "Close computer" : viewerLabel}
-                compact
-              >
-                <button
-                  type="button"
-                  className="icon-button"
-                  ref={browserButton}
-                  aria-label={viewing ? "Close computer view" : `Open ${viewerLabel}`}
-                  aria-expanded={viewing}
-                  aria-controls={viewing ? "mossline-browser-panel" : undefined}
-                  onClick={viewing ? closeViewer : showViewer}
-                >
-                  {viewing ? <IconCrossSmall size={16} /> : <IconStudioDisplay size={18} />}
-                </button>
-              </HoverTip>
+            {(viewerLabel || canVoice) && (
+              <div className="mossline-header-tools">
+                {canVoice && (
+                  <HoverTip
+                    tip={
+                      voiceStatus === "idle" || voiceStatus === "error"
+                        ? `Call ${name}`
+                        : voiceStatus === "connecting"
+                          ? `Calling ${name}…`
+                          : "End call"
+                    }
+                    compact
+                  >
+                    <button
+                      type="button"
+                      className="icon-button mossline-voice"
+                      data-state={voiceStatus}
+                      aria-pressed={voiceStatus === "listening" || voiceStatus === "speaking"}
+                      aria-label={
+                        voiceStatus === "idle" || voiceStatus === "error"
+                          ? `Start voice call with ${name}`
+                          : `End voice call with ${name}`
+                      }
+                      disabled={voiceStatus === "connecting"}
+                      onClick={() => void toggleGrokVoice(active)}
+                    >
+                      {voiceStatus === "idle" || voiceStatus === "error" ? (
+                        <IconCall size={18} />
+                      ) : (
+                        <IconCallCancel size={18} />
+                      )}
+                    </button>
+                  </HoverTip>
+                )}
+                {viewerLabel && (
+                  <HoverTip
+                    className="mossline-browser-toggle"
+                    tip={viewing ? "Close computer" : viewerLabel}
+                    compact
+                  >
+                    <button
+                      type="button"
+                      className="icon-button"
+                      ref={browserButton}
+                      aria-label={viewing ? "Close computer view" : `Open ${viewerLabel}`}
+                      aria-expanded={viewing}
+                      aria-controls={viewing ? "mossline-browser-panel" : undefined}
+                      onClick={viewing ? closeViewer : showViewer}
+                    >
+                      {viewing ? <IconCrossSmall size={16} /> : <IconStudioDisplay size={18} />}
+                    </button>
+                  </HoverTip>
+                )}
+              </div>
             )}
             <div className="mossline-conversation">
               <header className="detail-bar mossline-agent-header">
@@ -1233,11 +1246,7 @@ export function Mossline() {
                   inbox.alerts[active] ||
                   (usingLive && sync?.messages?.length ? syncError : undefined)
                 }
-                voice={
-                  canVoice
-                    ? { status: voiceStatus, toggle: () => void toggleGrokVoice(active) }
-                    : undefined
-                }
+                voiceStatus={canVoice ? voiceStatus : undefined}
                 mode={inbox.mode}
                 attachment={attachments[draftKey]}
                 attachmentLimit={usingLive ? connection?.attachmentLimit : undefined}

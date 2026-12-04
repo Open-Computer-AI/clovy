@@ -326,13 +326,16 @@ body {
 .mossline-back {
   display: none;
 }
-.mossline-browser-toggle {
+.mossline-header-tools {
   position: absolute;
   inset: var(--sp-4) var(--sp-4) auto auto;
   z-index: 7;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
   pointer-events: auto;
 }
-.mossline-browser-toggle .icon-button {
+.mossline-header-tools .icon-button {
   display: grid;
   place-items: center;
   width: var(--control-md);
@@ -1073,7 +1076,7 @@ body {
   }
 }
 
-/* Grok voice: the shared ghost mic, lit while a call is live. */
+/* Grok voice call: lit while the call is live. */
 .mossline-voice[data-state="listening"] {
   background: var(--surface-subtle);
   color: var(--foreground);
