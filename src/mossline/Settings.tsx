@@ -164,8 +164,35 @@ function LiveSetup({
   const [contacts, setContacts] = useState<Partial<Record<AgentId, string>>>({});
   const [notice, setNotice] = useState("");
   const [checking, setChecking] = useState<AgentId | null>(null);
+  const [confirming, setConfirming] = useState<AgentId | null>(null);
   const targets: readonly AgentId[] = id === "dot" ? dotIds(connections) : providers[id].agents;
   const hasDot = id === "dot" && targets.some((agent) => connections[agent]?.ready);
+  // ChatGPT's own sign-in window: signing in to an account that is already
+  // here renews it in place; any other account is added.
+  const signIn = async () => {
+    setChecking("dot");
+    setNotice("");
+    try {
+      await invoke("open_dot_login");
+    } catch (error) {
+      setNotice(typeof error === "string" ? error : "Could not open ChatGPT sign-in.");
+    } finally {
+      setChecking(null);
+    }
+  };
+  const remove = async (agent: AgentId) => {
+    setChecking(agent);
+    setNotice("");
+    try {
+      await inboxRequest(`/api/dot/accounts/${agent}/remove`, {});
+      setConfirming(null);
+      recheck();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not remove that account.");
+    } finally {
+      setChecking(null);
+    }
+  };
   return (
     <div className="mossline-setup">
       <StepCard
@@ -202,6 +229,58 @@ function LiveSetup({
                   )}
                 </div>
                 <p>{detail}</p>
+                {id === "dot" &&
+                  (connection?.canRemove || (connection?.label === "Sign in" && isTauri())) && (
+                    <div className="mossline-account-actions">
+                      {confirming === agent ? (
+                        <>
+                          <span>
+                            Remove {agentInfo(agent, [], connection?.dotProfile).name}? Clovy signs
+                            out of that ChatGPT account. Your Dot and its chats stay in ChatGPT.
+                          </span>
+                          <button
+                            className="primary-action primary-destructive"
+                            type="button"
+                            disabled={checking !== null}
+                            onClick={() => remove(agent)}
+                          >
+                            {checking === agent ? "Removing…" : "Remove"}
+                          </button>
+                          <button
+                            className="primary-action"
+                            type="button"
+                            disabled={checking !== null}
+                            onClick={() => setConfirming(null)}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          {connection?.label === "Sign in" && isTauri() && (
+                            <button
+                              className="primary-action"
+                              type="button"
+                              disabled={checking !== null}
+                              onClick={signIn}
+                            >
+                              {connection.canRemove ? "Sign in again" : "Sign in"}
+                            </button>
+                          )}
+                          {connection?.canRemove && (
+                            <button
+                              className="primary-action primary-destructive-ghost"
+                              type="button"
+                              disabled={checking !== null}
+                              onClick={() => setConfirming(agent)}
+                            >
+                              Remove
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
                 {id === "imessage" && connections[agent]?.canLink && (
                   <form
                     className="mossline-contact"
@@ -254,19 +333,11 @@ function LiveSetup({
               className="primary-action"
               type="button"
               disabled={checking === "dot"}
-              onClick={async () => {
-                setChecking("dot");
-                setNotice("");
-                try {
-                  await invoke("open_dot_login");
-                } catch (error) {
-                  setNotice(typeof error === "string" ? error : "Could not open ChatGPT sign-in.");
-                } finally {
-                  setChecking(null);
-                }
-              }}
+              onClick={signIn}
             >
-              {hasDot ? "Add ChatGPT account" : "Sign in to ChatGPT"}
+              {hasDot || targets.some((agent) => connections[agent]?.canRemove)
+                ? "Add ChatGPT account"
+                : "Sign in to ChatGPT"}
             </button>
           </>
         )}

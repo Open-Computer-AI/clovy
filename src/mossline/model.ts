@@ -254,13 +254,19 @@ export type Connection = {
   dotProfile?: DotProfile;
   dotComputer?: boolean;
   dotLive?: boolean;
+  /** A Dot account's number ("Account 2"); it keeps it when others sign in. */
+  dotNumber?: number;
+  /** A Dot account with a ChatGPT sign-in in the bridge, working or not. */
+  canRemove?: boolean;
   attachmentLimit?: number;
 };
 export type Connections = Partial<Record<AgentId, Connection>>;
 export function dotIds(connections: Connections) {
+  const number = (id: string) =>
+    connections[id as DotAgentId]?.dotNumber ?? Number.MAX_SAFE_INTEGER;
   const ids = Object.keys(connections)
     .filter((id): id is DotAgentId => id.startsWith("dot-"))
-    .sort();
+    .sort((a, b) => number(a) - number(b) || a.localeCompare(b));
   return ["dot" as const, ...ids];
 }
 export type GrokProfile = { shape?: string; color?: string };

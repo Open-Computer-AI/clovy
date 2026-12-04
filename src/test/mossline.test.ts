@@ -11,6 +11,7 @@ import {
   unreadCount,
   waitMotion,
   quotedReplies,
+  dotIds,
 } from "../mossline/model";
 
 beforeEach(() => {
@@ -1130,6 +1131,17 @@ describe("Mossline", () => {
     expect(screen.getByText("New Dot message")).toBeVisible();
     expect(transport.mock.calls.filter(([path]) => path === "/api/dot/archive")).toHaveLength(1);
     expect(transport.mock.calls.some(([path]) => path.startsWith("/api/dot/older"))).toBe(false);
+  });
+});
+
+describe("Dot accounts", () => {
+  it("are listed by their kept number, not by route", () => {
+    expect(
+      dotIds({
+        "dot-ffffffffffffffffffffffff": { label: "", ready: true, dotNumber: 2 },
+        "dot-000000000000000000000000": { label: "", ready: true, dotNumber: 3 },
+      }),
+    ).toEqual(["dot", "dot-ffffffffffffffffffffffff", "dot-000000000000000000000000"]);
   });
 });
 

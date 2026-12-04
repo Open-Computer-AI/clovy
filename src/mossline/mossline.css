@@ -912,6 +912,20 @@ body {
 .mossline-connection-title strong {
   font-weight: var(--fw-medium);
 }
+/* Sign in again / Remove under a Dot account, and the confirmation that
+ * replaces them in place. */
+.mossline-account-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-3);
+  margin-top: var(--sp-3);
+}
+.mossline-account-actions > span {
+  flex-basis: 100%;
+  color: var(--muted-foreground);
+  font-size: var(--fs-md);
+}
 .mossline-connection-entry p {
   margin: var(--sp-1) 0;
 }
