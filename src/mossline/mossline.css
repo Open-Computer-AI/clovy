@@ -1346,12 +1346,13 @@ span.mossline-transcript-file {
   margin-right: auto;
 }
 
-/* Tapbacks. A reaction is a small round bubble that rises over the message's
- * top corner, ringed in the canvas colour so it reads as sitting on top, with
- * two shrinking dots as its tail back to the message. The agent's reaction is
- * the soft grey of a received bubble; yours is the white of your own. */
+/* Tapbacks, measured against Messages: a 28px round bubble centred on the
+ * message's leading top corner, so it sits mostly above the message and only
+ * dips into its corner. Two shrinking dots trail off it, down and away from
+ * the message. The agent's reaction is the grey of a received bubble; yours is
+ * the white of your own. A ring of the canvas colour lifts it off the message. */
 .agent-user-turn[data-reacted="true"] {
-  padding-top: var(--sp-5);
+  padding-top: var(--sp-7);
 }
 
 .agent-assistant-turn[data-reacted="true"] {
@@ -1359,21 +1360,24 @@ span.mossline-transcript-file {
   flex-direction: row-reverse;
   justify-content: flex-end;
   align-items: flex-start;
-  padding-top: var(--sp-3);
+  padding-top: var(--sp-7);
 }
 
 .mossline-tapbacks {
+  --tapback-size: var(--control-md);
+
   position: relative;
   z-index: 1;
   display: flex;
   flex: none;
   align-self: flex-start;
-  margin-top: calc(-1 * var(--sp-5));
+  /* Rise until only the bottom quarter overlaps the message. */
+  margin-top: calc(var(--tapback-size) * -0.78);
 }
 
 .mossline-tapbacks[data-side="user"] {
-  /* Overlap the bubble's top-left corner. */
-  margin-inline-end: calc(-1 * var(--sp-4));
+  /* Centre the nearest bubble on the message's left edge. */
+  margin-inline-end: calc(var(--tapback-size) / -2);
 }
 
 .mossline-tapbacks[data-side="agent"] {
@@ -1386,12 +1390,15 @@ span.mossline-transcript-file {
   position: relative;
   display: grid;
   place-items: center;
-  width: var(--control-lg);
-  height: var(--control-lg);
+  box-sizing: border-box;
+  width: var(--tapback-size);
+  height: var(--tapback-size);
   border: var(--sp-px) solid var(--background);
   border-radius: 50%;
-  background: var(--muted);
-  font-size: 15px;
+  /* A step past --muted toward the text colour, so the grey holds its own on
+   * the canvas in light mode the way Messages' grey does on white. */
+  background: color-mix(in oklch, var(--muted), var(--foreground) 7%);
+  font-size: 14px;
   line-height: 1;
 }
 
@@ -1400,7 +1407,7 @@ span.mossline-transcript-file {
 }
 
 .mossline-tapback + .mossline-tapback {
-  margin-inline-start: calc(-1 * var(--sp-4));
+  margin-inline-start: calc(var(--tapback-size) / -2.5);
 }
 
 .mossline-tapback::before,
@@ -1408,14 +1415,15 @@ span.mossline-transcript-file {
   content: "";
   position: absolute;
   z-index: -1;
+  box-sizing: content-box;
   border: var(--sp-px) solid var(--background);
   border-radius: 50%;
   background: inherit;
 }
 
 .mossline-tapback::before {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   bottom: -5px;
 }
 
@@ -1425,20 +1433,22 @@ span.mossline-transcript-file {
   bottom: -11px;
 }
 
+/* The tail trails away from the message: down-left on yours, down-right on
+ * the agent's. */
 .mossline-tapbacks[data-side="user"] .mossline-tapback::before {
-  right: -3px;
+  left: -1px;
 }
 
 .mossline-tapbacks[data-side="user"] .mossline-tapback::after {
-  right: -8px;
+  left: -7px;
 }
 
 .mossline-tapbacks[data-side="agent"] .mossline-tapback::before {
-  left: -3px;
+  right: -1px;
 }
 
 .mossline-tapbacks[data-side="agent"] .mossline-tapback::after {
-  left: -8px;
+  right: -7px;
 }
 
 /* Only the reaction nearest the message speaks the tail. */
