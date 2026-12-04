@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import tempfile
@@ -24,6 +25,37 @@ SEND_SCRIPT = """on run arguments
     end if
     tell application id "com.apple.MobileSMS" to send (item 1 of arguments) to chat id (item 2 of arguments)
 end run"""
+
+
+# Tapbacks: 2000-2006 add a reaction, 3000-3006 take the same kind back off.
+# 2006 carries any emoji (iOS 18). Stickers (2007) sit beside a reaction
+# rather than replacing it, and have no emoji to show, so they are skipped.
+TAPBACKS = {0: '❤️', 1: '👍', 2: '👎', 3: '😂', 4: '‼️', 5: '❓'}
+REACTION_TARGET = re.compile(r'^(?:p:\d+/|bp:)')
+
+
+def fold_reactions(rows):
+    """Each sender's current reaction per message, from tapback rows in order."""
+    current = {}
+    for kind, target, emoji, outgoing in rows:
+        kind = kind or 0
+        if not target or not (2000 <= kind <= 2006 or 3000 <= kind <= 3006):
+            continue
+        key = (REACTION_TARGET.sub('', target), bool(outgoing))
+        face = TAPBACKS.get(kind % 1000) or (emoji if kind % 1000 == 6 else None)
+        if kind < 3000:
+            if face:
+                current[key] = face
+            else:
+                current.pop(key, None)
+        elif current.get(key) == face or not face:
+            current.pop(key, None)
+    reactions = {}
+    for (guid, outgoing), face in current.items():
+        reactions.setdefault(guid, []).append({'emoji': face, 'self': outgoing})
+    for faces in reactions.values():
+        faces.sort(key=lambda reaction: reaction['self'])
+    return reactions
 
 
 class MessagesError(Exception):
@@ -147,6 +179,7 @@ class MacMessages:
                 ORDER BY m.date DESC, m.ROWID DESC LIMIT 100
                 """, (chat,),
             ).fetchall()
+            reactions = self.reactions(db, chat, rows[-1][3] if rows else None)
         messages = []
         for guid, plain, rich, date, outgoing, attachment in reversed(rows):
             text = (plain or attributed_text(rich)).replace('\ufffc', '').strip()
@@ -155,8 +188,26 @@ class MacMessages:
                 messages.append({
                     'id': guid, 'text': text, 'self': bool(outgoing), 'timestamp': timestamp,
                     **({'attachment': True} if attachment else {}),
+                    **({'reactions': reactions[guid]} if guid in reactions else {}),
                 })
         return messages
+
+    def reactions(self, db, chat, since):
+        columns = {row[1] for row in db.execute('PRAGMA table_info(message)')}
+        if since is None or 'associated_message_guid' not in columns:
+            return {}
+        emoji = 'm.associated_message_emoji' if 'associated_message_emoji' in columns else 'NULL'
+        rows = db.execute(
+            f"""
+            SELECT m.associated_message_type, m.associated_message_guid, {emoji}, m.is_from_me
+            FROM chat_message_join j
+            JOIN message m ON m.ROWID = j.message_id
+            WHERE j.chat_id = ? AND m.associated_message_type BETWEEN 2000 AND 3006
+              AND m.date >= ?
+            ORDER BY m.date, m.ROWID
+            """, (chat, since),
+        ).fetchall()
+        return fold_reactions(rows)
 
     def send(self, agent, text):
         with self.open_database() as db:

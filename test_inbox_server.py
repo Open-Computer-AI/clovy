@@ -475,6 +475,26 @@ class MacMessagesTests(unittest.TestCase):
         with self.assertRaises(MessagesError):
             reopened.link('instinct', '+15555550123')
 
+    def test_tapbacks_attach_to_their_message_and_removals_take_them_off(self):
+        self.connector.link('fo', '+15555550123')
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.executescript("""
+                ALTER TABLE message ADD COLUMN associated_message_guid TEXT;
+                ALTER TABLE message ADD COLUMN associated_message_emoji TEXT;
+                INSERT INTO message VALUES ('second','Second',NULL,1500000000,1,0,'iMessage',0,0,NULL,NULL),
+                    ('eyes',NULL,NULL,1600000000,0,0,'iMessage',2006,0,'p:0/test','👀'),
+                    ('check',NULL,NULL,1700000000,0,0,'iMessage',2006,0,'p:0/test','✅'),
+                    ('liked',NULL,NULL,1800000000,0,0,'iMessage',2001,0,'p:0/second',NULL),
+                    ('mine',NULL,NULL,1810000000,1,0,'iMessage',2000,0,'p:0/second',NULL),
+                    ('unliked',NULL,NULL,1900000000,0,0,'iMessage',3001,0,'p:0/second',NULL),
+                    ('sticker',NULL,NULL,1950000000,0,0,'iMessage',2007,0,'p:0/test',NULL);
+                INSERT INTO chat_message_join VALUES (1,4), (1,5), (1,6), (1,7), (1,8), (1,9), (1,10);
+            """)
+        history = self.connector.history('fo')
+        self.assertEqual([row['id'] for row in history], ['test', 'second'])
+        self.assertEqual(history[0]['reactions'], [{'emoji': '✅', 'self': False}])
+        self.assertEqual(history[1]['reactions'], [{'emoji': '❤️', 'self': True}])
+
     def test_boardy_links_and_routes_to_its_own_direct_imessage_chat(self):
         with closing(sqlite3.connect(self.database)) as db, db:
             db.executescript("""
