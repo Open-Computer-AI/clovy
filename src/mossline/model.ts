@@ -267,7 +267,12 @@ export function dotIds(connections: Connections) {
   const ids = Object.keys(connections)
     .filter((id): id is DotAgentId => id.startsWith("dot-"))
     .sort((a, b) => number(a) - number(b) || a.localeCompare(b));
-  return ["dot" as const, ...ids];
+  // The primary slot always comes back from Agent Hub. With no ChatGPT account
+  // signed in to it (removed, or never used) it is only a placeholder, so it is
+  // left out once another account has a Dot.
+  const primary = connections.dot;
+  const empty = primary?.label === "Sign in" && !primary.canRemove;
+  return empty && ids.length ? ids : ["dot" as const, ...ids];
 }
 export type GrokProfile = { shape?: string; color?: string };
 /** The shapes and colors Grok's sidebar draws (same values as Agent Hub's grok_avatar.mjs). */

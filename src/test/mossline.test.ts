@@ -1143,6 +1143,17 @@ describe("Dot accounts", () => {
       }),
     ).toEqual(["dot", "dot-ffffffffffffffffffffffff", "dot-000000000000000000000000"]);
   });
+  it("leave out the primary slot once its account is removed", () => {
+    const other = { label: "Connected", ready: true, dotNumber: 2 };
+    const removed = { label: "Sign in", ready: false };
+    expect(dotIds({ dot: removed, "dot-ffffffffffffffffffffffff": other })).toEqual([
+      "dot-ffffffffffffffffffffffff",
+    ]);
+    expect(
+      dotIds({ dot: { ...removed, canRemove: true }, "dot-ffffffffffffffffffffffff": other }),
+    ).toEqual(["dot", "dot-ffffffffffffffffffffffff"]);
+    expect(dotIds({ dot: removed })).toEqual(["dot"]);
+  });
 });
 
 describe("iMessage replies", () => {

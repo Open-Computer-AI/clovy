@@ -952,6 +952,15 @@ export function Mossline() {
     ...(usingLive ? dotIds(inbox.connections) : ["dot" as const]),
     ...(bots.length ? bots.map((bot) => bot.id) : ["grok" as const]),
   ];
+  // A Dot account removed in settings leaves the sidebar on the next poll; if
+  // it was the open conversation, move to the first Dot still there.
+  const shownDots = allIds.filter(isDot);
+  const goneDot = isDot(lastAgent) && !shownDots.includes(lastAgent) ? shownDots[0] : undefined;
+  useEffect(() => {
+    if (!goneDot) return;
+    setLastAgent(goneDot);
+    setView((current) => (isDot(current as AgentId) ? goneDot : current));
+  }, [goneDot]);
   const viewerLabel = canWatchDot
     ? "Your Dot’s browser"
     : canWatchGrok
