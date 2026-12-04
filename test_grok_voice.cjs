@@ -11,7 +11,8 @@ test('voice setup mints a credential and obtains the selected bot session', asyn
         clientSecret: 'short-lived-test-secret', expiresAtUnixSeconds: '1800000000',
         model: 'grok-voice-latest', websocketUrl: 'wss://api.x.ai/v1/realtime',
       };
-      return {instructions: 'Speak naturally.', tools: [{name: 'search_conversations'}]};
+      return {instructions: 'Speak naturally.', tools: [{name: 'search_conversations'}],
+        greeting: {direction: 'Open briefly.', withLandedWork: 'ignored'}, userFirstGraceMs: 3000};
     },
   };
 
@@ -20,6 +21,8 @@ test('voice setup mints a credential and obtains the selected bot session', asyn
   });
   assert.equal(result.credential.clientSecret, 'short-lived-test-secret');
   assert.deepEqual(result.session.tools, [{name: 'search_conversations'}]);
+  assert.equal(result.session.greeting, 'Open briefly.');
+  assert.equal(result.session.userFirstGraceMs, 3000);
   assert.deepEqual(calls.map(({method}) => method).sort(), [
     'MintSandVoiceCallSecret', 'VoiceCallHarnessSession',
   ]);

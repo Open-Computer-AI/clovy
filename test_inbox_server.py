@@ -471,6 +471,8 @@ class NewConnectorTests(unittest.TestCase):
             },
             'session': {
                 'instructions': 'Speak naturally.',
+                'greeting': 'Open the call in one short line.',
+                'userFirstGraceMs': 3000,
                 'tools': [
                     {'name': 'search_conversations', 'parameters': {'type': 'object'}},
                     {'name': 'end_the_call', 'parameters': {'type': 'object'}},
@@ -487,6 +489,8 @@ class NewConnectorTests(unittest.TestCase):
             self.assertEqual([item['name'] for item in result['session']['tools']], [
                 'search_conversations', 'end_the_call',
             ])
+            self.assertEqual(result['session']['greeting'], 'Open the call in one short line.')
+            self.assertEqual(result['session']['userFirstGraceMs'], 3000)
             body = {
                 'callId': result['callId'], 'toolCallId': 'call_native_1',
                 'name': 'search_conversations', 'input': {'query': 'earlier notes'},
@@ -508,6 +512,35 @@ class NewConnectorTests(unittest.TestCase):
             body['toolCallId'] = 'call_native_3'
             with self.assertRaises(InboxError):
                 inbox.grok_voice_tool(body)
+
+    def test_grok_voice_new_call_replaces_a_stale_one(self):
+        agent = '11111111-1111-1111-1111-111111111111'
+        connector = Nuncio('/unused')
+        connector.agent = agent
+        connector.bots = {agent: 'Research'}
+        inbox = Inbox('http://127.0.0.1:4391', None, None, nuncio=connector)
+        prepared = {
+            'agentId': agent,
+            'credential': {
+                'clientSecret': 'test-only-secret', 'expiresAtUnixSeconds': time.time() + 300,
+                'model': 'grok-voice-latest', 'websocketUrl': 'wss://api.x.ai/v1/realtime',
+            },
+            'session': {'instructions': 'Speak.', 'tools': [{'name': 'search_conversations'}]},
+        }
+        with patch.object(connector, 'voice_session', return_value=prepared), \
+                patch.object(connector, 'voice_tool', return_value={'output': {'ok': True}}):
+            stale = inbox.start_grok_voice('grok')
+            fresh = inbox.start_grok_voice('grok')
+            self.assertNotEqual(stale['callId'], fresh['callId'])
+            body = {'callId': stale['callId'], 'toolCallId': 'call_1',
+                    'name': 'search_conversations', 'input': {'query': 'x'}}
+            with self.assertRaises(InboxError):
+                inbox.grok_voice_tool(body)
+            body['callId'] = fresh['callId']
+            self.assertEqual(inbox.grok_voice_tool(body), {'output': {'ok': True}})
+            inbox.end_grok_voice(stale['callId'])
+            body['toolCallId'] = 'call_2'
+            self.assertEqual(inbox.grok_voice_tool(body), {'output': {'ok': True}})
 
     def test_nuncio_voice_tool_normalizes_harness_outcomes(self):
         agent = '11111111-1111-1111-1111-111111111111'

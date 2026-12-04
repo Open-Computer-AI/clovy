@@ -136,57 +136,60 @@ class Inbox:
         self.lock = threading.RLock()
         self.grok_viewers = {}
         self.grok_voice = None
-        self.grok_voice_starting = False
+        self.grok_voice_attempt = 0
 
     def start_grok_voice(self, route):
         if not self.nuncio:
             raise InboxError('Set up the signed-in Nuncio CLI first.')
+        # One call per Clovy session, and the newest start wins: a call whose
+        # page reloaded or was cancelled mid-connect never sends /end, so it
+        # must not block the next call until its credential expires.
         with self.lock:
-            if self.grok_voice and time.time() < self.grok_voice['expiresAt']:
-                raise InboxError('A Grok voice call is already active in this Clovy session.')
+            self.grok_voice_attempt += 1
+            attempt = self.grok_voice_attempt
             self.grok_voice = None
-            if self.grok_voice_starting:
-                raise InboxError('Grok voice is already connecting.')
-            self.grok_voice_starting = True
-        try:
-            prepared = self.nuncio.voice_session(route)
-            credential = prepared['credential']
-            session = prepared['session']
-            agent = prepared['agentId']
-            expires_at = float(credential.get('expiresAtUnixSeconds', 0))
-            if (not isinstance(credential.get('clientSecret'), str) or not credential['clientSecret']
-                    or not isinstance(credential.get('websocketUrl'), str)
-                    or not isinstance(credential.get('model'), str) or expires_at <= time.time() + 5
-                    or not isinstance(session.get('instructions'), str)
-                    or not isinstance(session.get('tools'), list)):
-                raise InboxError('Grok did not return a usable voice session.', 502)
-            supported = {'end_the_call', *VOICE_TOOLS}
-            declarations = [tool for tool in session['tools'] if isinstance(tool, dict)
-                            and tool.get('name') in supported]
-            tools = {tool['name'] for tool in declarations if tool['name'] in VOICE_TOOLS}
-            instructions = session['instructions'].rstrip() + (
-                '\n\nUse only tools included in this voice session. Other native tools are unavailable.'
-            )
-            call_id = str(uuid4())
-            with self.nuncio.lock:
-                if agent not in self.nuncio.bots or self.nuncio.resolve(route) != agent:
-                    raise InboxError('This bot changed while Grok voice was starting.', 409)
-            with self.lock:
-                self.grok_voice = {
-                    'agentId': agent, 'route': route, 'callId': call_id, 'expiresAt': expires_at,
-                    'tools': tools, 'toolCalls': set(),
-                }
-            return {
-                'callId': call_id,
-                'credential': credential,
-                'session': {
-                    'instructions': instructions, 'tools': declarations,
-                    **({'voice': session['voice']} if isinstance(session.get('voice'), str) else {}),
-                },
+        prepared = self.nuncio.voice_session(route)
+        credential = prepared['credential']
+        session = prepared['session']
+        agent = prepared['agentId']
+        expires_at = float(credential.get('expiresAtUnixSeconds', 0))
+        if (not isinstance(credential.get('clientSecret'), str) or not credential['clientSecret']
+                or not isinstance(credential.get('websocketUrl'), str)
+                or not isinstance(credential.get('model'), str) or expires_at <= time.time() + 5
+                or not isinstance(session.get('instructions'), str)
+                or not isinstance(session.get('tools'), list)):
+            raise InboxError('Grok did not return a usable voice session.', 502)
+        supported = {'end_the_call', *VOICE_TOOLS}
+        declarations = [tool for tool in session['tools'] if isinstance(tool, dict)
+                        and tool.get('name') in supported]
+        tools = {tool['name'] for tool in declarations if tool['name'] in VOICE_TOOLS}
+        instructions = session['instructions'].rstrip() + (
+            '\n\nUse only tools included in this voice session. Other native tools are unavailable.'
+        )
+        call_id = str(uuid4())
+        with self.nuncio.lock:
+            if agent not in self.nuncio.bots or self.nuncio.resolve(route) != agent:
+                raise InboxError('This bot changed while Grok voice was starting.', 409)
+        with self.lock:
+            if attempt != self.grok_voice_attempt:
+                raise InboxError('A newer Grok voice call replaced this one.', 409)
+            self.grok_voice = {
+                'agentId': agent, 'route': route, 'callId': call_id, 'expiresAt': expires_at,
+                'tools': tools, 'toolCalls': set(),
             }
-        finally:
-            with self.lock:
-                self.grok_voice_starting = False
+        greeting = session.get('greeting')
+        grace = session.get('userFirstGraceMs')
+        return {
+            'callId': call_id,
+            'credential': credential,
+            'session': {
+                'instructions': instructions, 'tools': declarations,
+                **({'voice': session['voice']} if isinstance(session.get('voice'), str) else {}),
+                **({'greeting': greeting[:8000]} if isinstance(greeting, str) and greeting else {}),
+                **({'userFirstGraceMs': min(max(int(grace), 0), 10000)}
+                   if type(grace) in {int, float} else {}),
+            },
+        }
 
     def grok_voice_tool(self, body):
         call_id = body.get('callId')

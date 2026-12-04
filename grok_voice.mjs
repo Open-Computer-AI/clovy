@@ -11,10 +11,16 @@ export function voiceSessionPayload(session) {
     throw new TypeError("The Grok voice session was incomplete.");
   }
   const tools = session.tools.filter((tool) => tool && typeof tool.name === "string");
+  // Grok's own client has the bot open the call if the caller stays quiet
+  // for userFirstGraceMs, steered by greeting.direction.
+  const greeting = session.greeting?.direction;
+  const grace = Number(session.userFirstGraceMs);
   return {
     instructions: session.instructions,
     tools,
     ...(typeof session.voice === "string" ? { voice: session.voice } : {}),
+    ...(typeof greeting === "string" && greeting ? { greeting } : {}),
+    ...(Number.isFinite(grace) ? { userFirstGraceMs: grace } : {}),
   };
 }
 
