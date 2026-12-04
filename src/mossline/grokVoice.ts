@@ -6,7 +6,15 @@ import { useSyncExternalStore } from "react";
 import { inboxRequest } from "./useInbox";
 
 export type VoiceStatus = "idle" | "connecting" | "listening" | "speaking" | "error";
-export type VoiceState = { status: VoiceStatus; agentId: string | null; error: string };
+export type VoiceState = {
+  status: VoiceStatus;
+  agentId: string | null;
+  error: string;
+  micMuted: boolean;
+  speakerMuted: boolean;
+  /** When the call connected, for the call timer. */
+  startedAt: number | null;
+};
 
 type Tool = { name: string; [key: string]: unknown };
 type Setup = {
@@ -37,6 +45,10 @@ type Call = {
   sources: Set<AudioBufferSourceNode>;
   playbackAt: number;
   capture?: AudioWorkletNode;
+  /** Grok's playback runs through this gain (the speaker control) and analyser. */
+  output: GainNode;
+  outputLevel: AnalyserNode;
+  inputLevel?: AnalyserNode;
   input?: MediaStreamAudioSourceNode;
   muted?: GainNode;
   responseActive: boolean;
@@ -57,15 +69,69 @@ type RealtimeEvent = {
 };
 
 const RATE = 24000;
-let state: VoiceState = { status: "idle", agentId: null, error: "" };
+let state: VoiceState = {
+  status: "idle",
+  agentId: null,
+  error: "",
+  micMuted: false,
+  speakerMuted: false,
+  startedAt: null,
+};
 const listeners = new Set<() => void>();
 let active: Call | null = null;
 let starting = false;
 let generation = 0;
 
-function publish(status: VoiceStatus, agentId: string | null, error = "") {
-  state = { status, agentId, error };
+function notify() {
   for (const listener of listeners) listener();
+}
+
+function publish(status: VoiceStatus, agentId: string | null, error = "") {
+  const live = status !== "idle" && status !== "error";
+  const connected = status === "listening" || status === "speaking";
+  state = {
+    status,
+    agentId,
+    error,
+    micMuted: live && state.micMuted,
+    speakerMuted: live && state.speakerMuted,
+    startedAt: live ? (state.startedAt ?? (connected ? Date.now() : null)) : null,
+  };
+  notify();
+}
+
+/** Mute your microphone. The track keeps sending silence, so the server's
+ * turn detection still sees the pause and answers what you already said. */
+export function setVoiceMicMuted(muted: boolean) {
+  for (const track of active?.stream.getAudioTracks() ?? []) track.enabled = !muted;
+  state = { ...state, micMuted: muted };
+  notify();
+}
+
+/** Silence Grok's voice without ending the call. */
+export function setVoiceSpeakerMuted(muted: boolean) {
+  if (active) active.output.gain.value = muted ? 0 : 1;
+  state = { ...state, speakerMuted: muted };
+  notify();
+}
+
+const samples = new Float32Array(512);
+function level(node?: AnalyserNode) {
+  if (!node) return 0;
+  node.getFloatTimeDomainData(samples);
+  let sum = 0;
+  for (const sample of samples) sum += sample * sample;
+  return Math.sqrt(sum / samples.length);
+}
+
+/** Current loudness (RMS, 0–1) of your microphone and of Grok's voice. */
+export function voiceLevels() {
+  const call = active;
+  if (!call || call.closed) return { mine: 0, theirs: 0 };
+  return {
+    mine: state.micMuted ? 0 : level(call.inputLevel),
+    theirs: state.speakerMuted ? 0 : level(call.outputLevel),
+  };
 }
 
 function subscribe(listener: () => void) {
@@ -113,11 +179,18 @@ function playPcm(call: Call, base64: string) {
   buffer.copyToChannel(samples, 0);
   const source = call.audio.createBufferSource();
   source.buffer = buffer;
-  source.connect(call.audio.destination);
+  source.connect(call.output);
   const startAt = Math.max(call.audio.currentTime + 0.025, call.playbackAt);
   call.playbackAt = startAt + buffer.duration;
   call.sources.add(source);
-  source.onended = () => call.sources.delete(source);
+  source.onended = () => {
+    call.sources.delete(source);
+    // The reply is "done" on the server before its buffered audio finishes
+    // here; stay "speaking" until the last chunk has actually played.
+    if (!call.closed && !call.sources.size && !call.responseActive && state.status === "speaking") {
+      publish("listening", call.agentId);
+    }
+  };
   source.start(startAt);
   publish("speaking", call.agentId);
 }
@@ -216,9 +289,12 @@ async function openAudio(call: Call) {
     if (!call.closed) send(call, { type: "input_audio_buffer.append", audio: bytesToBase64(data) });
   };
   input.connect(capture);
+  const inputLevel = call.audio.createAnalyser();
+  inputLevel.fftSize = 512;
+  input.connect(inputLevel);
   capture.connect(muted);
   muted.connect(call.audio.destination);
-  Object.assign(call, { capture, input, muted });
+  Object.assign(call, { capture, input, muted, inputLevel });
   await call.audio.resume();
 }
 
@@ -261,7 +337,7 @@ async function handleEvent(call: Call, event: RealtimeEvent) {
       call.responseActive = false;
       if (call.responseWanted) requestResponse(call);
       else if (call.endAfterResponse) finishAfterPlayback(call);
-      else if (!call.closed) publish("listening", call.agentId);
+      else if (!call.closed && !call.sources.size) publish("listening", call.agentId);
       break;
     case "error": {
       // Realtime error events are usually about one request (a cancel with
@@ -282,6 +358,8 @@ async function closeCall(call: Call) {
   call.capture?.disconnect();
   call.input?.disconnect();
   call.muted?.disconnect();
+  call.inputLevel?.disconnect();
+  call.output.disconnect();
   for (const track of call.stream.getTracks()) track.stop();
   if (call.socket && call.socket.readyState < WebSocket.CLOSING) call.socket.close();
   await call.audio.close().catch(() => {});
@@ -400,7 +478,14 @@ async function start(agentId: string) {
     if (Number(setup.credential.expiresAtUnixSeconds) <= Date.now() / 1000 + 5) {
       throw new Error("Grok voice credentials expired. Try again.");
     }
+    const output = audio.createGain();
+    const outputLevel = audio.createAnalyser();
+    outputLevel.fftSize = 512;
+    output.connect(outputLevel);
+    outputLevel.connect(audio.destination);
     call = {
+      output,
+      outputLevel,
       agentId,
       callId: setup.callId,
       session: setup.session,

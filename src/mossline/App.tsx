@@ -45,6 +45,7 @@ import { useDismiss } from "../lib/use-dismiss";
 import { useScrollFade } from "../lib/use-scroll-fade";
 import { AgentEditor, type EditorTarget } from "./AgentEditor";
 import { BrowserResizeHandle } from "./BrowserResizeHandle";
+import { CallPanel } from "./CallPanel";
 import { DotComputer } from "./DotComputer";
 import { GrokComputer } from "./GrokComputer";
 import {
@@ -1144,6 +1145,16 @@ export function Mossline() {
                 )}
               </div>
             )}
+            {canVoice &&
+              (voiceStatus === "connecting" ||
+                voiceStatus === "listening" ||
+                voiceStatus === "speaking") && (
+                <CallPanel
+                  name={name}
+                  avatar={<Avatar id={active} grok={grok[active]} />}
+                  onEnd={() => void toggleGrokVoice(active)}
+                />
+              )}
             <div className="mossline-conversation">
               <header className="detail-bar mossline-agent-header">
                 <button

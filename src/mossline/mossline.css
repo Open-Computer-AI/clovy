@@ -1089,3 +1089,157 @@ body {
   opacity: 0.6;
   cursor: progress;
 }
+
+/* Live call card: sits under the call button while a Grok call is on. */
+.mossline-call {
+  position: absolute;
+  top: calc(var(--sp-4) + var(--control-md) + var(--sp-2));
+  right: var(--sp-4);
+  z-index: 8;
+  display: grid;
+  gap: var(--sp-4);
+  width: min(300px, calc(100% - var(--sp-4) * 2));
+  padding: var(--sp-5) var(--sp-5) var(--sp-4);
+  color: var(--popover-foreground);
+  background: color-mix(in oklch, var(--popover) 92%, transparent);
+  backdrop-filter: saturate(140%) blur(16px);
+  -webkit-backdrop-filter: saturate(140%) blur(16px);
+  border: 1px solid var(--border);
+  border-radius: var(--r-2xl);
+  box-shadow: var(--shadow-lg);
+  pointer-events: auto;
+  transform-origin: top right;
+  animation: mossline-call-in var(--t-slow) var(--ease-spring);
+}
+@keyframes mossline-call-in {
+  from {
+    opacity: 0;
+    transform: translateY(calc(var(--sp-1) * -1)) scale(0.96);
+  }
+}
+.mossline-call-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--sp-3);
+}
+.mossline-call-avatar .mossline-avatar {
+  width: var(--control-md);
+  height: var(--control-md);
+  border-radius: var(--r-pill);
+}
+.mossline-call-avatar .mossline-grok-avatar {
+  transform: none;
+}
+.mossline-call-who {
+  display: grid;
+  min-width: 0;
+}
+.mossline-call-who strong {
+  overflow: hidden;
+  font-size: var(--fs-lg);
+  font-weight: 500;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mossline-call-who span {
+  color: var(--muted-foreground);
+  font-size: var(--fs-xs);
+  line-height: 1.35;
+}
+.mossline-call[data-status="speaking"] .mossline-call-who span {
+  color: var(--primary);
+}
+.mossline-call-time {
+  align-self: start;
+  padding-top: 2px;
+  color: var(--muted-foreground);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+.mossline-call-wave {
+  height: var(--control-xl);
+  /* Older audio fades out on the left as it scrolls away. */
+  -webkit-mask-image: linear-gradient(to right, transparent, black 22%);
+  mask-image: linear-gradient(to right, transparent, black 22%);
+}
+.mossline-call-wave canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.mossline-call-swatches {
+  display: none;
+}
+.mossline-call-swatches [data-tone="mine"] {
+  color: var(--foreground);
+}
+.mossline-call-swatches [data-tone="theirs"] {
+  color: var(--primary);
+}
+.mossline-call-swatches [data-tone="rest"] {
+  color: color-mix(in oklch, var(--muted-foreground) 55%, transparent);
+}
+.mossline-call-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.mossline-call-control {
+  display: grid;
+  place-items: center;
+  width: var(--control-xl);
+  height: var(--control-xl);
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: var(--surface-subtle);
+  color: var(--foreground);
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    color var(--t-fast) var(--ease-out);
+}
+.mossline-call-control:hover:not(:disabled) {
+  background: var(--muted);
+}
+/* A switched-off mic or speaker reads as a solid ink chip. */
+.mossline-call-control[aria-pressed="true"] {
+  background: var(--foreground);
+  color: var(--background);
+}
+.mossline-call-control:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.mossline-call-end {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: var(--control-xl);
+  margin-left: auto;
+  padding: 0 var(--sp-6) 0 var(--sp-5);
+  border: 0;
+  border-radius: var(--r-pill);
+  /* The soft destructive tint with red ink rather than a solid fill: it holds
+   * contrast in both themes, and hover commits to the full color. */
+  background: var(--destructive-soft);
+  color: var(--destructive);
+  font-size: var(--fs-md);
+  font-weight: 500;
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    color var(--t-fast) var(--ease-out);
+}
+.mossline-call-end:hover {
+  background: var(--destructive);
+  color: var(--on-solid);
+}
+[data-theme="dark"] .mossline-call-end:hover {
+  background: color-mix(in oklch, var(--destructive) 72%, black);
+}
+@media (prefers-reduced-motion: reduce) {
+  .mossline-call {
+    animation: none;
+  }
+}
