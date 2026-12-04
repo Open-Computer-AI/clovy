@@ -48,6 +48,7 @@ import { useScrollFade } from "../lib/use-scroll-fade";
 import { AgentEditor, type EditorTarget } from "./AgentEditor";
 import { BrowserResizeHandle } from "./BrowserResizeHandle";
 import { CallPanel } from "./CallPanel";
+import { FACES, flyFamily } from "./familyMotion";
 import { DotComputer } from "./DotComputer";
 import { GrokComputer } from "./GrokComputer";
 import {
@@ -1075,7 +1076,7 @@ export function Mossline() {
             const { family, ids } = item;
             const isFolded = folds[family] ?? ids.length >= foldFrom;
             const label = familyLabels[family];
-            const shown = isFolded ? ids.filter((id) => id === view) : ids;
+            const shows = (id: AgentId) => !isFolded || id === view;
             const unread = isFolded && ids.some((id) => id !== view && unreadFor(id));
             return (
               <section key={family} className="mossline-family" data-folded={isFolded || undefined}>
@@ -1084,10 +1085,12 @@ export function Mossline() {
                   className="mossline-family-header"
                   aria-expanded={!isFolded}
                   aria-controls={`mossline-family-${family}`}
-                  onClick={() => {
+                  onClick={(event) => {
                     const next = { ...folds, [family]: !isFolded };
-                    setFolds(next);
-                    saveValue("sidebarFolds", next);
+                    flyFamily(event.currentTarget.closest("section"), ids, !isFolded, () => {
+                      setFolds(next);
+                      saveValue("sidebarFolds", next);
+                    });
                   }}
                 >
                   <span className="mossline-family-name">{label}</span>
@@ -1095,8 +1098,8 @@ export function Mossline() {
                   <IconChevronDownSmall size={14} className="mossline-family-chevron" aria-hidden />
                   {isFolded && (
                     <span className="mossline-family-faces" aria-hidden="true">
-                      {ids.slice(0, 3).map((id) => (
-                        <span key={id}>
+                      {ids.slice(0, FACES).map((id) => (
+                        <span key={id} data-face={id}>
                           <Avatar
                             id={id}
                             dot={usingLive ? inbox.connections[id]?.dotProfile : undefined}
@@ -1119,8 +1122,21 @@ export function Mossline() {
                   )}
                 </button>
                 <div id={`mossline-family-${family}`} className="mossline-family-members">
-                  {shown.map((id) => (
-                    <Fragment key={id}>{agentRow(id, true)}</Fragment>
+                  {ids.map((id) => (
+                    // Folded rows stay rendered so they close up smoothly;
+                    // inert keeps them out of the tab order meanwhile.
+                    <div
+                      key={id}
+                      className="mossline-family-row"
+                      data-row={id}
+                      data-hidden={shows(id) ? undefined : ""}
+                      {...({ inert: shows(id) ? undefined : "" } as Record<
+                        string,
+                        string | undefined
+                      >)}
+                    >
+                      <div>{agentRow(id, true)}</div>
+                    </div>
                   ))}
                 </div>
               </section>

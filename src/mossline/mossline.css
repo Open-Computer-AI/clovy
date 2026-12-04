@@ -1564,3 +1564,49 @@ span.mossline-transcript-file {
   flex-direction: column;
   gap: 1px;
 }
+
+/* Folding: rows close up on the same curve the avatars fly on (familyMotion.ts),
+ * so a flying avatar and its row arrive together. */
+.mossline-family-row {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition:
+    grid-template-rows 420ms cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 260ms var(--ease-out);
+}
+
+.mossline-family-row > div {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.mossline-family-row[data-hidden] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+
+/* While avatars are in flight, their clones stand in for them. */
+.mossline-family[data-flying] .mossline-family-row .mossline-avatar,
+.mossline-family[data-flying] .mossline-family-faces .mossline-avatar {
+  visibility: hidden;
+}
+
+/* The header's unread dot arrives as the stack lands, not before it. */
+@media (prefers-reduced-motion: no-preference) {
+  .mossline-family[data-folded] .mossline-family-header .mossline-nav-status {
+    animation: mossline-family-dot 260ms 300ms var(--ease-out) backwards;
+  }
+}
+
+@keyframes mossline-family-dot {
+  from {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mossline-family-row {
+    transition: none;
+  }
+}
