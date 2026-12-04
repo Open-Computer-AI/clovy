@@ -87,6 +87,7 @@ export function AgentChatTurnRow({
   homeUserRunEnd,
   reactions,
   arrived,
+  media,
   turn,
 }: {
   activeThinkingKey?: string;
@@ -138,6 +139,8 @@ export function AgentChatTurnRow({
   reactions?: ReactNode;
   /** True for a message that just came in, so it can ease into the thread. */
   arrived?: boolean;
+  /** Photos, files and link previews that came with the message, drawn after its words. */
+  media?: ReactNode;
   turn: AgentChatTurn;
 }) {
   const textParts = turn.parts.filter(
@@ -479,22 +482,26 @@ export function AgentChatTurnRow({
           </span>
         ) : null}
         {reactions}
-        <div className="agent-user-turn-body">
-          {textParts.map((part, index) => {
-            const markdown = displayedComposerUserMessageText(part.text);
-            return markdown ? (
-              <MarkdownContent
-                key={`${turn.id}:text:${index}`}
-                // Issue-report sessions open with the wrapped investigation
-                // prompt; the transcript shows only what the user typed.
-                markdown={markdown}
-              />
-            ) : null;
-          })}
-          {attachmentParts.length ? (
-            <AgentUserAttachmentList attachments={attachmentParts} onOpen={onOpenArtifact} />
-          ) : null}
-        </div>
+        {/* A message that is only a photo or a link has no bubble of words. */}
+        {media && !textParts.some((part) => part.text.trim()) && !attachmentParts.length ? null : (
+          <div className="agent-user-turn-body">
+            {textParts.map((part, index) => {
+              const markdown = displayedComposerUserMessageText(part.text);
+              return markdown ? (
+                <MarkdownContent
+                  key={`${turn.id}:text:${index}`}
+                  // Issue-report sessions open with the wrapped investigation
+                  // prompt; the transcript shows only what the user typed.
+                  markdown={markdown}
+                />
+              ) : null;
+            })}
+            {attachmentParts.length ? (
+              <AgentUserAttachmentList attachments={attachmentParts} onOpen={onOpenArtifact} />
+            ) : null}
+          </div>
+        )}
+        {media}
         {turnActions}
       </article>
     );
@@ -661,7 +668,8 @@ export function AgentChatTurnRow({
           onDownload={onDownloadArtifact}
           onOpen={onOpenArtifact}
         />
-        {textParts.length === 0 && nonTextParts.length === 0 ? (
+        {media}
+        {textParts.length === 0 && nonTextParts.length === 0 && !media ? (
           <p className="agent-assistant-empty">
             <span className="text-shimmer shimmer">Thinking…</span>
           </p>

@@ -14,7 +14,7 @@ function decode(text: string) {
 }
 
 /** A bare link reads as its address without the scheme, shortened if long. */
-function linkLabel(url: string) {
+export function linkLabel(url: string) {
   const short = url.replace(/^(?:https?:\/\/|mailto:)/, "").replace(/\/$/, "");
   return short.length > 48 ? `${short.slice(0, 47)}…` : short;
 }
@@ -67,4 +67,17 @@ export function slackMarkdown(text: string) {
     .replace(/([^\n])\n((?:- |\d{1,2}\. ))/g, "$1\n\n$2")
     .replace(/^((?:- |\d{1,2}\. ).*)\n\n(?=(?:- |\d{1,2}\. ))/gm, "$1\n");
   return out.trim();
+}
+
+/**
+ * Bare addresses in a message become links that read as their short address,
+ * the way Messages shows them. Markdown links and code are left alone: only an
+ * address at the start of the text or after a space counts as bare.
+ */
+export function linkify(text: string) {
+  return text.replace(/(^|\s)(https?:\/\/[^\s<>]+)/g, (_, before: string, found: string) => {
+    const url = found.replace(/[.,!?;:'"”’)\]]+$/, "");
+    const label = linkLabel(url).replace(/[[\]]/g, "");
+    return `${before}[${label}](${url.replace(/\)/g, "%29")})${found.slice(url.length)}`;
+  });
 }

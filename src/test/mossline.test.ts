@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Mossline } from "../mossline/App";
-import { slackMarkdown, slackPlain } from "../mossline/slackFormat";
+import { linkify, slackMarkdown, slackPlain } from "../mossline/slackFormat";
 import {
   matchesAgent,
   responses,
@@ -1129,6 +1129,17 @@ describe("Mossline", () => {
     expect(screen.getByText("New Dot message")).toBeVisible();
     expect(transport.mock.calls.filter(([path]) => path === "/api/dot/archive")).toHaveLength(1);
     expect(transport.mock.calls.some(([path]) => path.startsWith("/api/dot/older"))).toBe(false);
+  });
+});
+
+describe("iMessage text", () => {
+  it("turns bare addresses into short links and leaves markdown links alone", () => {
+    expect(linkify("Contact page: https://ekadentalcare.com/contact/.")).toBe(
+      "Contact page: [ekadentalcare.com/contact](https://ekadentalcare.com/contact/).",
+    );
+    expect(linkify("See [the deck](https://example.com/deck) and `https://x.dev`")).toBe(
+      "See [the deck](https://example.com/deck) and `https://x.dev`",
+    );
   });
 });
 

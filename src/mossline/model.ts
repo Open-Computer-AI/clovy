@@ -117,8 +117,22 @@ export type Message = {
   event?: TranscriptEvent;
   /** Tapbacks on this message, one per person: the agent's first, then yours. */
   reactions?: Reaction[];
+  /** The preview Messages saved for a link in this message. */
+  link?: LinkPreview;
+  /** Photos and files sent in Messages, drawn the way Messages draws them. */
+  attachments?: SharedFile[];
 };
 export type Reaction = { emoji: string; self: boolean };
+/** `image` and `icon` are attachment IDs of the pictures Messages saved for the link. */
+export type LinkPreview = {
+  url: string;
+  title?: string;
+  summary?: string;
+  site?: string;
+  image?: string;
+  icon?: string;
+};
+export type SharedFile = { id: string; name: string; mime: string; size?: number };
 export type BotLink = { id: AgentId; name: string };
 export type TranscriptEvent =
   | {

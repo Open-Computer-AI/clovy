@@ -1849,3 +1849,169 @@ span.mossline-transcript-file {
     transition: none;
   }
 }
+
+/* What an iMessage carries besides words (MessageMedia): photos inline, files
+ * as cards that open on the Mac, links as their preview card. Each sits on its
+ * own, like a bubble, on the side of whoever sent it. */
+.mossline-media {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.agent-user-turn > .mossline-media {
+  flex-basis: 100%;
+  align-items: flex-end;
+}
+.agent-user-turn > .agent-user-turn-body + .mossline-media {
+  margin-top: var(--sp-2);
+}
+.mossline-photo,
+.mossline-file-card,
+.mossline-link-card {
+  display: block;
+  overflow: hidden;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-2xl);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    transform var(--t-fast) var(--ease-spring),
+    filter var(--t-fast) ease;
+}
+.mossline-photo:active,
+.mossline-file-card:active,
+.mossline-link-card:active {
+  transform: scale(0.985);
+}
+.mossline-photo:focus-visible,
+.mossline-file-card:focus-visible,
+.mossline-link-card:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+/* Photos share one width, as in Messages; very tall ones are cropped to fit. */
+.mossline-photo {
+  width: min(260px, 100%);
+  background: var(--muted);
+}
+.mossline-photo img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 340px;
+  object-fit: cover;
+}
+/* Room for the picture while it loads, so the thread barely moves when it lands. */
+.mossline-photo[data-state="loading"] img {
+  height: 180px;
+  opacity: 0;
+}
+.mossline-photo[data-state="shown"] img {
+  animation: mossline-media-in var(--t-slow) ease;
+}
+.mossline-photo:hover {
+  filter: brightness(0.96);
+}
+@keyframes mossline-media-in {
+  from {
+    opacity: 0;
+  }
+}
+
+.mossline-file-card,
+.mossline-link-foot {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: var(--sp-4) var(--sp-5);
+}
+.mossline-file-card {
+  width: min(280px, 100%);
+  background: var(--muted);
+}
+.mossline-file-card:hover,
+.mossline-link-card:hover {
+  filter: brightness(0.97);
+}
+[data-theme="dark"] .mossline-file-card:hover,
+[data-theme="dark"] .mossline-link-card:hover,
+[data-theme="dark"] .mossline-photo:hover {
+  filter: brightness(1.12);
+}
+.mossline-file-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: var(--control-lg);
+  height: var(--control-lg);
+  border-radius: var(--r-md);
+  background: var(--card);
+  color: var(--muted-foreground);
+}
+
+.mossline-link-card {
+  width: min(300px, 100%);
+  background: var(--muted);
+}
+.mossline-link-picture {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1.91;
+  object-fit: cover;
+  background: color-mix(in oklch, var(--foreground) 6%, var(--muted));
+}
+.mossline-link-icon {
+  flex: none;
+  width: var(--control-md);
+  height: var(--control-md);
+  border-radius: var(--r-sm);
+  object-fit: cover;
+}
+
+.mossline-card-text {
+  display: grid;
+  gap: var(--sp-px);
+  min-width: 0;
+}
+.mossline-card-title {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: var(--fs-md);
+  font-weight: var(--fw-medium);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.mossline-card-detail {
+  overflow: hidden;
+  color: var(--muted-foreground);
+  font-size: var(--fs-sm);
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mossline-media-error {
+  margin: 0;
+  color: var(--destructive);
+  font-size: var(--fs-sm);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mossline-photo,
+  .mossline-file-card,
+  .mossline-link-card {
+    transition: none;
+  }
+  .mossline-photo[data-state="shown"] img {
+    animation: none;
+  }
+}

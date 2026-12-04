@@ -48,6 +48,7 @@ import { useScrollFade } from "../lib/use-scroll-fade";
 import { AgentEditor, type EditorTarget } from "./AgentEditor";
 import { BrowserResizeHandle } from "./BrowserResizeHandle";
 import { CallPanel } from "./CallPanel";
+import { MessageMedia } from "./MessageMedia";
 import { FACES, flyFamily } from "./familyMotion";
 import { usePresence, VIEWER_MS } from "./motion";
 import { DotComputer } from "./DotComputer";
@@ -79,6 +80,7 @@ import {
   matchesAgent,
   type Pending,
   type Provider,
+  providers,
   saveValue,
   type SidebarFamily,
   sidebarLayout,
@@ -88,6 +90,7 @@ import {
 } from "./model";
 import { Settings } from "./Settings";
 import { SlackInbox } from "./SlackInbox";
+import { linkify } from "./slackFormat";
 import {
   AutomationRun,
   BotExchange,
@@ -204,18 +207,24 @@ function toConversationTurn(
       ],
     };
   }
+  // Photos, files and link previews are drawn as themselves (MessageMedia), so
+  // the placeholder and an address the preview card already shows step aside.
+  const shown = Boolean(entry.link || entry.attachments?.length);
   const attachment =
-    entry.attachment && text !== "Attachment in ChatGPT"
+    entry.attachment && !shown && text !== "Attachment in ChatGPT"
       ? isDot(id)
         ? "Attachment in ChatGPT"
         : "Attachment in Messages"
       : "";
+  const imessage = (providers.imessage.agents as readonly string[]).includes(id);
+  const words = entry.link && /^https?:\/\/\S+$/.test(text.trim()) ? "" : text;
+  const body = [imessage ? linkify(words) : words, attachment].filter(Boolean).join("\n\n");
   return {
     id: entry.id,
     createdAt: entry.timestamp ?? "",
     role: entry.self ? "user" : "assistant",
     status: "complete",
-    parts: [{ type: "text", text: [text, attachment].filter(Boolean).join("\n\n") }],
+    parts: body || !shown ? [{ type: "text", text: body }] : [],
   };
 }
 
@@ -622,6 +631,11 @@ function Thread({
                     <AgentChatTurnRow
                       turn={turn}
                       arrived={arrived.has(entry.id)}
+                      media={
+                        "self" in entry && (entry.link || entry.attachments?.length) ? (
+                          <MessageMedia agent={id} link={entry.link} files={entry.attachments} />
+                        ) : undefined
+                      }
                       homeUserRunEnd={turn.role === "user" && !continuesUserRun}
                       reactions={
                         "reactions" in entry && entry.reactions?.length ? (

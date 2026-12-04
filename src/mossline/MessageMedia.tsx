@@ -1,0 +1,177 @@
+import { useState } from "react";
+import { FileTypeIcon } from "../components/agent/FileTypeIcon";
+import type { LinkPreview, SharedFile } from "./model";
+import { inboxRequest } from "./useInbox";
+
+/**
+ * What an iMessage carries besides its words, drawn the way Messages draws it:
+ * photos inline, files as a card you open on the Mac, and a link as its preview
+ * card (picture, title and site) instead of a bare address.
+ */
+
+function fileUrl(agent: string, id: string) {
+  return `/api/messages/${encodeURIComponent(agent)}/attachments/${encodeURIComponent(id)}`;
+}
+
+function siteOf(link: LinkPreview) {
+  if (link.site) return link.site;
+  try {
+    return new URL(link.url).hostname.replace(/^www\./, "");
+  } catch {
+    return link.url;
+  }
+}
+
+function sizeOf(bytes?: number) {
+  if (!bytes) return "";
+  const units = ["bytes", "KB", "MB", "GB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit += 1;
+  }
+  return `${unit === 0 ? value : value.toFixed(value < 10 ? 1 : 0)} ${units[unit]}`;
+}
+
+function kindOf(file: SharedFile) {
+  if (file.mime === "application/pdf") return "PDF document";
+  if (/vcard/.test(file.mime) || /\.vcf$/i.test(file.name)) return "Contact card";
+  if (/\.pkpass$/i.test(file.name)) return "Wallet pass";
+  if (file.mime.startsWith("audio/")) return "Audio";
+  const extension = file.name.match(/\.([a-z0-9]{1,6})$/i)?.[1];
+  return extension ? `${extension.toUpperCase()} file` : "File";
+}
+
+function Photo({
+  agent,
+  file,
+  onOpen,
+}: {
+  agent: string;
+  file: SharedFile;
+  onOpen: (file: SharedFile) => void;
+}) {
+  const [state, setState] = useState<"loading" | "shown" | "failed">("loading");
+  if (state === "failed") return <FileCard file={file} onOpen={onOpen} />;
+  return (
+    <button
+      type="button"
+      className="mossline-photo"
+      data-state={state}
+      aria-label={`Open ${file.name}`}
+      title={file.name}
+      onClick={() => onOpen(file)}
+    >
+      <img
+        src={fileUrl(agent, file.id)}
+        alt=""
+        draggable={false}
+        decoding="async"
+        onLoad={() => setState("shown")}
+        onError={() => setState("failed")}
+      />
+    </button>
+  );
+}
+
+function FileCard({ file, onOpen }: { file: SharedFile; onOpen: (file: SharedFile) => void }) {
+  const detail = [kindOf(file), sizeOf(file.size)].filter(Boolean).join(", ");
+  return (
+    <button
+      type="button"
+      className="mossline-file-card"
+      aria-label={`Open ${file.name}, ${detail}`}
+      title={file.name}
+      onClick={() => onOpen(file)}
+    >
+      <span className="mossline-file-icon" aria-hidden="true">
+        <FileTypeIcon name={file.name} size={22} />
+      </span>
+      <span className="mossline-card-text">
+        <span className="mossline-card-title">{file.name}</span>
+        <span className="mossline-card-detail">{detail}</span>
+      </span>
+    </button>
+  );
+}
+
+function LinkCard({ agent, link }: { agent: string; link: LinkPreview }) {
+  const [picture, setPicture] = useState(Boolean(link.image));
+  const [icon, setIcon] = useState(Boolean(link.icon));
+  const site = siteOf(link);
+  return (
+    <a
+      className="mossline-link-card"
+      href={link.url}
+      target="_blank"
+      rel="noreferrer"
+      title={link.url}
+      data-picture={picture || undefined}
+    >
+      {picture && link.image ? (
+        <img
+          className="mossline-link-picture"
+          src={fileUrl(agent, link.image)}
+          alt=""
+          draggable={false}
+          decoding="async"
+          onError={() => setPicture(false)}
+        />
+      ) : null}
+      <span className="mossline-link-foot">
+        {!picture && icon && link.icon ? (
+          <img
+            className="mossline-link-icon"
+            src={fileUrl(agent, link.icon)}
+            alt=""
+            draggable={false}
+            onError={() => setIcon(false)}
+          />
+        ) : null}
+        <span className="mossline-card-text">
+          <span className="mossline-card-title">{link.title || site}</span>
+          <span className="mossline-card-detail">{site}</span>
+        </span>
+      </span>
+    </a>
+  );
+}
+
+export function MessageMedia({
+  agent,
+  link,
+  files,
+}: {
+  agent: string;
+  link?: LinkPreview;
+  files?: SharedFile[];
+}) {
+  const [error, setError] = useState<string>();
+  if (!link && !files?.length) return null;
+  const open = (file: SharedFile) => {
+    setError(undefined);
+    inboxRequest(`${fileUrl(agent, file.id)}/open`, {}).catch((reason) =>
+      setError(
+        reason instanceof Error && reason.message ? reason.message : `${file.name} did not open.`,
+      ),
+    );
+  };
+  return (
+    <div className="mossline-media">
+      {files?.map((file) =>
+        file.mime.startsWith("image/") ? (
+          <Photo key={file.id} agent={agent} file={file} onOpen={open} />
+        ) : (
+          <FileCard key={file.id} file={file} onOpen={open} />
+        ),
+      )}
+      {link ? <LinkCard agent={agent} link={link} /> : null}
+      {error ? (
+        <p className="mossline-media-error" role="alert">
+          {error}
+        </p>
+      ) : null}
+    </div>
+  );
+}
