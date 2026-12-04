@@ -14,6 +14,7 @@ import {
   isBuiltinAgent,
   isDot,
   isGrok,
+  isReply,
   localValue,
   type Message,
   type Mode,
@@ -181,7 +182,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
 
     function receiveMessages(id: AgentId, messages: Message[]) {
       received.current[id] = messages;
-      const incoming = messages.filter((message) => !message.self).at(-1);
+      const incoming = messages.filter(isReply).at(-1);
       const visible = visibleChatRef.current === id && !document.hidden;
       setReadMarkers((current) => {
         const previous = current[id];
@@ -210,7 +211,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       if (
         awaiting &&
         awaiting.state !== "sending" &&
-        messages.some((message) => !message.self && !awaiting.known?.has(message.id))
+        messages.some((message) => isReply(message) && !awaiting.known?.has(message.id))
       ) {
         pendingRef.current = { ...pendingRef.current, [id]: undefined };
         setPending(pendingRef.current);
@@ -655,9 +656,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       ...current,
       [id]: [...(current[id] ?? []), { message: outgoing, known: knownOutgoing }],
     }));
-    const known = new Set(
-      (live[id]?.messages || []).filter((message) => !message.self).map((message) => message.id),
-    );
+    const known = new Set((live[id]?.messages || []).filter(isReply).map((message) => message.id));
     updatePending(id, { id: identifier, state: "sending", since: Date.now(), known });
     try {
       let payload: { text: string } | FormData = { text };
@@ -687,7 +686,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
             ),
           );
         }
-        if (latest.some((item) => !item.self && !known.has(item.id))) {
+        if (latest.some((item) => isReply(item) && !known.has(item.id))) {
           updatePending(id, undefined);
         } else {
           updatePending(id, {

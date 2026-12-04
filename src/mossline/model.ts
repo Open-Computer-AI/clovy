@@ -69,7 +69,35 @@ export type Message = {
   timestamp?: string | null;
   attachment?: boolean;
   attachmentName?: string;
+  /** Every file on the message, when Grok reports more than one. */
+  attachmentNames?: string[];
+  /** Another bot that wrote this message, or that Grok wrote it to. */
+  from?: BotLink;
+  to?: BotLink;
+  /** A Grok transcript row that is not a chat message. */
+  event?: TranscriptEvent;
 };
+export type BotLink = { id: AgentId; name: string };
+export type TranscriptEvent =
+  | {
+      type: "call";
+      durationMs: number;
+      ending?: string;
+      turns: { speaker: "user" | "assistant"; text: string }[];
+    }
+  | { type: "automation"; action: string; name: string }
+  | { type: "notice" }
+  | { type: "approval"; title: string; target?: string; status?: string }
+  | { type: "choice"; prompt: string; options: string[] }
+  | { type: "file"; name: string };
+/**
+ * True for what the bot said back: its messages and the files it sends.
+ * Calls, notices and other transcript rows never mark a chat unread or end
+ * the wait for a reply.
+ */
+export function isReply(message: Message) {
+  return !message.self && (!message.event || message.event.type === "file");
+}
 export type Entry =
   | Message
   | { id: string; activities: AgentChatToolPart[] }

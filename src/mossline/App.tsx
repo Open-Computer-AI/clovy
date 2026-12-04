@@ -16,6 +16,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -79,6 +80,13 @@ import {
 } from "./model";
 import { Settings } from "./Settings";
 import { SlackInbox } from "./SlackInbox";
+import {
+  AutomationRun,
+  BotExchange,
+  groupTranscript,
+  itemMessages,
+  TranscriptEventRow,
+} from "./TranscriptRows";
 import { useInbox } from "./useInbox";
 import { useSlackInbox } from "./useSlackInbox";
 
@@ -157,15 +165,21 @@ function toConversationTurn(
     };
   }
   const text = entry.displayText ?? entry.text;
-  if (entry.self && entry.attachmentName) {
+  const files = entry.attachmentNames ?? (entry.attachmentName ? [entry.attachmentName] : []);
+  if (entry.self && files.length) {
     return {
       id: entry.id,
       createdAt: entry.timestamp ?? "",
       role: "user",
       status: "complete",
       parts: [
-        { type: "attachment", name: entry.attachmentName, path: entry.id, kind: "file" },
-        ...(text === entry.attachmentName ? [] : [{ type: "text" as const, text }]),
+        ...(files.includes(text) ? [] : [{ type: "text" as const, text }]),
+        ...files.map((name, index) => ({
+          type: "attachment" as const,
+          name,
+          path: `${entry.id}:${index}`,
+          kind: "file" as const,
+        })),
       ],
     };
   }
@@ -398,10 +412,12 @@ function Thread({
   olderDot,
   syncError,
   retry,
+  bots,
 }: {
   id: AgentId;
   name: string;
   entries: Entry[];
+  bots?: Partial<Record<AgentId, GrokPresentation>>;
   pending?: Pending;
   animate: boolean;
   connection?: Connection;
@@ -421,6 +437,8 @@ function Thread({
   const scroll = useRef<HTMLDivElement>(null);
   const fade = useScrollFade(scroll);
   const [unseen, setUnseen] = useState(false);
+  const items = useMemo(() => groupTranscript(entries), [entries]);
+  const botAvatar = useCallback((bot: AgentId) => <Avatar id={bot} grok={bots?.[bot]} />, [bots]);
   const follow = useRef(true);
   follow.current = !fade.bottom;
   useLayoutEffect(() => {
@@ -500,32 +518,39 @@ function Thread({
                 )}
               </div>
             )}
-            {entries.map((entry, index) => {
-              if ("approval" in entry)
-                return (
-                  <details
-                    key={entry.id}
-                    className="agent-assistant-turn agent-tool-disclosure mossline-approval"
-                  >
-                    <summary>Needs you</summary>
-                    <p>{entry.approval}</p>
-                  </details>
-                );
-              const turn = toConversationTurn(entry, id);
-              const previous = entries[index - 1];
+            {items.map((item, index) => {
+              const first = itemMessages(item)[0];
+              const createdAt = first && "timestamp" in first ? (first.timestamp ?? "") : "";
+              const previous = index ? itemMessages(items[index - 1]).at(-1) : undefined;
               const previousDate = previous && "timestamp" in previous ? previous.timestamp : "";
-              const day = clovyHomeDayKey(turn.createdAt);
-              const next = entries[index + 1];
-              const continuesUserRun =
-                next &&
-                "self" in next &&
-                next.self &&
-                (!day || !next.timestamp || day === clovyHomeDayKey(next.timestamp));
-              return (
-                <Fragment key={entry.id}>
-                  {day && previousDate && day !== clovyHomeDayKey(previousDate) && (
-                    <div className="agent-home-day">{clovyHomeDayLabel(turn.createdAt)}</div>
-                  )}
+              const day = clovyHomeDayKey(createdAt);
+              const separator = day && previousDate && day !== clovyHomeDayKey(previousDate) && (
+                <div className="agent-home-day">{clovyHomeDayLabel(createdAt)}</div>
+              );
+              const row = (() => {
+                if (item.kind === "bots")
+                  return <BotExchange messages={item.messages} avatar={botAvatar} />;
+                if (item.kind === "automations") return <AutomationRun messages={item.messages} />;
+                const entry = item.entry;
+                if ("approval" in entry)
+                  return (
+                    <details className="agent-assistant-turn agent-tool-disclosure mossline-approval">
+                      <summary>Needs you</summary>
+                      <p>{entry.approval}</p>
+                    </details>
+                  );
+                if ("event" in entry && entry.event)
+                  return <TranscriptEventRow message={entry} name={name} />;
+                const turn = toConversationTurn(entry, id);
+                const nextItem = items[index + 1];
+                const next = nextItem?.kind === "entry" ? nextItem.entry : undefined;
+                const continuesUserRun =
+                  next &&
+                  "self" in next &&
+                  next.self &&
+                  !next.event &&
+                  (!day || !next.timestamp || day === clovyHomeDayKey(next.timestamp));
+                return (
                   <AgentChatTurnRow
                     turn={turn}
                     homeUserRunEnd={turn.role === "user" && !continuesUserRun}
@@ -540,6 +565,12 @@ function Thread({
                     onSudo={() => {}}
                     onSecret={() => {}}
                   />
+                );
+              })();
+              return (
+                <Fragment key={item.kind === "entry" ? item.entry.id : item.id}>
+                  {separator}
+                  {row}
                 </Fragment>
               );
             })}
@@ -1242,6 +1273,7 @@ export function Mossline() {
                 olderDot={isDot(view) ? inbox.olderDot : undefined}
                 syncError={syncError}
                 retry={inbox.recheck}
+                bots={grok}
               />
               <Composer
                 key={draftKey}

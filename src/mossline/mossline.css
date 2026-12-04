@@ -1243,3 +1243,68 @@ body {
     animation: none;
   }
 }
+
+/* Grok transcript rows (calls, automation changes, notices, answered
+ * questions, approvals, bot-to-bot messages) reuse the tool-run meta row.
+ * Only what that row lacks is added here. */
+.mossline-transcript-row .agent-tool-name[data-wrap] {
+  white-space: normal;
+}
+.mossline-meta-detail {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted-foreground);
+  font-size: var(--fs-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mossline-transcript-row .agent-tool-disclosure[data-tone="done"] .agent-tool-icon-glyph {
+  color: var(--primary);
+}
+.mossline-transcript-row .agent-tool-disclosure[data-tone="declined"] .agent-tool-icon-glyph {
+  color: var(--destructive);
+}
+.mossline-said {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  color: var(--body-copy, var(--foreground));
+}
+.mossline-said-who {
+  color: var(--muted-foreground);
+  font-size: var(--fs-sm);
+}
+.mossline-said + .mossline-said {
+  padding-top: var(--sp-2);
+}
+.mossline-choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.mossline-choice li {
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  padding: var(--sp-1) var(--sp-3);
+  color: var(--muted-foreground);
+  font-size: var(--fs-sm);
+}
+.mossline-bot-faces {
+  display: inline-flex;
+  flex: none;
+}
+.mossline-bot-faces > span + span {
+  margin-inline-start: calc(-1 * var(--sp-1));
+}
+.mossline-bot-faces .mossline-avatar {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--r-pill);
+  box-shadow: 0 0 0 2px var(--background);
+}
+.mossline-transcript-file {
+  cursor: default;
+}
