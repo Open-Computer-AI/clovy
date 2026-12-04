@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+import unittest.mock
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -1083,6 +1084,92 @@ class NewConnectorTests(unittest.TestCase):
             self.assertEqual([(row['id'], row['self']) for row in connector.history()],
                              [('$out', True), ('$reply', False)])
         self.assertEqual(parse_qs(urlsplit(matrix.call_args.args[0]).query)['since'], ['first'])
+
+    def test_dot_polls_edits_and_notices_show_as_cards_rows_and_current_text(self):
+        dot = '@dots_dot=3aaccount=3adot:mossline.localhost'
+        target = DotConversation(Path('/unused'), token='test-token')
+        target.room = '!dot:mossline.localhost'
+        def message(key, body, msgtype='m.text', sender=dot, **content):
+            return {'type': 'm.room.message', 'event_id': key, 'sender': sender, 'origin_server_ts': 1600000000000,
+                    'content': {'msgtype': msgtype, 'body': body, **content}}
+        def poll(key, question, answers):
+            return {'type': 'org.matrix.msc3381.poll.start', 'event_id': key, 'sender': dot,
+                    'origin_server_ts': 1600000001000, 'content': {'msgtype': 'm.text', 'body': 'Send `!dots accept 1`',
+                    'org.matrix.msc3381.poll.start': {
+                        'question': {'org.matrix.msc1767.text': question},
+                        'answers': [{'id': key, 'org.matrix.msc1767.text': label} for key, label in answers]}}}
+        def edit(key, of, body, msgtype='m.notice', sender=dot):
+            return {'type': 'm.room.message', 'event_id': key, 'sender': sender, 'origin_server_ts': 1600000002000,
+                    'content': {'body': '* ' + body, 'm.new_content': {'msgtype': msgtype, 'body': body},
+                                'm.relates_to': {'rel_type': 'm.replace', 'event_id': of}}}
+        def end(key, of, text):
+            return {'type': 'org.matrix.msc3381.poll.end', 'event_id': key, 'sender': dot,
+                    'origin_server_ts': 1600000003000, 'content': {'body': text,
+                    'm.relates_to': {'rel_type': 'm.reference', 'event_id': of}}}
+        events = [
+            message('$call', 'Summarizing your call…\n[Unsupported ChatGPT attachment]', 'm.notice'),
+            message('$card', '[Unsupported ChatGPT attachment]', 'm.notice'),
+            message('$voice', 'Summarizing your call…\n[Unsupported ChatGPT attachment]', 'm.notice',
+                    '@dots_human=3aaccount=3auser:mossline.localhost'),
+            message('$task', 'Draft the plan\nWorking…', 'm.notice'),
+            message('$gone', '[Message deleted in ChatGPT]', 'm.notice'),
+            message('$failed', 'ChatGPT has not confirmed this decision.', 'm.notice', BOT),
+            message('$file', 'The report', 'm.file', filename='report.pdf', url='mxc://mossline.localhost/abc'),
+            poll('$pick', 'Which plan?', [('choice-0', 'Small'), ('choice-1', 'Large')]),
+            poll('$tool', 'Allow Gmail to send?', [('accept', 'Allow once'), ('accept-conversation', 'Allow this conversation'),
+                                                   ('decline', 'Deny')]),
+            poll('$done', 'Which day?', [('choice-0', 'Mon'), ('choice-1', 'Tue')]),
+            poll('$denied', 'Delete the draft?', [('accept', 'Accept'), ('decline', 'Decline')]),
+            edit('$e1', '$call', 'You talked about the launch.\n[Unsupported ChatGPT attachment]'),
+            edit('$e2', '$task', 'Draft the plan\nCompleted'),
+            edit('$forged', '$file', 'Not from Dot', 'm.text', OWNER),
+            end('$x1', '$done', 'Answered: Tue'),
+            end('$x2', '$denied', 'Confirmation status: declined'),
+        ]
+        with patch.object(target, 'matrix', return_value={'next_batch': 'one', 'rooms': {'join': {target.room: {
+                'timeline': {'events': events}}}}}):
+            rows = {row['id']: row for row in target.history()}
+        self.assertNotIn('$gone', rows)
+        self.assertEqual((rows['$call']['text'], rows['$call'].get('event')), ('You talked about the launch.', None))
+        self.assertEqual(rows['$card']['event'], {'type': 'notice'})
+        self.assertEqual((rows['$voice']['text'], rows['$voice']['event']), ('Summarizing your call…', {'type': 'voice'}))
+        self.assertEqual(rows['$card']['text'], 'Dot sent something that opens only in ChatGPT')
+        self.assertEqual(rows['$task']['text'], 'Draft the plan · Completed')
+        self.assertEqual(rows['$failed']['event'], {'type': 'notice'})
+        self.assertEqual((rows['$file']['text'], rows['$file']['attachmentIds']), ('The report', ['$file']))
+        self.assertEqual(rows['$pick']['event'], {'type': 'ask', 'ask': 'question', 'prompt': 'Which plan?',
+                                                  'options': [{'label': 'Small', 'value': 'choice-0'},
+                                                              {'label': 'Large', 'value': 'choice-1'}],
+                                                  'multiSelect': False, 'allowCustom': False, 'skip': False})
+        self.assertEqual(rows['$tool']['event'], {'type': 'ask', 'ask': 'approval', 'title': 'Allow Gmail to send?',
+                                                  'always': False, 'session': True})
+        self.assertEqual(rows['$done']['event'], {'type': 'choice', 'prompt': 'Which day?', 'options': ['Mon', 'Tue'],
+                                                  'answer': 'Tue'})
+        self.assertEqual(rows['$denied']['event'], {'type': 'approval', 'title': 'Delete the draft?', 'status': 'declined'})
+        self.assertNotIn('Send', json.dumps(rows))
+
+        with patch.object(target, 'matrix') as matrix:
+            target.answer_card('$pick', 'answer', 'choice-1')
+            target.answer_card('$tool', 'session')
+            target.answer_card('$tool', 'deny')
+            self.assertEqual([call.kwargs['body']['org.matrix.msc3381.poll.response']['answers'] for call in matrix.call_args_list],
+                             [['choice-1'], ['accept-conversation'], ['decline']])
+            self.assertEqual(matrix.call_args.kwargs['body']['m.relates_to'], {'rel_type': 'm.reference', 'event_id': '$tool'})
+            for entry_id, action, value in (('$pick', 'answer', 'choice-9'), ('$pick', 'dismiss', None),
+                                            ('$tool', 'always', None), ('$done', 'answer', 'choice-0'),
+                                            ('$file', 'answer', 'x')):
+                with self.assertRaises(DotError):
+                    target.answer_card(entry_id, action, value)
+            self.assertEqual(matrix.call_count, 3)
+
+        with tempfile.TemporaryDirectory() as scratch, patch('dot_matrix.FILES', Path(scratch)), \
+                patch('dot_matrix.download', return_value=b'%PDF') as download:
+            opener = unittest.mock.Mock()
+            self.assertEqual(target.open_file('$file', opener=opener), {'name': 'report.pdf', 'opened': True})
+            self.assertTrue(download.call_args.args[0].endswith('/media/download/mossline.localhost/abc'))
+            self.assertEqual(opener.call_args.args[0][0], 'open')
+            with self.assertRaises(DotError):
+                target.open_file('$pick', opener=opener)
 
     def test_dot_messages_typed_in_chatgpt_are_the_users_own(self):
         def sent_by(sender):

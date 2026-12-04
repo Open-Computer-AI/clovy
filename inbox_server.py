@@ -765,7 +765,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.json({'error': 'That character is not available.'}, 404)
                 return
-            dot_path = re.fullmatch(r'/api/(dot(?:-[a-f0-9]{24})?)/(older|archive|computer|profile|kept-character|avatar/[a-f0-9]{64})', url.path)
+            dot_path = re.fullmatch(r'/api/(dot(?:-[a-f0-9]{24})?)/(older|archive|computer|profile|card|file|kept-character|avatar/[a-f0-9]{64})', url.path)
             if dot_path and self.inbox.dot:
                 target = self.inbox.dot.conversation(dot_path[1])
                 action = dot_path[2]
@@ -778,6 +778,20 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if self.command == 'POST' and action == 'computer':
                     self.json(target.computer(self.read_body().get('offer')))
+                    return
+                if self.command == 'POST' and action == 'card':
+                    body = self.read_body()
+                    if (not set(body) <= {'entryId', 'action', 'value'} or not isinstance(body.get('entryId'), str)
+                            or body.get('action') not in {'answer', 'dismiss', 'approve', 'session', 'always', 'deny'}
+                            or not isinstance(body.get('value', ''), str)):
+                        raise InboxError('That answer is not one Clovy can send.', 400)
+                    self.json(target.answer_card(body['entryId'], body['action'], body.get('value')))
+                    return
+                if self.command == 'POST' and action == 'file':
+                    body = self.read_body()
+                    if set(body) != {'entryId'} or not isinstance(body['entryId'], str):
+                        raise InboxError('Choose one file to open.', 400)
+                    self.json(target.open_file(body['entryId']))
                     return
                 if action == 'profile':
                     self.json(target.editable_profile(self.read_body() if self.command == 'POST' else None))

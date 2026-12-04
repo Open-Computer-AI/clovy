@@ -17,6 +17,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from dot_characters import CHARACTERS
+from local_files import open_private_file
 
 
 SUPPORT = Path.home() / 'Library/Application Support/Mossline'
@@ -37,6 +38,31 @@ DOT_ROUTE = re.compile(r'dot(?:-[a-f0-9]{24})?')
 # A custom character Clovy replaced with a preset, kept so it can be put back.
 KEPT_CHARACTERS = 'clovy-kept-characters.json'
 KEPT_LOCK = threading.Lock()
+# Dot's questions and confirmations arrive as Matrix polls; ending one records the outcome.
+POLL_START = 'org.matrix.msc3381.poll.start'
+POLL_END = 'org.matrix.msc3381.poll.end'
+POLL_RESPONSE = 'org.matrix.msc3381.poll.response'
+POLL_TEXT = 'org.matrix.msc1767.text'
+# How Clovy's card answers map onto the bridge's poll answers.
+CARD_ANSWERS = {'approve': 'accept', 'session': 'accept-conversation', 'always': 'accept-always',
+                'deny': 'decline', 'dismiss': 'decline'}
+DELETED = '[Message deleted in ChatGPT]'
+# What the bridge writes where ChatGPT sent something Matrix cannot show.
+STAND_INS = (
+    (re.compile(r'\[Unsupported ChatGPT attachment\]'), 'Dot sent something that opens only in ChatGPT'),
+    (re.compile(r'\[ChatGPT attachment unavailable: [^\]\n]*\]'), 'A file from Dot is no longer available'),
+    (re.compile(r'This card needs the ChatGPT interface: \S+'), 'Dot sent a card that opens only in ChatGPT'),
+)
+# A ChatGPT task card: its title, then one of these.
+TASK_STATUSES = frozenset({
+    'Loading task details…', 'Starting…', 'Working…', 'Waiting for input', 'Completed', 'Failed',
+    'Interrupted', 'Task details temporarily unavailable', 'Status unavailable',
+})
+MEDIA = re.compile(r'mxc://([A-Za-z0-9.:-]+)/([A-Za-z0-9_-]+)')
+FILES = SUPPORT / 'dot' / 'files'
+FILE_LIMIT = 50 << 20
+# Version 2 pages keep older questions and confirmations; earlier ones are read again.
+ARCHIVE_VERSION = 2
 
 
 class DotError(Exception):
@@ -62,6 +88,16 @@ def request(url, *, token=None, body=None, content_type='application/json', meth
         return json.load(response)
 
 
+def download(url, *, token, limit):
+    """Read a media file, refusing anything over limit."""
+    headers = {'Authorization': 'Bearer ' + token}
+    with build_opener(NoRedirect()).open(Request(url, headers=headers), timeout=60) as response:
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise DotError('This file is larger than 50 MiB. Open it in ChatGPT.')
+    return data
+
+
 def write_private(path, data, *, compact=False):
     temporary = path.with_suffix('.new')
     with open(temporary, 'w', opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
@@ -83,6 +119,9 @@ class DotConversation:
         self.account = None
         self.cursor = None
         self.timeline = {}
+        # The Matrix events behind the timeline, and how each ended poll closed.
+        self.sources = {}
+        self.ended = {}
         self.older_available = False
         self.computer_available = False
         self.archive_state = None
@@ -106,6 +145,8 @@ class DotConversation:
                 self.profile_media = None
                 self.typing_source = None
                 self.timeline.clear()
+                self.sources.clear()
+                self.ended.clear()
 
     def archive_key(self):
         with self.lock:
@@ -407,17 +448,104 @@ class DotConversation:
                 endpoint = '/rooms/' + quote(self.room, safe='') + '/messages?dir=b&limit=100'
                 events = list(reversed(self.matrix(endpoint).get('chunk', [])))
                 self.timeline.clear()
+                self.sources.clear()
+                self.ended.clear()
             for event in events:
-                item = message_from_event(event)
-                if item:
-                    identifier, content = item
-                    self.timeline[identifier] = content
-                if event.get('type') == 'm.room.redaction':
-                    self.timeline.pop(event.get('redacts') or event.get('content', {}).get('redacts'), None)
+                self.absorb(event)
             self.cursor = result['next_batch']
             output = sorted(self.timeline.values(), key=lambda message: message['timestamp'] or '')[-100:]
             self.timeline = {entry['id']: entry for entry in output}
+            self.sources = {key: self.sources[key] for key in self.timeline if key in self.sources}
+            self.ended = {key: self.ended[key] for key in self.timeline if key in self.ended}
             return output
+
+    def absorb(self, event):
+        """Fold one Matrix event into the timeline: a message, a poll, an edit, an ended poll or a removal."""
+        kind, content = event.get('type'), event.get('content') or {}
+        relation = content.get('m.relates_to') or {}
+        target = relation.get('event_id')
+        if kind == 'm.room.redaction':
+            gone = event.get('redacts') or content.get('redacts')
+            for store in (self.timeline, self.sources, self.ended):
+                store.pop(gone, None)
+            return
+        original = self.sources.get(target) if isinstance(target, str) else None
+        same_sender = bool(original) and original.get('sender') == event.get('sender')
+        if kind == 'm.room.message' and relation.get('rel_type') == 'm.replace':
+            replacement = content.get('m.new_content')
+            if same_sender and isinstance(replacement, dict):
+                self.sources[target] = {**original, 'content': replacement}
+                self.project(target)
+            return
+        if kind == POLL_END:
+            if same_sender and original.get('type') == POLL_START:
+                body = content.get(POLL_TEXT) or content.get('body')
+                self.ended[target] = body.strip() if isinstance(body, str) else ''
+                self.project(target)
+            return
+        if kind in ('m.room.message', POLL_START) and isinstance(event.get('event_id'), str):
+            self.sources[event['event_id']] = event
+            self.project(event['event_id'])
+
+    def project(self, event_id):
+        item = message_from_event(self.sources[event_id], self.ended.get(event_id))
+        if item:
+            self.timeline[event_id] = item[1]
+        else:
+            self.timeline.pop(event_id, None)
+
+    def answer_card(self, entry_id, action, value=None):
+        """Answer one of Dot's open polls; the bridge passes the answer to ChatGPT."""
+        with self.lock:
+            room, account = self.room, self.account
+            source = self.sources.get(entry_id) if entry_id not in self.ended else None
+            event = (self.timeline.get(entry_id) or {}).get('event') or {}
+        if not room:
+            raise DotError('Connect your existing Dot in Settings.')
+        if not source or source.get('type') != POLL_START or event.get('type') != 'ask':
+            raise DotError('That question is no longer waiting for you.')
+        answers = {answer_id for answer_id, _ in poll_answers((source.get('content') or {}).get(POLL_START))}
+        if event.get('ask') == 'question':
+            answer = value if action == 'answer' else CARD_ANSWERS.get(action) if action == 'dismiss' else None
+        elif event.get('ask') == 'approval' and action != 'dismiss':
+            answer = CARD_ANSWERS.get(action)
+        else:
+            answer = None
+        if answer not in answers:
+            raise DotError('Answer this one in ChatGPT.')
+        with self.lock:
+            if (self.room, self.account) != (room, account):
+                raise DotError('The Dot account changed. Check the active chat before answering again.')
+        endpoint = f'/rooms/{quote(room, safe="")}/send/{POLL_RESPONSE}/{secrets.token_hex(16)}'
+        self.matrix(endpoint, method='PUT', body={
+            'm.relates_to': {'rel_type': 'm.reference', 'event_id': entry_id},
+            POLL_RESPONSE: {'answers': [answer]},
+        })
+        return {'sent': True}
+
+    def open_file(self, entry_id, *, opener=subprocess.run):
+        """Download a file from the Dot conversation, then open it (or show it in Finder)."""
+        with self.lock:
+            source = self.sources.get(entry_id) or {}
+            token = self.token
+        content = source.get('content') or {}
+        media = MEDIA.fullmatch(content.get('url') or '') if isinstance(content.get('url'), str) else None
+        name = content.get('filename') or content.get('body')
+        if source.get('type') != 'm.room.message' or not media or not isinstance(name, str) or not name.strip():
+            raise DotError('Clovy cannot open this file. Open it in ChatGPT.')
+        size = (content.get('info') or {}).get('size')
+        if isinstance(size, int) and size > FILE_LIMIT:
+            raise DotError('This file is larger than 50 MiB. Open it in ChatGPT.')
+        path = f'/{quote(media[1], safe="")}/{quote(media[2], safe="")}'
+        try:
+            data = download(MATRIX + '/_matrix/client/v1/media/download' + path, token=token, limit=FILE_LIMIT)
+        except HTTPError as error:
+            if error.code not in (404, 405):
+                raise DotError('The local Matrix server did not send the file. Try again.') from error
+            data = download(MATRIX + '/_matrix/media/v3/download' + path, token=token, limit=FILE_LIMIT)
+        except OSError as error:
+            raise DotError('The local Matrix server did not send the file. Try again.') from error
+        return open_private_file(FILES, f'{self.route}/{entry_id}', name.strip(), data, opener=opener)
 
     def send(self, text, attachment=None):
         with self.lock:
@@ -455,13 +583,13 @@ class DotConversation:
         if not self.archive_state or self.archive_state['key'] != key:
             try:
                 saved = json.loads((self.archive_path).read_text())
-                if (not isinstance(saved, dict) or saved.get('key') != key or
+                if (not isinstance(saved, dict) or saved.get('key') != key or saved.get('version') != ARCHIVE_VERSION or
                         not isinstance(saved.get('messages'), list) or
                         (saved.get('before') is not None and not isinstance(saved['before'], str))):
                     saved = None
             except (OSError, ValueError):
                 saved = None
-            self.archive_state = saved or {'key': key, 'messages': [], 'before': None}
+            self.archive_state = saved or {'key': key, 'version': ARCHIVE_VERSION, 'messages': [], 'before': None}
         return self.archive_state
 
     def cached_history(self):
@@ -499,7 +627,8 @@ class DotConversation:
                 if following == before:
                     following = ''
                 messages = {message['id']: message for message in (*page['messages'], *cache['messages'])}
-                updated = {'key': key, 'messages': list(messages.values()), 'before': following}
+                updated = {'key': key, 'version': ARCHIVE_VERSION, 'messages': list(messages.values()),
+                           'before': following}
                 write_private(self.archive_path, updated, compact=True)
                 self.archive_state = updated
                 return {'messages': page['messages'], 'before': following}
@@ -600,7 +729,8 @@ class DotMatrix(DotConversation):
             raise DotError('Link a Dot before starting live sync.')
         exclude = {'types': []}
         scope = {'presence': exclude, 'account_data': exclude, 'room': {
-            'rooms': list(watched), 'timeline': {'types': ['m.room.message', 'm.room.redaction'], 'limit': 30},
+            'rooms': list(watched),
+            'timeline': {'types': ['m.room.message', 'm.room.redaction', POLL_START, POLL_END], 'limit': 30},
             'state': exclude, 'account_data': exclude, 'ephemeral': {'types': ['m.typing']},
         }}
         params = {'timeout': 15000 if since else 0, 'filter': json.dumps(scope), 'set_presence': 'offline'}
@@ -778,26 +908,96 @@ class DotMatrix(DotConversation):
             except (OSError, ValueError, KeyError) as error:
                 raise DotError('The bridge could not link your Dot. Check the ChatGPT account and try again.') from error
 
-def message_from_event(event):
-    if event.get('type') != 'm.room.message' or not event.get('event_id'):
+def poll_answers(poll):
+    """A poll's answers as (id, label) pairs."""
+    answers = poll.get('answers') if isinstance(poll, dict) else None
+    return [(answer['id'], answer[POLL_TEXT].strip()) for answer in answers or []
+            if isinstance(answer, dict) and isinstance(answer.get('id'), str)
+            and isinstance(answer.get(POLL_TEXT), str) and answer[POLL_TEXT].strip()]
+
+
+def poll_event(poll, ended):
+    """Dot's question or confirmation: a card while open, the outcome once it ends."""
+    question = (poll.get('question') or {}).get(POLL_TEXT) if isinstance(poll, dict) else None
+    answers = poll_answers(poll)
+    if not isinstance(question, str) or not question.strip() or not answers:
+        return None
+    question = question.strip()
+    ids = {answer_id for answer_id, _ in answers}
+    choices = [(answer_id, label) for answer_id, label in answers if answer_id.startswith('choice-')]
+    if ended is not None:
+        if choices:
+            answered = ended.removeprefix('Answered: ') if ended.startswith('Answered: ') else None
+            return question, {'type': 'choice', 'prompt': question, 'options': [label for _, label in choices],
+                              **({'answer': answered} if answered else {})}
+        status = ended.removeprefix('Confirmation status: ') if ended.startswith('Confirmation status: ') else 'closed'
+        return question, {'type': 'approval', 'title': question, 'status': status.strip().lower() or 'closed'}
+    if choices:
+        ask = {'ask': 'question', 'prompt': question, 'options': [{'label': label, 'value': answer_id}
+                                                                   for answer_id, label in choices],
+               'multiSelect': False, 'allowCustom': False, 'skip': 'decline' in ids}
+    elif 'accept' in ids:
+        ask = {'ask': 'approval', 'title': question, 'always': 'accept-always' in ids,
+               'session': 'accept-conversation' in ids}
+    else:
+        ask = {'ask': 'owner', 'text': question}
+    return question, {**ask, 'type': 'ask'}
+
+
+def notice_event(body, own=False):
+    """A notice Dot's bridge wrote: Dot's own words, a call summary, a task card, or a
+    stand-in for something only ChatGPT shows."""
+    text = body.strip()
+    if text == DELETED:
+        return None
+    for index, (pattern, label) in enumerate(STAND_INS):
+        if pattern.search(text):
+            caption = pattern.sub('', text).strip()
+            if caption and own and index == 0:
+                # A call with Dot comes back on your side as its summary, with the call itself attached.
+                return caption, {'type': 'voice'}
+            return (caption, None) if caption else (label, {'type': 'notice'})
+    lines = [line.strip() for line in text.split('\n') if line.strip()]
+    if len(lines) == 2 and lines[1] in TASK_STATUSES:
+        return f'{lines[0]} · {lines[1]}', {'type': 'notice'}
+    return text, None
+
+
+def message_from_event(event, ended=None):
+    kind = event.get('type')
+    if kind not in ('m.room.message', POLL_START) or not event.get('event_id'):
         return None
     content = event.get('content') or {}
     relation = content.get('m.relates_to') or {}
     if relation.get('rel_type') == 'm.replace':
         return None
-    if content.get('msgtype') in ('m.notice', 'm.server_notice'):
-        return None
+    timestamp = event.get('origin_server_ts')
+    sender = event.get('sender') or ''
+    base = {
+        'id': event['event_id'],
+        'self': sender == OWNER or bool(HUMAN_GHOST.fullmatch(sender)),
+        'timestamp': datetime.fromtimestamp(timestamp / 1000, timezone.utc).isoformat() if timestamp else None,
+    }
+    if kind == POLL_START:
+        found = poll_event(content.get(POLL_START), ended)
+        return (event['event_id'], {**base, 'self': False, 'text': found[0], 'event': found[1]}) if found else None
     body = content.get('body')
     if not isinstance(body, str) or not body.strip():
         return None
-    timestamp = event.get('origin_server_ts')
+    if sender == BOT:
+        # The bridge itself, such as an answer ChatGPT did not confirm.
+        return event['event_id'], {**base, 'self': False, 'text': body.strip(), 'event': {'type': 'notice'}}
+    if content.get('msgtype') in ('m.notice', 'm.server_notice'):
+        found = notice_event(body, base['self'])
+        if not found:
+            return None
+        text, notice = found
+        return event['event_id'], {**base, 'text': text, **({'event': notice} if notice else {})}
     attachment = bool(content.get('url') or content.get('file'))
     filename = content.get('filename') if attachment else None
-    sender = event.get('sender') or ''
     return event['event_id'], {
-        'id': event['event_id'], 'text': body,
-        'self': sender == OWNER or bool(HUMAN_GHOST.fullmatch(sender)),
-        'timestamp': datetime.fromtimestamp(timestamp / 1000, timezone.utc).isoformat() if timestamp else None,
+        **base, 'text': body,
         **({'attachment': True} if attachment else {}),
         **({'attachmentName': filename} if isinstance(filename, str) and filename else {}),
+        **({'attachmentIds': [event['event_id']]} if content.get('url') else {}),
     }

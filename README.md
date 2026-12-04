@@ -29,6 +29,8 @@ For **Watch browser**, apply `dot-computer.patch` after `dot-history.patch`. Bui
 
 For **profile editing**, also apply `dot-profile.patch` (after the other two) before building `chatgpt-dots-clovy`. It adds `GET`/`PATCH /v3/clovy/profile/{room}`, which reads and changes Dot's name and character through ChatGPT's own `PATCH /backend-api/tbo/{id}`, and re-reads Dots' names and looks every 20 seconds. A character is one of the ready-made characters in the installed ChatGPT app (`dot_characters.py` reads them and their portraits from its bundle; the portrait is uploaded as the saved picture), or the user's own design, which Clovy keeps with its picture in `clovy-kept-characters.json` before replacing it. ChatGPT only accepts look changes for Dots on an active plan. The editor UI for characters is not built yet. Grok bots are renamed and restyled through Nuncio's gateway `updateAgent` (`grok_profile.mjs`).
 
+For **questions and confirmations in older history**, apply `dot-cards.patch` last. It makes `GET /v3/clovy/history/{room}` keep what an older question asked (its options and the one you chose) and how a confirmation ended, instead of only their text, and reads older history with whichever linked account owns the Dot room (the original patch refused when more than one Dot account was linked). Live questions and confirmations need no patch: they arrive as Matrix polls, and Clovy answers them with a poll response that the bridge passes to ChatGPT.
+
 ## Checks
 
 ```sh
