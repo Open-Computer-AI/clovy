@@ -4,6 +4,7 @@ import { IconArrowUp } from "central-icons/IconArrowUp";
 import { IconChevronLeftSmall } from "central-icons/IconChevronLeftSmall";
 import { IconCrossSmall } from "central-icons/IconCrossSmall";
 import { IconGlobe } from "central-icons/IconGlobe";
+import { IconMicrophone } from "central-icons/IconMicrophone";
 import { IconSettingsGear4 } from "central-icons/IconSettingsGear4";
 import { IconStudioDisplay } from "central-icons/IconStudioDisplay";
 import {
@@ -45,6 +46,13 @@ import { AgentEditor, type EditorTarget } from "./AgentEditor";
 import { BrowserResizeHandle } from "./BrowserResizeHandle";
 import { DotComputer } from "./DotComputer";
 import { GrokComputer } from "./GrokComputer";
+import {
+  stopGrokVoiceUnless,
+  toggleGrokVoice,
+  useGrokVoice,
+  type VoiceStatus,
+  voiceSupported,
+} from "./grokVoice";
 import {
   type AgentId,
   agentIds,
@@ -187,6 +195,7 @@ function Composer({
   attachmentLimit,
   attachmentHelp,
   setAttachment,
+  voice,
 }: {
   name: string;
   value: string;
@@ -200,6 +209,7 @@ function Composer({
   attachmentLimit?: number;
   attachmentHelp?: string;
   setAttachment: (file?: File) => void;
+  voice?: { status: VoiceStatus; toggle: () => void };
 }) {
   const field = useRef<HTMLTextAreaElement>(null);
   const box = useRef<HTMLDivElement>(null);
@@ -305,6 +315,30 @@ function Composer({
           />
         </div>
         <div className="agent-composer-actions">
+          {voice && (
+            <button
+              type="button"
+              className="agent-composer-mic mossline-voice"
+              data-state={voice.status}
+              aria-pressed={voice.status === "listening" || voice.status === "speaking"}
+              aria-label={
+                voice.status === "idle" || voice.status === "error"
+                  ? `Start voice call with ${name}`
+                  : `End voice call with ${name}`
+              }
+              title={
+                voice.status === "idle" || voice.status === "error"
+                  ? `Talk to ${name}`
+                  : voice.status === "connecting"
+                    ? `Connecting to ${name}…`
+                    : "End voice call"
+              }
+              disabled={voice.status === "connecting"}
+              onClick={voice.toggle}
+            >
+              <IconMicrophone size={18} />
+            </button>
+          )}
           <button
             type="submit"
             className="agent-composer-send"
@@ -358,7 +392,17 @@ function Composer({
           }}
         />
       )}
-      {mode === "sample" && <p className="mossline-compose-caption">Sample replies</p>}
+      {voice && voice.status !== "idle" && voice.status !== "error" ? (
+        <p className="mossline-compose-caption" role="status">
+          {voice.status === "connecting"
+            ? `Connecting to ${name}…`
+            : voice.status === "listening"
+              ? "Listening · tap the mic to end"
+              : `${name} is speaking · tap the mic to end`}
+        </p>
+      ) : (
+        mode === "sample" && <p className="mossline-compose-caption">Sample replies</p>
+      )}
     </form>
   );
 }
@@ -606,6 +650,11 @@ export function Mossline() {
     view === "instinctSlack" && (!narrowLayout || narrowChat),
   );
   const draftKey = `${inbox.mode}:${active}`;
+  const voice = useGrokVoice();
+  // A call belongs to one bot: switching agents or leaving live mode hangs up.
+  useEffect(() => {
+    stopGrokVoiceUnless(inbox.mode === "live" ? active : "");
+  }, [active, inbox.mode]);
 
   useEffect(() => {
     const media = matchMedia("(max-width: 620px)");
@@ -818,6 +867,8 @@ export function Mossline() {
       ? `Connect ${name} to send…`
       : syncLabels[phase];
   const currentPending = inbox.pending[active];
+  const canVoice = usingLive && isGrok(active) && ready && voiceSupported();
+  const voiceStatus: VoiceStatus = voice.agentId === active ? voice.status : "idle";
   const blocked =
     !ready ||
     Boolean(currentPending && (inbox.mode === "sample" || currentPending.state === "sending"));
@@ -1178,8 +1229,14 @@ export function Mossline() {
                 blocked={blocked}
                 placeholder={placeholder}
                 notice={
+                  (voiceStatus === "error" ? voice.error : undefined) ||
                   inbox.alerts[active] ||
                   (usingLive && sync?.messages?.length ? syncError : undefined)
+                }
+                voice={
+                  canVoice
+                    ? { status: voiceStatus, toggle: () => void toggleGrokVoice(active) }
+                    : undefined
                 }
                 mode={inbox.mode}
                 attachment={attachments[draftKey]}

@@ -1,0 +1,438 @@
+// Grok Bot voice calls for Clovy. A port of Agent Hub's grok_voice.js: the
+// inbox service prepares the bot's voice session and a short-lived credential
+// through Nuncio, then the WebView streams 24 kHz PCM straight to xAI's
+// realtime socket. Conversation search goes back through the inbox service.
+import { useSyncExternalStore } from "react";
+import { inboxRequest } from "./useInbox";
+
+export type VoiceStatus = "idle" | "connecting" | "listening" | "speaking" | "error";
+export type VoiceState = { status: VoiceStatus; agentId: string | null; error: string };
+
+type Tool = { name: string; [key: string]: unknown };
+type Setup = {
+  callId: string;
+  credential: {
+    clientSecret: string;
+    expiresAtUnixSeconds: number;
+    model: string;
+    websocketUrl: string;
+  };
+  session: { instructions: string; tools: Tool[]; voice?: string };
+};
+type Call = {
+  agentId: string;
+  callId: string;
+  session: Setup["session"];
+  tools: Set<string>;
+  toolCalls: Set<string>;
+  stream: MediaStream;
+  audio: AudioContext;
+  socket: WebSocket | null;
+  sources: Set<AudioBufferSourceNode>;
+  playbackAt: number;
+  capture?: AudioWorkletNode;
+  input?: MediaStreamAudioSourceNode;
+  muted?: GainNode;
+  responseActive: boolean;
+  responseWanted: boolean;
+  endAfterResponse: boolean;
+  pendingToolCalls: number;
+  closed: boolean;
+};
+type RealtimeEvent = {
+  type?: string;
+  delta?: unknown;
+  call_id?: unknown;
+  name?: unknown;
+  arguments?: unknown;
+};
+
+const RATE = 24000;
+let state: VoiceState = { status: "idle", agentId: null, error: "" };
+const listeners = new Set<() => void>();
+let active: Call | null = null;
+let starting = false;
+let generation = 0;
+
+function publish(status: VoiceStatus, agentId: string | null, error = "") {
+  state = { status, agentId, error };
+  for (const listener of listeners) listener();
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export function useGrokVoice() {
+  return useSyncExternalStore(subscribe, () => state);
+}
+
+export function voiceSupported() {
+  return Boolean(
+    typeof navigator !== "undefined" &&
+      typeof navigator.mediaDevices?.getUserMedia === "function" &&
+      typeof window !== "undefined" &&
+      "AudioWorkletNode" in window,
+  );
+}
+
+function send(call: Call, event: object) {
+  if (call.socket?.readyState === WebSocket.OPEN) call.socket.send(JSON.stringify(event));
+}
+
+function clearPlayback(call: Call) {
+  for (const source of call.sources) {
+    try {
+      source.stop();
+    } catch {}
+  }
+  call.sources.clear();
+  call.playbackAt = 0;
+}
+
+function playPcm(call: Call, base64: string) {
+  if (call.closed) return;
+  const raw = atob(base64);
+  if (raw.length < 2 || raw.length % 2) return;
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  const view = new DataView(bytes.buffer);
+  const samples = new Float32Array(bytes.byteLength / 2);
+  for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
+  const buffer = call.audio.createBuffer(1, samples.length, RATE);
+  buffer.copyToChannel(samples, 0);
+  const source = call.audio.createBufferSource();
+  source.buffer = buffer;
+  source.connect(call.audio.destination);
+  const startAt = Math.max(call.audio.currentTime + 0.025, call.playbackAt);
+  call.playbackAt = startAt + buffer.duration;
+  call.sources.add(source);
+  source.onended = () => call.sources.delete(source);
+  source.start(startAt);
+  publish("speaking", call.agentId);
+}
+
+function requestResponse(call: Call) {
+  call.responseWanted = true;
+  if (call.responseActive || call.pendingToolCalls) return;
+  call.responseWanted = false;
+  send(call, { type: "response.create" });
+}
+
+async function runTool(call: Call, toolCallId: string, event: RealtimeEvent) {
+  let output: unknown;
+  try {
+    const name = event.name;
+    if (typeof name !== "string" || !call.tools.has(name)) throw new Error("Undeclared tool.");
+    if (name === "end_the_call") {
+      call.endAfterResponse = true;
+      output = { ok: true };
+    } else {
+      const input = JSON.parse(typeof event.arguments === "string" ? event.arguments : "{}");
+      if (!input || typeof input !== "object" || Array.isArray(input)) {
+        throw new Error("Invalid tool input.");
+      }
+      const result = await inboxRequest<{ output?: unknown }>("/api/grok/voice/tool", {
+        callId: call.callId,
+        toolCallId,
+        name,
+        input,
+      });
+      output = result.output ?? result;
+    }
+  } catch {
+    output = { ok: false, error: "The voice tool could not complete." };
+  } finally {
+    if (!call.closed) {
+      send(call, {
+        type: "conversation.item.create",
+        item: { type: "function_call_output", call_id: toolCallId, output: JSON.stringify(output) },
+      });
+      call.pendingToolCalls--;
+      requestResponse(call);
+    }
+  }
+}
+
+function scheduleTool(call: Call, event: RealtimeEvent) {
+  const id = event.call_id;
+  if (
+    typeof id !== "string" ||
+    !/^[A-Za-z0-9_-]{1,200}$/.test(id) ||
+    call.toolCalls.has(id) ||
+    call.toolCalls.size >= 512
+  ) {
+    return;
+  }
+  call.toolCalls.add(id);
+  call.pendingToolCalls++;
+  void runTool(call, id, event);
+}
+
+function finishAfterPlayback(call: Call) {
+  if (call.closed) return;
+  if (call.sources.size) {
+    window.setTimeout(() => finishAfterPlayback(call), 50);
+    return;
+  }
+  void stopGrokVoice();
+}
+
+function bytesToBase64(buffer: ArrayBuffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
+
+async function openAudio(call: Call) {
+  if (call.capture) return;
+  if (call.audio.sampleRate !== RATE) throw new Error("Clovy could not open 24 kHz audio.");
+  await call.audio.audioWorklet.addModule("/grok-voice-worklet.js");
+  if (call.closed) return;
+  const input = call.audio.createMediaStreamSource(call.stream);
+  const capture = new AudioWorkletNode(call.audio, "grok-voice-capture", {
+    numberOfInputs: 1,
+    numberOfOutputs: 1,
+    outputChannelCount: [1],
+  });
+  // The worklet must reach the destination to keep running; route it through
+  // a silent gain so the caller doesn't hear their own microphone.
+  const muted = call.audio.createGain();
+  muted.gain.value = 0;
+  capture.port.onmessage = ({ data }: MessageEvent<ArrayBuffer>) => {
+    if (!call.closed) send(call, { type: "input_audio_buffer.append", audio: bytesToBase64(data) });
+  };
+  input.connect(capture);
+  capture.connect(muted);
+  muted.connect(call.audio.destination);
+  Object.assign(call, { capture, input, muted });
+  await call.audio.resume();
+}
+
+async function handleEvent(call: Call, event: RealtimeEvent) {
+  switch (event.type) {
+    case "session.updated":
+      await openAudio(call);
+      if (!call.closed) publish("listening", call.agentId);
+      break;
+    case "input_audio_buffer.speech_started":
+      clearPlayback(call);
+      if (call.responseActive) send(call, { type: "response.cancel" });
+      publish("listening", call.agentId);
+      break;
+    case "response.created":
+      call.responseActive = true;
+      publish("speaking", call.agentId);
+      break;
+    case "response.output_audio.delta":
+    case "response.audio.delta":
+      if (typeof event.delta === "string") playPcm(call, event.delta);
+      break;
+    case "response.function_call_arguments.done":
+      scheduleTool(call, event);
+      break;
+    case "response.done":
+      call.responseActive = false;
+      if (call.responseWanted) requestResponse(call);
+      else if (call.endAfterResponse) finishAfterPlayback(call);
+      else if (!call.closed) publish("listening", call.agentId);
+      break;
+    case "error":
+      throw new Error("Grok voice returned an error.");
+  }
+}
+
+async function closeCall(call: Call) {
+  if (call.closed) return;
+  call.closed = true;
+  clearPlayback(call);
+  call.capture?.disconnect();
+  call.input?.disconnect();
+  call.muted?.disconnect();
+  for (const track of call.stream.getTracks()) track.stop();
+  if (call.socket && call.socket.readyState < WebSocket.CLOSING) call.socket.close();
+  await call.audio.close().catch(() => {});
+  await inboxRequest("/api/grok/voice/end", { callId: call.callId }).catch(() => {});
+}
+
+function connect(call: Call, setup: Setup, token: number) {
+  const url = new URL(setup.credential.websocketUrl);
+  if (url.protocol !== "wss:" || url.hostname !== "api.x.ai") {
+    throw new Error("Grok returned an unsupported voice endpoint.");
+  }
+  if (setup.credential.model) url.searchParams.set("model", setup.credential.model);
+  return new Promise<void>((resolve, reject) => {
+    let configured = false;
+    const timeout = window.setTimeout(
+      () => reject(new Error("Grok voice did not finish connecting.")),
+      15000,
+    );
+    const socket = new WebSocket(url.toString(), [
+      `xai-client-secret.${setup.credential.clientSecret}`,
+    ]);
+    call.socket = socket;
+    socket.addEventListener(
+      "open",
+      () => {
+        send(call, {
+          type: "session.update",
+          session: {
+            instructions: call.session.instructions,
+            tools: call.session.tools,
+            resumption: { enabled: true },
+            turn_detection: { type: "server_vad" },
+            audio: {
+              input: {
+                format: { type: "audio/pcm", rate: RATE },
+                transcription: { model: "grok-transcribe", language_hint: "en" },
+              },
+              output: { format: { type: "audio/pcm", rate: RATE } },
+            },
+            ...(call.session.voice ? { voice: call.session.voice } : {}),
+          },
+        });
+        setup.credential.clientSecret = "";
+      },
+      { once: true },
+    );
+    socket.addEventListener("message", async ({ data }) => {
+      try {
+        const event = JSON.parse(String(data)) as RealtimeEvent;
+        await handleEvent(call, event);
+        if (event.type === "session.updated" && !configured) {
+          configured = true;
+          window.clearTimeout(timeout);
+          resolve();
+        }
+      } catch {
+        window.clearTimeout(timeout);
+        if (!configured) {
+          reject(new Error("Grok voice could not configure its audio session."));
+          return;
+        }
+        if (active === call) active = null;
+        void closeCall(call);
+        publish("error", call.agentId, "Grok voice could not continue. Start a new call.");
+      }
+    });
+    socket.addEventListener(
+      "error",
+      () => {
+        window.clearTimeout(timeout);
+        reject(new Error("Grok voice could not connect. Check the Nuncio sign-in and try again."));
+      },
+      { once: true },
+    );
+    socket.addEventListener(
+      "close",
+      () => {
+        window.clearTimeout(timeout);
+        if (!call.closed && token === generation) {
+          void stopGrokVoice().then(() =>
+            publish("error", call.agentId, "Grok voice disconnected. Start a new call."),
+          );
+        }
+      },
+      { once: true },
+    );
+  });
+}
+
+async function start(agentId: string) {
+  if (starting) return;
+  starting = true;
+  const token = ++generation;
+  let call: Call | undefined;
+  let stream: MediaStream | undefined;
+  let audio: AudioContext | undefined;
+  publish("connecting", agentId);
+  try {
+    if (!voiceSupported()) throw new Error("This window does not support microphone calls.");
+    audio = new AudioContext({ sampleRate: RATE });
+    void audio.resume().catch(() => {});
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+    if (token !== generation) throw new Error("Voice call was cancelled.");
+    const setup = await inboxRequest<Setup>("/api/grok/voice/session", { agent: agentId });
+    if (Number(setup.credential.expiresAtUnixSeconds) <= Date.now() / 1000 + 5) {
+      throw new Error("Grok voice credentials expired. Try again.");
+    }
+    call = {
+      agentId,
+      callId: setup.callId,
+      session: setup.session,
+      tools: new Set(setup.session.tools.map((tool) => tool.name)),
+      toolCalls: new Set(),
+      stream,
+      audio,
+      socket: null,
+      sources: new Set(),
+      playbackAt: 0,
+      responseActive: false,
+      responseWanted: false,
+      endAfterResponse: false,
+      pendingToolCalls: 0,
+      closed: false,
+    };
+    active = call;
+    await connect(call, setup, token);
+    if (token !== generation) throw new Error("Voice call was cancelled.");
+  } catch (error) {
+    if (call) {
+      if (active === call) active = null;
+      await closeCall(call);
+    } else {
+      for (const track of stream?.getTracks() ?? []) track.stop();
+      await audio?.close().catch(() => {});
+    }
+    if (token === generation) {
+      const denied = error instanceof DOMException && error.name === "NotAllowedError";
+      publish(
+        "error",
+        agentId,
+        denied
+          ? "Allow microphone access for Clovy in System Settings › Privacy & Security."
+          : error instanceof Error && error.message
+            ? error.message
+            : "Grok voice could not start.",
+      );
+    }
+  } finally {
+    starting = false;
+  }
+}
+
+export async function stopGrokVoice() {
+  generation++;
+  const call = active;
+  active = null;
+  if (call) await closeCall(call);
+  publish("idle", null);
+}
+
+/** Start a call with this bot, or end the one in progress. */
+export async function toggleGrokVoice(agentId: string) {
+  if (starting) return;
+  const ongoing = active?.agentId === agentId;
+  if (active) await stopGrokVoice();
+  if (!ongoing) await start(agentId);
+}
+
+/** End a call (or a connecting one) when the user switches to another agent. */
+export function stopGrokVoiceUnless(agentId: string) {
+  if (state.agentId && state.agentId !== agentId && (active || starting)) void stopGrokVoice();
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", () => void stopGrokVoice());
+}

@@ -1072,3 +1072,17 @@ body {
     flex-wrap: wrap;
   }
 }
+
+/* Grok voice: the shared ghost mic, lit while a call is live. */
+.mossline-voice[data-state="listening"] {
+  background: var(--surface-subtle);
+  color: var(--foreground);
+}
+.mossline-voice[data-state="speaking"] {
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+.mossline-voice:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
