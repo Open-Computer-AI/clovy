@@ -878,6 +878,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.read_body()
                 self.json({'url': self.inbox.open_grok_computer()})
                 return
+            # A photo, file or link picture from an iMessage chat: drawn inline,
+            # or opened on the Mac with the app that owns it.
+            shared = re.fullmatch(r'/api/messages/([a-z]+)/attachments/([0-9]{1,12})(/open)?', url.path)
+            if shared and self.inbox.mac_messages and shared[1] in NAMES:
+                if self.command == 'GET' and not shared[3]:
+                    self.respond(200, *self.inbox.mac_messages.attachment_image(shared[1], shared[2]))
+                    return
+                if self.command == 'POST' and shared[3]:
+                    self.read_body()
+                    self.json(self.inbox.mac_messages.open_attachment(shared[1], shared[2]))
+                    return
             found = re.fullmatch(r'/api/messages/([a-z0-9-]+)', url.path)
             if found and (found[1] in AGENTS or (self.inbox.dot and DOT_ROUTE.fullmatch(found[1]))
                           or (self.inbox.nuncio and GROK_ROUTE.fullmatch(found[1]))):

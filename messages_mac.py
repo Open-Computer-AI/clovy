@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import plistlib
 import re
 import sqlite3
 import subprocess
@@ -25,6 +26,75 @@ SEND_SCRIPT = """on run arguments
     end if
     tell application id "com.apple.MobileSMS" to send (item 1 of arguments) to chat id (item 2 of arguments)
 end run"""
+
+
+URL_BALLOON = 'com.apple.messages.URLBalloonProvider'
+# Pictures a browser can draw as they are; anything else (HEIC, TIFF) or a very
+# large photo is turned into a JPEG first.
+WEB_IMAGES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
+MAX_DIRECT_IMAGE = 4 * 1024 * 1024
+PREVIEW_EDGE = '1600'
+
+
+def image_type(head):
+    if head.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if head.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    if head[:6] in (b'GIF87a', b'GIF89a'):
+        return 'image/gif'
+    if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+        return 'image/webp'
+    return None
+
+
+def rich_link(payload):
+    """The link preview Messages saved with a message: its address, title,
+    summary and site, plus which of the message's preview files hold its
+    picture and icon."""
+    try:
+        archive = plistlib.loads(payload)
+    except (plistlib.InvalidFileException, ValueError, TypeError, OverflowError):
+        return None
+    if not isinstance(archive, dict):
+        return None
+    objects = archive.get('$objects')
+    if not isinstance(objects, list):
+        return None
+
+    def get(value, depth=0):
+        while isinstance(value, plistlib.UID) and depth < 8:
+            if value.data >= len(objects):
+                return None
+            value, depth = objects[value.data], depth + 1
+        return value
+
+    root = get((archive.get('$top') or {}).get('root'))
+    if not isinstance(root, dict) or get(root.get('richLinkIsPlaceholder')) is True:
+        return None
+    meta = get(root.get('richLinkMetadata'))
+    if not isinstance(meta, dict):
+        return None
+
+    def address(key):
+        value = get(meta.get(key))
+        relative = get(value.get('NS.relative')) if isinstance(value, dict) else None
+        return relative if isinstance(relative, str) else None
+
+    def words(key):
+        value = get(meta.get(key))
+        return value.strip()[:300] if isinstance(value, str) and value.strip() else None
+
+    def picture(key):
+        value = get(meta.get(key))
+        index = get(value.get('richLinkImageAttachmentSubstituteIndex')) if isinstance(value, dict) else None
+        return index if isinstance(index, int) and not isinstance(index, bool) else None
+
+    url = address('URL') or address('originalURL')
+    if not url or not url.startswith(('https://', 'http://')):
+        return None
+    return {'url': url, 'title': words('title'), 'summary': words('summary'), 'site': words('siteName'),
+            'image': picture('image'), 'icon': picture('icon')}
 
 
 # Tapbacks: 2000-2006 add a reaction, 3000-3006 take the same kind back off.
@@ -167,10 +237,13 @@ class MacMessages:
     def history(self, agent):
         with self.open_database() as db:
             chat, _, _ = self.selected(db, agent)
+            columns = {row[1] for row in db.execute('PRAGMA table_info(message)')}
+            balloon = 'm.balloon_bundle_id' if 'balloon_bundle_id' in columns else 'NULL'
+            payload = 'm.payload_data' if 'payload_data' in columns else 'NULL'
             rows = db.execute(
-                """
+                f"""
                 SELECT m.guid, m.text, m.attributedBody, m.date, m.is_from_me,
-                       m.cache_has_attachments
+                       m.cache_has_attachments, m.ROWID, {balloon}, {payload}
                 FROM chat_message_join j
                 JOIN message m ON m.ROWID = j.message_id
                 WHERE j.chat_id = ? AND m.service = 'iMessage'
@@ -180,17 +253,117 @@ class MacMessages:
                 """, (chat,),
             ).fetchall()
             reactions = self.reactions(db, chat, rows[-1][3] if rows else None)
+            files = self.attachments(db, [row[6] for row in rows if row[5]])
         messages = []
-        for guid, plain, rich, date, outgoing, attachment in reversed(rows):
+        for guid, plain, rich, date, outgoing, attachment, rowid, kind, data in reversed(rows):
             text = (plain or attributed_text(rich)).replace('\ufffc', '').strip()
-            if text or attachment:
+            shown, previews = files.get(rowid, ([], []))
+            link = rich_link(data) if kind == URL_BALLOON and data else None
+            if link:
+                for key in ('image', 'icon'):
+                    index = link.pop(key)
+                    if index is not None and 0 <= index < len(previews):
+                        link[key] = previews[index]
+                link = {key: value for key, value in link.items() if value is not None}
+            if text or attachment or link:
                 timestamp = (APPLE_EPOCH + timedelta(microseconds=date // 1000)).isoformat() if date else None
                 messages.append({
                     'id': guid, 'text': text, 'self': bool(outgoing), 'timestamp': timestamp,
-                    **({'attachment': True} if attachment else {}),
+                    **({'attachment': True} if attachment and not link else {}),
+                    **({'attachments': shown} if shown else {}),
+                    **({'link': link} if link else {}),
                     **({'reactions': reactions[guid]} if guid in reactions else {}),
                 })
         return messages
+
+    def attachments(self, db, rowids):
+        """Each message's files: the ones it shows (photos, PDFs, contact cards)
+        and, kept apart, the preview pictures Messages saved for a link."""
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if not rowids or not {'attachment', 'message_attachment_join'} <= tables:
+            return {}
+        columns = {row[1] for row in db.execute('PRAGMA table_info(attachment)')}
+        hidden = 'coalesce(a.hide_attachment, 0)' if 'hide_attachment' in columns else '0'
+        sticker = 'coalesce(a.is_sticker, 0)' if 'is_sticker' in columns else '0'
+        marks = ','.join('?' * len(rowids))
+        rows = db.execute(
+            f"""
+            SELECT ma.message_id, a.ROWID, a.filename, a.mime_type, a.transfer_name, a.total_bytes, a.uti
+            FROM message_attachment_join ma
+            JOIN attachment a ON a.ROWID = ma.attachment_id
+            WHERE ma.message_id IN ({marks}) AND {hidden} = 0 AND {sticker} = 0
+            ORDER BY ma.message_id, a.ROWID
+            """, rowids,
+        ).fetchall()
+        found = {}
+        for message, rowid, filename, mime, name, size, uti in rows:
+            if not filename:
+                continue
+            shown, previews = found.setdefault(message, ([], []))
+            label = name or Path(filename).name
+            if label.endswith('.pluginPayloadAttachment') or (uti or '').startswith('dyn.'):
+                previews.append(str(rowid))
+                continue
+            shown.append({'id': str(rowid), 'name': label[:255], 'mime': mime or '',
+                          **({'size': size} if isinstance(size, int) and size > 0 else {})})
+        return found
+
+    def attachment_path(self, agent, attachment):
+        """The file behind one attachment, only if it belongs to this agent's chat
+        and lives in Messages' own attachments folder."""
+        if not re.fullmatch(r'[0-9]{1,12}', attachment):
+            raise MessagesError('That attachment is not in this chat.')
+        with self.open_database() as db:
+            chat, _, _ = self.selected(db, agent)
+            row = db.execute(
+                """
+                SELECT a.filename, a.mime_type, a.transfer_name
+                FROM attachment a
+                JOIN message_attachment_join ma ON ma.attachment_id = a.ROWID
+                JOIN chat_message_join j ON j.message_id = ma.message_id
+                WHERE a.ROWID = ? AND j.chat_id = ?
+                LIMIT 1
+                """, (int(attachment), chat),
+            ).fetchone()
+        if not row or not row[0]:
+            raise MessagesError('That attachment is not in this chat.')
+        folder = (self.database.parent / 'Attachments').resolve()
+        path = Path(row[0]).expanduser().resolve()
+        if folder not in path.parents or not path.is_file():
+            raise MessagesError('Messages no longer has that attachment on this Mac.')
+        return path, row[1] or '', row[2] or path.name
+
+    def attachment_image(self, agent, attachment):
+        """An attachment as a picture the inbox can draw: as it is when it already
+        is one, otherwise a JPEG made with sips."""
+        path, _, _ = self.attachment_path(agent, attachment)
+        with path.open('rb') as file:
+            head = file.read(16)
+        kind = image_type(head)
+        if kind in WEB_IMAGES and path.stat().st_size <= MAX_DIRECT_IMAGE:
+            return kind, path.read_bytes()
+        cache = Path(tempfile.gettempdir()) / 'clovy-attachments'
+        cache.mkdir(mode=0o700, exist_ok=True)
+        stat = path.stat()
+        out = cache / f'{attachment}-{int(stat.st_mtime)}-{stat.st_size}.jpg'
+        if not out.is_file():
+            try:
+                subprocess.run(
+                    ['/usr/bin/sips', '-s', 'format', 'jpeg', '-Z', PREVIEW_EDGE, str(path), '--out', str(out)],
+                    capture_output=True, timeout=20, check=True,
+                )
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
+                out.unlink(missing_ok=True)
+                raise MessagesError('That attachment is not a picture Clovy can show.') from error
+        return 'image/jpeg', out.read_bytes()
+
+    def open_attachment(self, agent, attachment):
+        path, _, _ = self.attachment_path(agent, attachment)
+        try:
+            subprocess.run(['/usr/bin/open', str(path)], capture_output=True, timeout=10, check=True)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
+            raise MessagesError('macOS could not open that attachment.') from error
+        return {'opened': True}
 
     def reactions(self, db, chat, since):
         columns = {row[1] for row in db.execute('PRAGMA table_info(message)')}

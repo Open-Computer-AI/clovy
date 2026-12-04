@@ -4,6 +4,7 @@ from email.message import Message
 from io import BytesIO
 import json
 from pathlib import Path
+import plistlib
 import sqlite3
 import tempfile
 import time
@@ -16,7 +17,7 @@ from grok_nuncio import cached_entry
 from inbox_server import Handler, Inbox, InboxError, grok_messages
 from dot_matrix import BOT, OWNER, DotConversation, DotError, DotMatrix, message_from_event
 from grok_nuncio import GrokError, Nuncio
-from messages_mac import MacMessages, MessagesError, attributed_text
+from messages_mac import URL_BALLOON, MacMessages, MessagesError, attributed_text, rich_link
 
 
 def chat(identifier, name, *, account='imessage', phone=None):
@@ -494,6 +495,62 @@ class MacMessagesTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in history], ['test', 'second'])
         self.assertEqual(history[0]['reactions'], [{'emoji': '✅', 'self': False}])
         self.assertEqual(history[1]['reactions'], [{'emoji': '❤️', 'self': True}])
+
+    def test_link_previews_and_attachments_come_with_their_message(self):
+        self.connector.link('fo', '+15555550123')
+        folder = self.database.parent / 'Attachments'
+        folder.mkdir()
+        (folder / 'deck.pdf').write_bytes(b'%PDF-1.4')
+        (folder / 'photo.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'0' * 16)
+        outside = self.database.parent / 'secret.png'
+        outside.write_bytes(b'\x89PNG\r\n\x1a\n')
+        UID = plistlib.UID
+        payload = plistlib.dumps({
+            '$archiver': 'NSKeyedArchiver', '$version': 100000, '$top': {'root': UID(1)},
+            '$objects': [
+                '$null',
+                {'richLinkMetadata': UID(2), 'richLinkIsPlaceholder': False},
+                {'URL': UID(3), 'title': UID(5), 'siteName': UID(6), 'image': UID(7)},
+                {'NS.relative': UID(4)}, 'https://example.com/talk', 'Talk structure', 'Gemini',
+                {'richLinkImageAttachmentSubstituteIndex': 0},
+            ],
+        }, fmt=plistlib.FMT_BINARY)
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.executescript(f"""
+                ALTER TABLE message ADD COLUMN balloon_bundle_id TEXT;
+                ALTER TABLE message ADD COLUMN payload_data BLOB;
+                CREATE TABLE attachment (filename TEXT, mime_type TEXT, transfer_name TEXT,
+                    total_bytes INTEGER, uti TEXT, hide_attachment INTEGER);
+                CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+                INSERT INTO attachment VALUES
+                    ('{folder}/deck.pdf','application/pdf','deck.pdf',8,'com.adobe.pdf',0),
+                    ('{folder}/photo.png','image/png','photo.png',24,'public.png',0),
+                    ('{folder}/x.pluginPayloadAttachment',NULL,'x.pluginPayloadAttachment',0,'dyn.abc',0),
+                    ('{outside}','image/png','secret.png',8,'public.png',0);
+                INSERT INTO message_attachment_join VALUES (4,1), (5,2), (6,3), (7,4);
+            """)
+            db.execute("INSERT INTO message VALUES ('deck','',NULL,1100000000,0,1,'iMessage',0,0,NULL,NULL),"
+                       "('photo','',NULL,1200000000,0,1,'iMessage',0,0,NULL,NULL),"
+                       "('link','https://example.com/t',NULL,1300000000,1,1,'iMessage',0,0,?,?),"
+                       "('escape','',NULL,1400000000,0,1,'iMessage',0,0,NULL,NULL)",
+                       (URL_BALLOON, payload))
+            db.execute('INSERT INTO chat_message_join VALUES (1,4), (1,5), (1,6), (1,7), (2,2)')
+        history = {row['id']: row for row in self.connector.history('fo')}
+        self.assertEqual(history['deck']['attachments'],
+                         [{'id': '1', 'name': 'deck.pdf', 'mime': 'application/pdf', 'size': 8}])
+        self.assertEqual(history['link']['link'], {'url': 'https://example.com/talk', 'title': 'Talk structure',
+                                                   'site': 'Gemini', 'image': '3'})
+        self.assertNotIn('attachment', history['link'])
+        self.assertNotIn('attachments', history['link'])
+        self.assertEqual(self.connector.attachment_image('fo', '2')[0], 'image/png')
+        self.assertEqual(self.connector.attachment_path('fo', '1')[0].name, 'deck.pdf')
+        for agent, attachment in (('fo', '4'), ('fo', '99'), ('fo', '1; rm'), ('boardy', '1')):
+            with self.assertRaises(MessagesError):
+                self.connector.attachment_path(agent, attachment)
+        with patch('messages_mac.subprocess.run', return_value=MagicMock(returncode=0)) as run:
+            self.assertEqual(self.connector.open_attachment('fo', '1'), {'opened': True})
+            self.assertEqual(run.call_args.args[0], ['/usr/bin/open', str((folder / 'deck.pdf').resolve())])
+        self.assertIsNone(rich_link(b'not a plist'))
 
     def test_boardy_links_and_routes_to_its_own_direct_imessage_chat(self):
         with closing(sqlite3.connect(self.database)) as db, db:
