@@ -10,6 +10,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "Clovy",
         "width": 1180,
         "height": 780,

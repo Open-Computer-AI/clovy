@@ -1,6 +1,7 @@
+import { IconArrowCornerDownRight } from "central-icons/IconArrowCornerDownRight";
 import { useState } from "react";
 import { FileTypeIcon } from "../components/agent/FileTypeIcon";
-import type { LinkPreview, SharedFile } from "./model";
+import type { LinkPreview, ReplyQuote, SharedFile } from "./model";
 import { inboxRequest } from "./useInbox";
 
 /**
@@ -184,6 +185,48 @@ export function MessageMedia({
           {error}
         </p>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * The message an inline reply answers, as a faded quote above it. When that
+ * message is loaded, clicking the quote takes you to it.
+ */
+export function ReplyQuoteRow({
+  quote,
+  name,
+  onJump,
+}: {
+  quote: ReplyQuote;
+  name: string;
+  onJump?: () => void;
+}) {
+  const text = quote.text.replace(/\s+/g, " ").trim();
+  const label = `Replying to ${quote.self ? "you" : name}: ${text}`;
+  const content = (
+    <>
+      <IconArrowCornerDownRight size={14} className="mossline-reply-glyph" aria-hidden />
+      <span className="mossline-reply-text">{text}</span>
+    </>
+  );
+  return (
+    <div className="mossline-reply">
+      {onJump ? (
+        <button
+          type="button"
+          className="mossline-reply-quote"
+          aria-label={`${label}. Show that message`}
+          title="Show that message"
+          onClick={onJump}
+        >
+          {content}
+        </button>
+      ) : (
+        <div className="mossline-reply-quote" role="note" aria-label={label}>
+          {content}
+        </div>
+      )}
     </div>
   );
 }

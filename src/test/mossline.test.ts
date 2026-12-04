@@ -10,6 +10,7 @@ import {
   sidebarLayout,
   unreadCount,
   waitMotion,
+  quotedReplies,
 } from "../mossline/model";
 
 beforeEach(() => {
@@ -1129,6 +1130,25 @@ describe("Mossline", () => {
     expect(screen.getByText("New Dot message")).toBeVisible();
     expect(transport.mock.calls.filter(([path]) => path === "/api/dot/archive")).toHaveLength(1);
     expect(transport.mock.calls.some(([path]) => path.startsWith("/api/dot/older"))).toBe(false);
+  });
+});
+
+describe("iMessage replies", () => {
+  it("quotes only replies that don't answer the message right above them", () => {
+    const you = (id: string, extra = {}) => ({ id, text: id, self: true, ...extra });
+    const them = (id: string, extra = {}) => ({ id, text: id, self: false, ...extra });
+    const quote = (id: string, self: boolean) => ({ replyTo: { id, self, text: id } });
+    expect(
+      quotedReplies([
+        you("ask"),
+        them("first", quote("ask", true)),
+        them("second", quote("ask", true)),
+        you("later"),
+        them("far", quote("ask", true)),
+        them("same", quote("ask", true)),
+        them("own", quote("first", false)),
+      ]),
+    ).toEqual(new Set(["far", "own"]));
   });
 });
 

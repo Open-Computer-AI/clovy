@@ -2015,3 +2015,76 @@ span.mossline-transcript-file {
     animation: none;
   }
 }
+
+/* An inline reply's quote: the message it answers, faded, above it on the
+ * replier's side. Shown only when that message isn't the one right above. */
+.mossline-reply {
+  display: flex;
+  flex-basis: 100%;
+  min-width: 0;
+  margin-bottom: var(--sp-2);
+}
+.agent-user-turn > .mossline-reply {
+  justify-content: flex-end;
+}
+.mossline-reply-quote {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  max-width: min(440px, 85%);
+  padding: var(--sp-2) var(--sp-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-2xl);
+  background: transparent;
+  color: var(--muted-foreground);
+  font: inherit;
+  font-size: var(--fs-md);
+  line-height: 1.4;
+  text-align: left;
+}
+button.mossline-reply-quote {
+  cursor: pointer;
+  transition:
+    color var(--t-fast) ease,
+    border-color var(--t-fast) ease;
+}
+button.mossline-reply-quote:hover {
+  border-color: color-mix(in oklch, var(--foreground) 22%, transparent);
+  color: var(--foreground);
+}
+button.mossline-reply-quote:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.mossline-reply-glyph {
+  flex: none;
+  margin-top: 2px;
+  opacity: 0.7;
+}
+.mossline-reply-text {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+/* The answered message, briefly lit after its quote is clicked. */
+[data-flash] :is(.agent-user-turn-body, .agent-assistant-turn-body) {
+  border-radius: var(--r-lg);
+  animation: mossline-flash 1.6s ease;
+}
+@keyframes mossline-flash {
+  0%,
+  35% {
+    box-shadow: 0 0 0 var(--sp-2) color-mix(in oklch, var(--warm-strong) 22%, transparent);
+    background-color: color-mix(in oklch, var(--warm-strong) 12%, transparent);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  button.mossline-reply-quote {
+    transition: none;
+  }
+  [data-flash] :is(.agent-user-turn-body, .agent-assistant-turn-body) {
+    animation-duration: 0.01s;
+  }
+}

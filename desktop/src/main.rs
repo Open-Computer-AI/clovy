@@ -3,6 +3,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::ipc::{InvokeBody, Request};
+use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 async fn dot_request(endpoint: &'static str, body: String) -> Result<(), String> {
@@ -269,15 +270,36 @@ fn enable_media_capture(window: &WebviewWindow) {
         .eval("if (!navigator.mediaDevices && location.protocol !== 'about:') location.reload();");
 }
 
+/// A link that asks for a new window (`target="_blank"`) opens in the default
+/// browser. Without this the web view drops the click and nothing happens.
+/// Only web and mail addresses leave the app; anything else is ignored.
+fn open_outside(url: Url) -> NewWindowResponse<tauri::Wry> {
+    if matches!(url.scheme(), "https" | "http" | "mailto") {
+        let _ = std::process::Command::new("/usr/bin/open").arg(url.as_str()).spawn();
+    }
+    NewWindowResponse::Deny
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
+            // The main window is built here rather than from the config alone,
+            // so it can hand outside links to the browser.
+            let config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|window| window.label == "main")
+                .cloned()
+                .ok_or("The Clovy window is missing from the config")?;
+            let window = WebviewWindowBuilder::from_config(app.handle(), &config)?
+                .on_new_window(|url, _| open_outside(url))
+                .build()?;
             #[cfg(target_os = "macos")]
-            if let Some(window) = app.get_webview_window("main") {
-                enable_media_capture(&window);
-            }
+            enable_media_capture(&window);
             #[cfg(not(target_os = "macos"))]
-            let _ = app;
+            let _ = window;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

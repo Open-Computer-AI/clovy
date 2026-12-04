@@ -121,7 +121,10 @@ export type Message = {
   link?: LinkPreview;
   /** Photos and files sent in Messages, drawn the way Messages draws them. */
   attachments?: SharedFile[];
+  /** The message this one answers, when it was sent as an inline reply. */
+  replyTo?: ReplyQuote;
 };
+export type ReplyQuote = { id: string; self: boolean; text: string };
 export type Reaction = { emoji: string; self: boolean };
 /** `image` and `icon` are attachment IDs of the pictures Messages saved for the link. */
 export type LinkPreview = {
@@ -183,6 +186,34 @@ export function isReply(message: Message) {
  * How many replies came in after `read`, the last reply you saw. When `read` has
  * scrolled out of the loaded window, replies newer than it still count.
  */
+/**
+ * Inline replies whose quote is worth showing. A reply to the other side's
+ * latest message right above it needs no quote, since that is what it reads
+ * as anyway (Instinct answers most messages that way); one that reaches
+ * further back, or answers its own side, shows what it is answering. A run of
+ * messages answering the same one shows the quote once, on the first.
+ */
+export function quotedReplies(entries: Entry[]) {
+  const quoted = new Set<string>();
+  entries.forEach((entry, index) => {
+    if (!("self" in entry) || !entry.replyTo) return;
+    let other: Entry | undefined;
+    let repeated = false;
+    for (let back = index - 1; back >= 0; back -= 1) {
+      const earlier = entries[back];
+      if ("self" in earlier && earlier.self === entry.self) {
+        repeated ||= earlier.replyTo?.id === entry.replyTo.id;
+        continue;
+      }
+      other = earlier;
+      break;
+    }
+    if (repeated) return;
+    if (entry.replyTo.self === entry.self || other?.id !== entry.replyTo.id) quoted.add(entry.id);
+  });
+  return quoted;
+}
+
 export function unreadCount(entries: Entry[], read?: Pick<Message, "id" | "timestamp">) {
   if (!read) return 0;
   const replies = entries.filter(

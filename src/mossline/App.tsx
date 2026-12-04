@@ -48,9 +48,9 @@ import { useScrollFade } from "../lib/use-scroll-fade";
 import { AgentEditor, type EditorTarget } from "./AgentEditor";
 import { BrowserResizeHandle } from "./BrowserResizeHandle";
 import { CallPanel } from "./CallPanel";
-import { MessageMedia } from "./MessageMedia";
+import { MessageMedia, ReplyQuoteRow } from "./MessageMedia";
 import { FACES, flyFamily } from "./familyMotion";
-import { usePresence, VIEWER_MS } from "./motion";
+import { prefersReducedMotion, usePresence, VIEWER_MS } from "./motion";
 import { DotComputer } from "./DotComputer";
 import { GrokComputer } from "./GrokComputer";
 import {
@@ -81,6 +81,7 @@ import {
   type Pending,
   type Provider,
   providers,
+  quotedReplies,
   saveValue,
   type SidebarFamily,
   sidebarLayout,
@@ -471,6 +472,18 @@ function Thread({
   const fade = useScrollFade(scroll);
   const [unseen, setUnseen] = useState(false);
   const items = useMemo(() => groupTranscript(entries), [entries]);
+  const quoted = useMemo(() => quotedReplies(entries), [entries]);
+  const loaded = useMemo(() => new Set(entries.map((entry) => entry.id)), [entries]);
+  /** Bring a message into view and flash it, for a reply's quote. */
+  const jumpTo = (id: string) => {
+    const row = scroll.current?.querySelector(`[data-entry="${CSS.escape(id)}"]`);
+    if (!(row instanceof HTMLElement)) return;
+    row.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+    row.removeAttribute("data-flash");
+    void row.offsetWidth;
+    row.setAttribute("data-flash", "");
+    window.setTimeout(() => row.removeAttribute("data-flash"), 1600);
+  };
   const [fileError, setFileError] = useState<{ id: string; text: string }>();
   const botAvatar = useCallback((bot: AgentId) => <Avatar id={bot} grok={bots?.[bot]} />, [bots]);
   const follow = useRef(true);
@@ -630,7 +643,24 @@ function Thread({
                   <>
                     <AgentChatTurnRow
                       turn={turn}
+                      entryId={entry.id}
                       arrived={arrived.has(entry.id)}
+                      quote={
+                        "self" in entry && entry.replyTo && quoted.has(entry.id)
+                          ? (() => {
+                              const original = entry.replyTo;
+                              return (
+                                <ReplyQuoteRow
+                                  quote={original}
+                                  name={name}
+                                  onJump={
+                                    loaded.has(original.id) ? () => jumpTo(original.id) : undefined
+                                  }
+                                />
+                              );
+                            })()
+                          : undefined
+                      }
                       media={
                         "self" in entry && (entry.link || entry.attachments?.length) ? (
                           <MessageMedia agent={id} link={entry.link} files={entry.attachments} />

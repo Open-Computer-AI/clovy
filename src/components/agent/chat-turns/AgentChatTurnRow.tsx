@@ -88,6 +88,8 @@ export function AgentChatTurnRow({
   reactions,
   arrived,
   media,
+  quote,
+  entryId,
   turn,
 }: {
   activeThinkingKey?: string;
@@ -141,6 +143,10 @@ export function AgentChatTurnRow({
   arrived?: boolean;
   /** Photos, files and link previews that came with the message, drawn after its words. */
   media?: ReactNode;
+  /** The message this one answers, quoted above it. */
+  quote?: ReactNode;
+  /** Marks the turn's element so another turn can bring it into view. */
+  entryId?: string;
   turn: AgentChatTurn;
 }) {
   const textParts = turn.parts.filter(
@@ -474,6 +480,7 @@ export function AgentChatTurnRow({
         data-user-run-end={homeUserRunEnd ? "true" : undefined}
         data-reacted={reactions ? "true" : undefined}
         data-arrived={arrived ? "true" : undefined}
+        data-entry={entryId}
       >
         {turn.isScheduledRun ? (
           <span className="agent-user-turn-eyebrow">
@@ -482,6 +489,7 @@ export function AgentChatTurnRow({
           </span>
         ) : null}
         {reactions}
+        {quote}
         {/* A message that is only a photo or a link has no bubble of words. */}
         {media && !textParts.some((part) => part.text.trim()) && !attachmentParts.length ? null : (
           <div className="agent-user-turn-body">
@@ -513,8 +521,10 @@ export function AgentChatTurnRow({
       data-status={turn.status}
       data-reacted={reactions ? "true" : undefined}
       data-arrived={arrived ? "true" : undefined}
+      data-entry={entryId}
     >
       {reactions}
+      {quote}
       <div
         className={`agent-assistant-turn-body${
           hasActionCard ? " agent-assistant-turn-body-action-card" : ""
