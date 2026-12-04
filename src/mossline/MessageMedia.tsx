@@ -22,6 +22,16 @@ function siteOf(link: LinkPreview) {
   }
 }
 
+/** Only web addresses become a link; anything else would run in Clovy's window. */
+function webAddress(url: string) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function sizeOf(bytes?: number) {
   if (!bytes) return "";
   const units = ["bytes", "KB", "MB", "GB"];
@@ -100,10 +110,12 @@ function LinkCard({ agent, link }: { agent: string; link: LinkPreview }) {
   const [picture, setPicture] = useState(Boolean(link.image));
   const [icon, setIcon] = useState(Boolean(link.icon));
   const site = siteOf(link);
+  const href = webAddress(link.url);
+  if (!href) return null;
   return (
     <a
       className="mossline-link-card"
-      href={link.url}
+      href={href}
       target="_blank"
       rel="noreferrer"
       title={link.url}
