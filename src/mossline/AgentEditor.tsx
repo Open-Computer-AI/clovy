@@ -30,6 +30,7 @@ export function AgentEditor({
   onRename,
   onSaved,
   onClose,
+  closing,
 }: {
   target: EditorTarget;
   /** The name Clovy shows now (an alias wins over the provider's name). */
@@ -42,6 +43,8 @@ export function AgentEditor({
   onRename: (label: string) => void;
   onSaved: () => void;
   onClose: () => void;
+  /** True while the sheet animates out. */
+  closing?: boolean;
 }) {
   const remote = target.kind !== "local";
   const [initial, setInitial] = useState<EditableProfile | null>(
@@ -124,6 +127,7 @@ export function AgentEditor({
     <Dialog
       open
       onClose={onClose}
+      closing={closing}
       closeDisabled={saving}
       title={<span className="mossline-sr">Edit {name}</span>}
       className="mossline-editor"

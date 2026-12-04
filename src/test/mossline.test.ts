@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Mossline } from "../mossline/App";
@@ -378,7 +378,7 @@ describe("Mossline", () => {
     expect(screen.getByRole("group", { name: "Attachments" })).toHaveTextContent("report.txt");
   });
 
-  it("keeps a local Dot name on the same conversation", () => {
+  it("keeps a local Dot name on the same conversation", async () => {
     render(createElement(Mossline));
     const sidebar = screen.getByRole("navigation", { name: "Inbox" });
     fireEvent.click(within(sidebar).getByRole("button", { name: /^Dot/ }));
@@ -389,7 +389,8 @@ describe("Mossline", () => {
       target: { value: "  Studio " },
     });
     fireEvent.click(within(editor).getByRole("button", { name: "Save" }));
-    expect(screen.queryByRole("dialog")).toBeNull();
+    // It leaves with a short exit animation first.
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(screen.getByRole("textbox", { name: "Message Studio" })).toBeVisible();
     expect(within(sidebar).getByRole("button", { name: /^Studio/ })).toHaveAttribute(
       "aria-current",
@@ -515,7 +516,8 @@ describe("Mossline", () => {
     fireEvent.playing(video);
     expect(video).toHaveAttribute("data-playing", "true");
     fireEvent.click(screen.getByRole("button", { name: "Close computer view" }));
-    expect(close).toHaveBeenCalled();
+    // It leaves with a short exit animation first.
+    await waitFor(() => expect(close).toHaveBeenCalled());
     expect(screen.getByRole("textbox", { name: "Message Dot" })).toBeVisible();
   });
 
@@ -590,7 +592,8 @@ describe("Mossline", () => {
     expect(shell).toHaveAttribute("data-sidebar", "expanded");
 
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(frame).not.toBeInTheDocument();
+    // It leaves with a short exit animation first.
+    await waitFor(() => expect(frame).not.toBeInTheDocument());
     expect(screen.getByRole("button", { name: "Open Shared Grok computer" })).toBe(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(toggle).toHaveFocus();
@@ -634,7 +637,8 @@ describe("Mossline", () => {
     expect(writes.map(([, options]) => JSON.parse(String(options?.body)))).toEqual([
       { name: "Moss" },
     ]);
-    expect(screen.queryByRole("dialog")).toBeNull();
+    // It leaves with a short exit animation first.
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(JSON.parse(localStorage.getItem("mossline:agentAliases") || "{}")).toEqual({});
   });
 

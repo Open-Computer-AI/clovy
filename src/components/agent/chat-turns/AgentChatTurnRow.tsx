@@ -86,6 +86,7 @@ export function AgentChatTurnRow({
   onRetryHomeTask,
   homeUserRunEnd,
   reactions,
+  arrived,
   turn,
 }: {
   activeThinkingKey?: string;
@@ -135,6 +136,8 @@ export function AgentChatTurnRow({
   /** Tapbacks on this message (Clovy's iMessage threads). They sit outside the
    * bubble, because the bubble's curl mask would clip them. */
   reactions?: ReactNode;
+  /** True for a message that just came in, so it can ease into the thread. */
+  arrived?: boolean;
   turn: AgentChatTurn;
 }) {
   const textParts = turn.parts.filter(
@@ -467,6 +470,7 @@ export function AgentChatTurnRow({
         data-scheduled-run={turn.isScheduledRun ? "true" : undefined}
         data-user-run-end={homeUserRunEnd ? "true" : undefined}
         data-reacted={reactions ? "true" : undefined}
+        data-arrived={arrived ? "true" : undefined}
       >
         {turn.isScheduledRun ? (
           <span className="agent-user-turn-eyebrow">
@@ -501,6 +505,7 @@ export function AgentChatTurnRow({
       className="agent-assistant-turn"
       data-status={turn.status}
       data-reacted={reactions ? "true" : undefined}
+      data-arrived={arrived ? "true" : undefined}
     >
       {reactions}
       <div

@@ -740,11 +740,15 @@ export function Tapbacks({
   reactions,
   name,
   side,
+  fresh = false,
 }: {
   reactions: Reaction[];
   name: string;
   side: "user" | "agent";
+  /** Put on while you watch, so it pops in; ones already there when the chat opened don't. */
+  fresh?: boolean;
 }) {
+  const [popped] = useState(fresh);
   const label = reactions
     .map((reaction) => `${reaction.self ? "You" : name} reacted ${reaction.emoji}`)
     .join(", ");
@@ -752,6 +756,7 @@ export function Tapbacks({
     <span
       className="mossline-tapbacks"
       data-side={side}
+      data-new={popped || undefined}
       role="img"
       aria-label={label}
       title={label}

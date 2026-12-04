@@ -1571,7 +1571,7 @@ span.mossline-transcript-file {
   display: grid;
   grid-template-rows: 1fr;
   transition:
-    grid-template-rows 420ms cubic-bezier(0.32, 0.72, 0, 1),
+    grid-template-rows 420ms var(--ease-spring),
     opacity 260ms var(--ease-out);
 }
 
@@ -1607,6 +1607,193 @@ span.mossline-transcript-file {
 
 @media (prefers-reduced-motion: reduce) {
   .mossline-family-row {
+    transition: none;
+  }
+}
+
+/* ── Motion ──────────────────────────────────────────────────────────────
+ * One language across Clovy: things that open ride --ease-spring (quick off
+ * the mark, a long soft landing); things that leave are shorter and use
+ * --ease-out, so closing never feels like waiting. Only opacity and
+ * transform animate where possible, so it stays smooth on the GPU. */
+
+/* Sidebar. The rail eases open and shut on the spring; its content keeps its
+ * open width, so it slides under the edge instead of re-wrapping each frame,
+ * and fades so the edge never shows a half-cut label. Wide windows only: the
+ * narrow layout swaps whole panes instead. */
+@media (min-width: 621px) {
+  .mossline-shell[data-sidebar-transition="smooth"] {
+    transition: --sidebar-w-current 340ms var(--ease-spring);
+  }
+  .mossline-shell .mossline-sidebar > * {
+    flex-shrink: 0;
+    width: max(100%, calc(var(--mossline-sidebar-open, 100%) - 2 * var(--sp-3)));
+  }
+  .mossline-shell .mossline-sidebar {
+    opacity: 1;
+    transition:
+      opacity 220ms var(--ease-out) 60ms,
+      visibility 0s;
+  }
+  .mossline-shell[data-sidebar="collapsed"] .mossline-sidebar {
+    display: flex;
+    opacity: 0;
+    visibility: hidden;
+    transition:
+      opacity 140ms var(--ease-out),
+      visibility 0s linear 340ms;
+  }
+}
+
+/* Switching chats: the new thread settles in rather than cutting. */
+.mossline-thread-stage {
+  animation: mossline-thread-in 240ms var(--ease-out);
+}
+
+@keyframes mossline-thread-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+}
+
+/* A message that just came in rises into place from its own side. */
+.agent-timeline .agent-user-turn[data-arrived="true"],
+.agent-timeline .agent-assistant-turn[data-arrived="true"] {
+  animation: mossline-arrive 360ms var(--ease-spring) both;
+}
+
+.agent-timeline .agent-user-turn[data-arrived="true"] {
+  transform-origin: 100% 100%;
+}
+
+.agent-timeline .agent-assistant-turn[data-arrived="true"] {
+  transform-origin: 0% 100%;
+}
+
+@keyframes mossline-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+}
+
+/* A reaction put on while you watch lands with a small pop, the way a tapback does. */
+.mossline-tapbacks[data-new] {
+  animation: mossline-pop 300ms var(--ease-pop) both;
+}
+
+/* Unread dots and the newest-messages button arrive instead of blinking on. */
+.mossline-nav-status[data-status="unread"],
+.mossline-newest {
+  animation: mossline-pop 260ms var(--ease-pop) both;
+}
+
+@keyframes mossline-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.5);
+  }
+}
+
+/* Dialogs leave the way they came, a little faster. */
+.dialog-backdrop[data-open="false"] {
+  pointer-events: none;
+  animation: mossline-fade-out 160ms var(--ease-out) forwards;
+}
+
+.dialog-backdrop[data-open="false"] .dialog-card {
+  animation: mossline-sheet-out 160ms var(--ease-out) forwards;
+}
+
+@keyframes mossline-fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes mossline-sheet-out {
+  to {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+}
+
+/* The computer view slides in beside the chat while the chat column eases
+ * narrower, and back out the same way. Columns animate only while it opens
+ * or closes, so dragging its edge stays glued to the pointer. */
+.mossline-agent-layout {
+  grid-template-columns: minmax(0, 1fr) 0px 0px;
+}
+
+.mossline-agent-layout[data-viewer-moving] {
+  transition: grid-template-columns 320ms var(--ease-spring);
+}
+
+.mossline-viewer-pane {
+  overflow: hidden;
+}
+
+.mossline-viewer-pane[data-closing] {
+  pointer-events: none;
+  animation: mossline-viewer-out 200ms var(--ease-out) forwards;
+}
+
+@keyframes mossline-viewer-out {
+  to {
+    opacity: 0;
+    transform: translateX(var(--sp-3));
+  }
+}
+
+/* Settings and the narrow layout's pane swaps ease in from where they come. */
+.mossline-settings {
+  animation: mossline-thread-in 240ms var(--ease-out);
+}
+
+@media (max-width: 620px) {
+  .mossline-shell[data-pane="detail"] .mossline-panel {
+    animation: mossline-pane-from-right 300ms var(--ease-spring);
+  }
+  .mossline-shell[data-pane="rail"] .mossline-sidebar {
+    animation: mossline-pane-from-left 300ms var(--ease-spring);
+  }
+}
+
+@keyframes mossline-pane-from-right {
+  from {
+    opacity: 0.4;
+    transform: translateX(24px);
+  }
+}
+
+@keyframes mossline-pane-from-left {
+  from {
+    opacity: 0.4;
+    transform: translateX(-24px);
+  }
+}
+
+/* Pressing a row or button gives a hint of give, so clicks feel physical. */
+.mossline-shell :is(.sidebar-nav-item, .mossline-family-header, .mossline-nav):active {
+  transform: scale(0.985);
+  transition: transform 80ms var(--ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mossline-thread-stage,
+  .mossline-settings,
+  .mossline-tapbacks[data-new],
+  .mossline-nav-status[data-status="unread"],
+  .mossline-newest,
+  .agent-timeline .agent-user-turn[data-arrived="true"],
+  .agent-timeline .agent-assistant-turn[data-arrived="true"],
+  .mossline-shell[data-pane] .mossline-panel,
+  .mossline-shell[data-pane] .mossline-sidebar {
+    animation: none;
+  }
+  .mossline-shell[data-sidebar-transition="smooth"],
+  .mossline-agent-layout[data-viewer-moving] {
     transition: none;
   }
 }

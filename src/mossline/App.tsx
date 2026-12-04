@@ -49,6 +49,7 @@ import { AgentEditor, type EditorTarget } from "./AgentEditor";
 import { BrowserResizeHandle } from "./BrowserResizeHandle";
 import { CallPanel } from "./CallPanel";
 import { FACES, flyFamily } from "./familyMotion";
+import { usePresence, VIEWER_MS } from "./motion";
 import { DotComputer } from "./DotComputer";
 import { GrokComputer } from "./GrokComputer";
 import {
@@ -159,6 +160,11 @@ function Avatar({
 }
 
 const noSubmission = {};
+
+/** Your sent message is matched by its text: its ID changes once the provider confirms it. */
+function keyOf(entry: Entry) {
+  return "self" in entry && entry.self && !entry.event ? `self:${entry.text}` : entry.id;
+}
 
 function toConversationTurn(
   entry: Exclude<Entry, { approval: string }>,
@@ -464,11 +470,51 @@ function Thread({
     if (viewport.firstElementChild) observer.observe(viewport.firstElementChild);
     return () => observer.disconnect();
   }, []);
+  // What the thread held last render, to tell messages that just came in (they
+  // ease in) from older pages loaded above (which must not move your place).
+  const seen = useRef<{ keys: Set<string>; first?: string; last?: string; height: number }>();
+  const entryItems = useMemo(
+    () => items.flatMap((item) => (item.kind === "entry" ? [item.entry] : [])),
+    [items],
+  );
+  const lastSeen = seen.current?.last;
+  const lastSeenAt = lastSeen ? entryItems.findIndex((entry) => entry.id === lastSeen) : -1;
+  // Once a message is marked as arrived it stays marked, so a re-render
+  // mid-animation cannot cut its ease-in short.
+  const arrived = useRef(new Set<string>()).current;
+  const fresh = new Set(
+    seen.current && lastSeenAt >= 0
+      ? entryItems
+          .slice(lastSeenAt + 1)
+          .filter((entry) => !seen.current?.keys.has(keyOf(entry)))
+          .map((entry) => entry.id)
+      : [],
+  );
+  for (const id of fresh) arrived.add(id);
   useLayoutEffect(() => {
-    if (!entries.length && !pending?.id) return;
-    if (follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+    const viewport = scroll.current;
+    const previous = seen.current;
+    seen.current = {
+      keys: new Set(entryItems.map(keyOf)),
+      first: entryItems[0]?.id,
+      last: entryItems.at(-1)?.id,
+      height: viewport?.scrollHeight ?? 0,
+    };
+    if (!items.length && !pending?.id) return;
+    if (!viewport) return;
+    const prepended =
+      previous?.first !== undefined &&
+      previous.first !== entryItems[0]?.id &&
+      entryItems.some((entry) => entry.id === previous.first) &&
+      previous.last === entryItems.at(-1)?.id;
+    if (prepended) {
+      // Older messages went in above: hold what you were reading in place.
+      viewport.scrollTop += viewport.scrollHeight - previous.height;
+      return;
+    }
+    if (follow.current) viewport.scrollTop = viewport.scrollHeight;
     else setUnseen(true);
-  }, [entries, pending?.id]);
+  }, [items, entryItems, pending?.id]);
   useEffect(() => {
     if (!fade.bottom) setUnseen(false);
   }, [fade.bottom]);
@@ -569,6 +615,7 @@ function Thread({
                   <>
                     <AgentChatTurnRow
                       turn={turn}
+                      arrived={arrived.has(entry.id)}
                       homeUserRunEnd={turn.role === "user" && !continuesUserRun}
                       reactions={
                         "reactions" in entry && entry.reactions?.length ? (
@@ -576,6 +623,7 @@ function Thread({
                             reactions={entry.reactions}
                             name={name}
                             side={turn.role === "user" ? "user" : "agent"}
+                            fresh={Boolean(seen.current?.keys.has(keyOf(entry)))}
                           />
                         ) : undefined
                       }
@@ -860,6 +908,19 @@ export function Mossline() {
       ? "Shared Grok computer"
       : undefined;
   const viewing = agentPanel === "computer" && Boolean(viewerLabel);
+  const editorPresence = usePresence(agentPanel === "editor");
+  const viewerPresence = usePresence(viewing, VIEWER_MS);
+  // Columns ease only while the view opens or closes, never while you drag
+  // its edge, so resizing stays glued to the pointer.
+  const [viewerMoving, setViewerMoving] = useState(false);
+  const viewerToggled = useRef(viewing);
+  useEffect(() => {
+    if (viewerToggled.current === viewing) return;
+    viewerToggled.current = viewing;
+    setViewerMoving(true);
+    const timer = window.setTimeout(() => setViewerMoving(false), VIEWER_MS + 40);
+    return () => window.clearTimeout(timer);
+  }, [viewing]);
   const showViewer = () => {
     setAgentPanel("computer");
     browserButton.current?.focus();
@@ -998,7 +1059,12 @@ export function Mossline() {
       data-sidebar-resizing={sidebarResizing || undefined}
       data-sidebar-transition={sidebarTransition}
       style={
-        { "--sidebar-w-current": sidebarCollapsed ? "0px" : `${sidebarWidth}px` } as CSSProperties
+        {
+          "--sidebar-w-current": sidebarCollapsed ? "0px" : `${sidebarWidth}px`,
+          // The sidebar's content keeps this width while the rail animates, so
+          // it slides under the edge instead of re-wrapping every frame.
+          "--mossline-sidebar-open": `${sidebarWidth}px`,
+        } as CSSProperties
       }
     >
       {nativeTitlebar && (
@@ -1017,7 +1083,7 @@ export function Mossline() {
         aria-controls="mossline-sidebar"
         ref={sidebarButton}
         onClick={() => {
-          setSidebarTransition("none");
+          setSidebarTransition("smooth");
           if (sidebarCollapsed) {
             setSidebarWidth((width) =>
               Math.min(sidebarMaxWidth(), Math.max(width, SIDEBAR_DEFAULT_WIDTH)),
@@ -1262,6 +1328,7 @@ export function Mossline() {
             className="agent-workspace mossline-agent-layout"
             data-home="true"
             data-viewing={viewing || undefined}
+            data-viewer-moving={viewerMoving || undefined}
           >
             {(viewerLabel || canVoice) && (
               <div className="mossline-header-tools">
@@ -1376,9 +1443,10 @@ export function Mossline() {
                       ? grokActivityLabels[activity]
                       : ""}
                 </span>
-                {agentPanel === "editor" && (
+                {editorPresence.mounted && (
                   <AgentEditor
                     key={active}
+                    closing={editorPresence.closing}
                     target={editorTarget}
                     name={name}
                     providerName={
@@ -1452,13 +1520,14 @@ export function Mossline() {
                 }
               />
             </div>
-            {viewing && (
+            {viewerPresence.mounted && (
               <>
                 <BrowserResizeHandle onDragStart={resizeSidebar} />
                 <aside
                   className="mossline-viewer-pane"
                   id="mossline-browser-panel"
                   aria-label={viewerLabel}
+                  data-closing={viewerPresence.closing || undefined}
                 >
                   <div className="mossline-viewer-toolbar">
                     <IconGlobe size={16} />
@@ -1466,9 +1535,9 @@ export function Mossline() {
                   </div>
                   {canWatchDot && isDot(active) ? (
                     <DotComputer key={active} route={active} />
-                  ) : (
+                  ) : canWatchGrok ? (
                     <GrokComputer />
-                  )}
+                  ) : null}
                 </aside>
               </>
             )}

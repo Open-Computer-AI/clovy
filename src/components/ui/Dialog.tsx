@@ -25,6 +25,9 @@ type DialogProps = {
   width?: number | string;
   /** Optional class hook for unusual dialogs. */
   className?: string;
+  /** True while the dialog plays its exit, after the caller decided to close
+   * it but before it unmounts. Clicks are ignored meanwhile. */
+  closing?: boolean;
 };
 
 const FOCUSABLE =
@@ -48,6 +51,7 @@ export function Dialog({
   initialFocusSelector,
   width,
   className,
+  closing = false,
 }: DialogProps) {
   const cardRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
@@ -117,8 +121,9 @@ export function Dialog({
   return createPortal(
     <div
       className="dialog-backdrop"
-      data-open="true"
+      data-open={closing ? "false" : "true"}
       onMouseDown={(event) => {
+        if (closing) return;
         if (disableBackdropClose) return;
         if (closeDisabled) return;
         if (event.target === event.currentTarget) onClose();
