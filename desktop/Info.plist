@@ -16,5 +16,7 @@
   <string>APPL</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Clovy uses your microphone for voice calls with your Grok bots.</string>
 </dict>
 </plist>

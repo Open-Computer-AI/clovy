@@ -227,8 +227,59 @@ async fn close_slack_composer(app: AppHandle, window: WebviewWindow) -> Result<(
     Ok(())
 }
 
+/// WKWebView hides `navigator.mediaDevices` unless the embedding app turns it
+/// on, so Grok voice calls could never reach the microphone. Only the main
+/// window gets it: it loads nothing but Clovy's own page on the loopback dev
+/// server, and macOS still asks for microphone access the first time.
+#[cfg(target_os = "macos")]
+fn enable_media_capture(window: &WebviewWindow) {
+    use objc2::runtime::AnyObject;
+    use objc2::{msg_send, sel};
+
+    let _ = window.with_webview(|webview| unsafe {
+        let view = webview.inner() as *mut AnyObject;
+        if view.is_null() {
+            return;
+        }
+        let configuration: *mut AnyObject = msg_send![view, configuration];
+        if configuration.is_null() {
+            return;
+        }
+        let preferences: *mut AnyObject = msg_send![configuration, preferences];
+        if preferences.is_null() {
+            return;
+        }
+        let enable: bool =
+            msg_send![preferences, respondsToSelector: sel!(_setMediaDevicesEnabled:)];
+        if enable {
+            let _: () = msg_send![preferences, _setMediaDevicesEnabled: true];
+        }
+        // The page is plain http on 127.0.0.1, which WebKit otherwise refuses
+        // for capture even though it counts as a secure context.
+        let relax: bool = msg_send![
+            preferences,
+            respondsToSelector: sel!(_setMediaCaptureRequiresSecureConnection:)
+        ];
+        if relax {
+            let _: () = msg_send![preferences, _setMediaCaptureRequiresSecureConnection: false];
+        }
+    });
+    // A page that loaded before the switch keeps its old navigator; reload it once.
+    let _ = window
+        .eval("if (!navigator.mediaDevices && location.protocol !== 'about:') location.reload();");
+}
+
 fn main() {
     tauri::Builder::default()
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            if let Some(window) = app.get_webview_window("main") {
+                enable_media_capture(&window);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = app;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             open_dot_login,
             finish_dot_login,
