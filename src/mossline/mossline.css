@@ -818,11 +818,15 @@ body {
     display: inline-flex;
   }
 }
-/* Slack messages run long, so two of them sit further apart than two
-   paragraphs of one; otherwise a thread reads as one clump. */
-.mossline-slack-chat .agent-timeline[data-home="true"]
-  .agent-assistant-turn
-  + .agent-assistant-turn,
+/* Two messages from an agent sit further apart than two paragraphs of one;
+   otherwise a run of replies reads as one clump. Tool steps stay tucked
+   against the answer that follows them. */
+.mossline-thread-stage .agent-timeline[data-home="true"]
+  .agent-assistant-turn:has(.agent-markdown)
+  + .agent-assistant-turn:has(.agent-markdown) {
+  margin-top: var(--sp-5);
+}
+/* Slack messages you sent run long too. */
 .mossline-slack-chat .agent-timeline[data-home="true"] .agent-user-turn + .agent-user-turn {
   margin-top: var(--sp-5);
 }
