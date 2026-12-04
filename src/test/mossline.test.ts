@@ -2,7 +2,13 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Mossline } from "../mossline/App";
-import { matchesAgent, responses, sampleThreads, waitMotion } from "../mossline/model";
+import {
+  matchesAgent,
+  responses,
+  sampleThreads,
+  sidebarLayout,
+  waitMotion,
+} from "../mossline/model";
 
 beforeEach(() => {
   localStorage.clear();
@@ -39,7 +45,7 @@ describe("Mossline", () => {
       expect(inbox.textContent).toContain(name);
     }
     expect(Array.from(inbox.querySelectorAll("img"), (icon) => icon.getAttribute("src"))).toEqual(
-      ["instinct", "instinct", "fo", "boardy", "dot", "grok"].map((id) => `/agent-icons/${id}.png`),
+      ["instinct", "fo", "boardy", "dot", "grok"].map((id) => `/agent-icons/${id}.png`),
     );
     expect(screen.getByRole("textbox", { name: "Message Instinct" })).toBeVisible();
   });
@@ -966,6 +972,23 @@ describe("Mossline", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Grok Bot" })[0]);
     expect(screen.getByRole("textbox", { name: "Message Grok Bot" })).toHaveValue("Main draft");
     expect(screen.queryByText("Research reply")).not.toBeInTheDocument();
+  });
+
+  it("groups a family only once it has two agents, after the solo agents", () => {
+    expect(sidebarLayout(["instinct", "fo", "dot", "grok"])).toEqual([
+      { kind: "agent", id: "instinct" },
+      { kind: "agent", id: "fo" },
+      { kind: "agent", id: "dot" },
+      { kind: "agent", id: "grok" },
+    ]);
+    expect(
+      sidebarLayout(["instinct", "dot", "dot-2", "boardy", "grok-a", "grok-b", "grok-c"]),
+    ).toEqual([
+      { kind: "agent", id: "instinct" },
+      { kind: "agent", id: "boardy" },
+      { kind: "family", family: "dot", ids: ["dot", "dot-2"] },
+      { kind: "family", family: "grok", ids: ["grok-a", "grok-b", "grok-c"] },
+    ]);
   });
 
   it("counts the agent's reactions, not yours, as answers that end the wait", () => {

@@ -1451,3 +1451,116 @@ span.mossline-transcript-file {
 .mossline-tapback:not(:last-child)::after {
   display: none;
 }
+
+/* Sidebar families. Agents from the same maker sit under a quiet header: the
+ * family name, how many there are, and a chevron that folds them away. The
+ * header speaks in the sidebar's muted label voice so the agents stay the
+ * loudest thing in the rail. Folded, it keeps their faces and any unread dot,
+ * so nothing new hides behind a fold. */
+.mossline-family {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: var(--sp-4);
+}
+
+.mossline-family-header {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  width: 100%;
+  min-height: 26px;
+  padding: 0 var(--sp-3);
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--muted-foreground);
+  font: inherit;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  text-align: left;
+  cursor: pointer;
+  transition: color var(--t-fast) var(--ease-out);
+}
+
+.mossline-family-header:hover {
+  color: var(--foreground);
+}
+
+.mossline-family-count {
+  font-weight: 400;
+  opacity: 0.7;
+}
+
+.mossline-family-chevron {
+  flex: none;
+  opacity: 0;
+  transition:
+    opacity var(--t-fast) var(--ease-out),
+    transform var(--t-fast) var(--ease-out);
+}
+
+.mossline-family-header:hover .mossline-family-chevron,
+.mossline-family-header:focus-visible .mossline-family-chevron,
+.mossline-family[data-folded] .mossline-family-chevron {
+  opacity: 1;
+}
+
+.mossline-family[data-folded] .mossline-family-chevron {
+  transform: rotate(-90deg);
+}
+
+.mossline-family-faces {
+  display: inline-flex;
+  flex: none;
+  margin-inline-start: auto;
+}
+
+.mossline-family-faces > span + span {
+  margin-inline-start: calc(-1 * var(--sp-1));
+}
+
+.mossline-family-faces .mossline-avatar {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--r-pill);
+  box-shadow: 0 0 0 1.5px var(--sidebar);
+}
+
+.mossline-family-faces + .mossline-nav-status {
+  margin-inline-start: var(--sp-2);
+}
+
+/* The account a Dot belongs to, beside its name. */
+.mossline-nav-detail {
+  color: var(--muted-foreground);
+}
+
+/* Instinct on Slack is the same agent on another channel, so it hangs off
+ * Instinct's row by a thread line instead of standing as an agent of its own. */
+.mossline-nav-child {
+  min-height: 28px;
+  color: var(--muted-foreground);
+}
+
+.mossline-nav-child:hover,
+.mossline-nav-child[data-active="true"] {
+  color: var(--foreground);
+}
+
+.mossline-nav-thread {
+  align-self: start;
+  width: 9px;
+  height: 22px;
+  margin-top: -13px;
+  margin-inline-start: 11px;
+  border-inline-start: 1.5px solid var(--sidebar-border);
+  border-block-end: 1.5px solid var(--sidebar-border);
+  border-end-start-radius: 7px;
+}
+
+.mossline-family-members {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}

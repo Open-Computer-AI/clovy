@@ -41,6 +41,41 @@ export function agentInfo(id: AgentId, bots: GrokBot[], dot?: DotProfile) {
   return isBuiltinAgent(id) ? agents[id] : agents.grok;
 }
 
+/**
+ * The sidebar groups agents by family: the maker that runs them. A family
+ * becomes a group only once it has two members; until then its one agent is
+ * a plain row. Solo agents come first, then groups, each in a fixed order so
+ * nothing moves when a message arrives.
+ */
+export type SidebarFamily = "dot" | "grok";
+export const familyLabels: Record<SidebarFamily, string> = { dot: "Dot", grok: "Grok" };
+export type SidebarItem =
+  | { kind: "agent"; id: AgentId }
+  | { kind: "family"; family: SidebarFamily; ids: AgentId[] };
+
+export function agentFamily(id: AgentId): SidebarFamily | undefined {
+  return isDot(id) ? "dot" : isGrok(id) ? "grok" : undefined;
+}
+
+export function sidebarLayout(ids: AgentId[]): SidebarItem[] {
+  const families = new Map<SidebarFamily, AgentId[]>();
+  for (const id of ids) {
+    const family = agentFamily(id);
+    if (family) families.set(family, [...(families.get(family) ?? []), id]);
+  }
+  const grouped = (id: AgentId) =>
+    (families.get(agentFamily(id) as SidebarFamily)?.length ?? 0) > 1;
+  return [
+    ...ids.filter((id) => !grouped(id)).map((id) => ({ kind: "agent" as const, id })),
+    ...[...families]
+      .filter(([, members]) => members.length > 1)
+      .map(([family, members]) => ({ kind: "family" as const, family, ids: members })),
+  ];
+}
+
+/** Big families start folded; you can open or fold any group and it stays that way. */
+export const foldFrom = 5;
+
 export const providers = {
   imessage: {
     label: "iMessage",

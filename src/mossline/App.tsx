@@ -3,6 +3,7 @@ import { IconArrowDown } from "central-icons/IconArrowDown";
 import { IconArrowUp } from "central-icons/IconArrowUp";
 import { IconCall } from "central-icons/IconCall";
 import { IconCallCancel } from "central-icons/IconCallCancel";
+import { IconChevronDownSmall } from "central-icons/IconChevronDownSmall";
 import { IconChevronLeftSmall } from "central-icons/IconChevronLeftSmall";
 import { IconCrossSmall } from "central-icons/IconCrossSmall";
 import { IconGlobe } from "central-icons/IconGlobe";
@@ -66,6 +67,8 @@ import {
   dotIds,
   type DotProfile,
   type Entry,
+  familyLabels,
+  foldFrom,
   type GrokPresentation,
   isBuiltinAgent,
   isDot,
@@ -75,6 +78,8 @@ import {
   type Pending,
   type Provider,
   saveValue,
+  type SidebarFamily,
+  sidebarLayout,
   syncLabels,
   type SyncPhase,
 } from "./model";
@@ -671,6 +676,9 @@ export function Mossline() {
     localValue("appearance", "system"),
   );
   const [showOrb, setShowOrb] = useState(() => localValue("showOrb", true));
+  const [folds, setFolds] = useState<Partial<Record<SidebarFamily, boolean>>>(() =>
+    localValue("sidebarFolds", {}),
+  );
   const [drafts, setDrafts] = useState(() => localValue<Record<string, string>>("drafts", {}));
   const [attachments, setAttachments] = useState<Partial<Record<string, File>>>({});
   const [linked, setLinked] = useState<AgentId[]>(() => localValue("sampleLinked", []));
@@ -926,6 +934,60 @@ export function Mossline() {
     !ready ||
     Boolean(currentPending && (inbox.mode === "sample" || currentPending.state === "sending"));
 
+  const unreadFor = (id: AgentId) =>
+    Boolean(usingLive ? inbox.readMarkers[id]?.unread : sampleUnread.includes(id));
+  /** One agent's sidebar row. Inside a family the family name is the header, so
+   * a Dot row names just the Dot and puts its account beside it. */
+  const agentRow = (id: AgentId, inFamily = false) => {
+    const hasUnread = unreadFor(id);
+    const unreadId = `mossline-unread-${id}`;
+    const profile = usingLive ? inbox.connections[id]?.dotProfile : undefined;
+    const account =
+      inFamily && isDot(id) && !aliases[id] ? profile?.accountLabel || "Account 1" : "";
+    const label = aliases[id] || (account ? profile?.name || "Dot" : identity(id).name);
+    return (
+      <button
+        className="sidebar-nav-item"
+        data-active={view === id || undefined}
+        type="button"
+        aria-current={view === id ? "page" : undefined}
+        aria-label={account ? aliases[id] || identity(id).name : undefined}
+        aria-describedby={hasUnread ? unreadId : undefined}
+        onClick={() => open(id)}
+      >
+        <Avatar
+          id={id}
+          dot={profile}
+          dotTyping={isDot(id) ? inbox.dotTyping[id] : undefined}
+          grok={grok[id]}
+          animate={isDot(id) && showOrb}
+        />
+        <span className="sidebar-nav-label">
+          {label}
+          {account && <span className="mossline-nav-detail"> {account}</span>}
+        </span>
+        {hasUnread ? (
+          <>
+            <span
+              className="agent-sidebar-working mossline-nav-status"
+              data-status="unread"
+              title="New reply"
+              aria-hidden="true"
+            />
+            <span id={unreadId} hidden>
+              New reply
+            </span>
+          </>
+        ) : (
+          usingLive &&
+          conversationPhase(inbox.connections[id], inbox.sync[id]) === "syncing" && (
+            <Spinner className="mossline-nav-status" aria-hidden />
+          )
+        )}
+      </button>
+    );
+  };
+
   return (
     <div
       className="app-shell mossline-shell"
@@ -978,28 +1040,73 @@ export function Mossline() {
           inputRef={search}
         />
         <nav className="sidebar-nav mossline-agents" aria-label="Inbox">
-          {allIds.map((id) => {
-            const hasUnread = usingLive ? inbox.readMarkers[id]?.unread : sampleUnread.includes(id);
-            const unreadId = `mossline-unread-${id}`;
+          {sidebarLayout(allIds).map((item) => {
+            if (item.kind === "agent")
+              return (
+                <Fragment key={item.id}>
+                  {agentRow(item.id)}
+                  {item.id === "instinct" && (
+                    <button
+                      type="button"
+                      className="sidebar-nav-item mossline-nav-child"
+                      data-active={view === "instinctSlack" || undefined}
+                      aria-current={view === "instinctSlack" ? "page" : undefined}
+                      aria-label="Instinct · Slack"
+                      onClick={() => {
+                        setAgentPanel(null);
+                        setView("instinctSlack");
+                        setNarrowChat(true);
+                      }}
+                    >
+                      <span className="mossline-nav-thread" aria-hidden="true" />
+                      <span className="sidebar-nav-label">Slack</span>
+                      {slack.hasUnread && (
+                        <span
+                          className="agent-sidebar-working mossline-nav-status"
+                          data-status="unread"
+                          title="New reply"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </button>
+                  )}
+                </Fragment>
+              );
+            const { family, ids } = item;
+            const isFolded = folds[family] ?? ids.length >= foldFrom;
+            const label = familyLabels[family];
+            const shown = isFolded ? ids.filter((id) => id === view) : ids;
+            const unread = isFolded && ids.some((id) => id !== view && unreadFor(id));
             return (
-              <Fragment key={id}>
+              <section key={family} className="mossline-family" data-folded={isFolded || undefined}>
                 <button
-                  className="sidebar-nav-item"
-                  data-active={view === id || undefined}
                   type="button"
-                  aria-current={view === id ? "page" : undefined}
-                  aria-describedby={hasUnread ? unreadId : undefined}
-                  onClick={() => open(id)}
+                  className="mossline-family-header"
+                  aria-expanded={!isFolded}
+                  aria-controls={`mossline-family-${family}`}
+                  onClick={() => {
+                    const next = { ...folds, [family]: !isFolded };
+                    setFolds(next);
+                    saveValue("sidebarFolds", next);
+                  }}
                 >
-                  <Avatar
-                    id={id}
-                    dot={usingLive ? inbox.connections[id]?.dotProfile : undefined}
-                    dotTyping={isDot(id) ? inbox.dotTyping[id] : undefined}
-                    grok={grok[id]}
-                    animate={isDot(id) && showOrb}
-                  />
-                  <span className="sidebar-nav-label">{aliases[id] || identity(id).name}</span>
-                  {hasUnread ? (
+                  <span className="mossline-family-name">{label}</span>
+                  <span className="mossline-family-count">{ids.length}</span>
+                  <IconChevronDownSmall size={14} className="mossline-family-chevron" aria-hidden />
+                  {isFolded && (
+                    <span className="mossline-family-faces" aria-hidden="true">
+                      {ids.slice(0, 3).map((id) => (
+                        <span key={id}>
+                          <Avatar
+                            id={id}
+                            dot={usingLive ? inbox.connections[id]?.dotProfile : undefined}
+                            grok={grok[id]}
+                          />
+                        </span>
+                      ))}
+                    </span>
+                  )}
+                  {unread && (
                     <>
                       <span
                         className="agent-sidebar-working mossline-nav-status"
@@ -1007,42 +1114,16 @@ export function Mossline() {
                         title="New reply"
                         aria-hidden="true"
                       />
-                      <span id={unreadId} hidden>
-                        New reply
-                      </span>
+                      <span className="mossline-sr">New reply in {label}</span>
                     </>
-                  ) : (
-                    usingLive &&
-                    conversationPhase(inbox.connections[id], inbox.sync[id]) === "syncing" && (
-                      <Spinner className="mossline-nav-status" aria-hidden />
-                    )
                   )}
                 </button>
-                {id === "instinct" && (
-                  <button
-                    type="button"
-                    className="sidebar-nav-item"
-                    data-active={view === "instinctSlack" || undefined}
-                    aria-current={view === "instinctSlack" ? "page" : undefined}
-                    onClick={() => {
-                      setAgentPanel(null);
-                      setView("instinctSlack");
-                      setNarrowChat(true);
-                    }}
-                  >
-                    <Avatar id="instinct" />
-                    <span className="sidebar-nav-label">Instinct · Slack</span>
-                    {slack.hasUnread && (
-                      <span
-                        className="agent-sidebar-working mossline-nav-status"
-                        data-status="unread"
-                        title="New reply"
-                        aria-hidden="true"
-                      />
-                    )}
-                  </button>
-                )}
-              </Fragment>
+                <div id={`mossline-family-${family}`} className="mossline-family-members">
+                  {shown.map((id) => (
+                    <Fragment key={id}>{agentRow(id, true)}</Fragment>
+                  ))}
+                </div>
+              </section>
             );
           })}
         </nav>
