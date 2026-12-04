@@ -1,0 +1,706 @@
+diff --git a/pkg/chatgpt/client.go b/pkg/chatgpt/client.go
+index 72579ae..3bc1265 100644
+--- a/pkg/chatgpt/client.go
++++ b/pkg/chatgpt/client.go
+@@ -22,6 +22,9 @@ type Credentials struct {
+ 	AccessToken  string `json:"access_token"`
+ 	SessionToken string `json:"session_token,omitempty"`
+ }
++
++const chatGPTSessionCookieName = "__Secure-next-auth.session-token"
++
+ type Identity struct {
+ 	Account, User string
+ 	AccountUser   string
+@@ -263,6 +266,8 @@ type Client struct {
+ 	Identity           Identity
+ 	http               *http.Client
+ 	rooms              map[string]bool
++	voiceDeviceID      string
++	voiceClientSession string
+ 	mu                 sync.RWMutex
+ 	authMu             sync.Mutex
+ 	PersistCredentials func(Credentials) error
+@@ -301,17 +306,20 @@ func (c *Client) attempt(ctx context.Context, origin, method, path string, body,
+ 			return err
+ 		}
+ 	}
+-	err := c.request(ctx, method, origin+path, body, out)
++	err := c.requestWithSessionToken(ctx, method, origin+path, body, out, c.credentials.SessionToken)
+ 	var authError *HTTPError
+ 	if errors.As(err, &authError) && authError.Status == 401 {
+ 		if err = c.refresh(ctx); err != nil {
+ 			return err
+ 		}
+-		err = c.request(ctx, method, origin+path, body, out)
++		err = c.requestWithSessionToken(ctx, method, origin+path, body, out, c.credentials.SessionToken)
+ 	}
+ 	return err
+ }
+ func (c *Client) request(ctx context.Context, method, target string, body, out any) error {
++	return c.requestWithSessionToken(ctx, method, target, body, out, "")
++}
++func (c *Client) requestWithSessionToken(ctx context.Context, method, target string, body, out any, sessionToken string) error {
+ 	var reader io.Reader
+ 	contentType := "application/json"
+ 	if raw, ok := body.(*multipartPayload); ok {
+@@ -335,7 +343,11 @@ func (c *Client) request(ctx context.Context, method, target string, body, out a
+ 	req.Header.Set("ChatGPT-Account-Id", c.Identity.Account)
+ 	req.Header.Set("X-OpenAI-Expected-Account-Id", c.Identity.Account)
+ 	req.Header.Set("Content-Type", contentType)
++	if _, ok := body.(dotSDP); ok {
++		req.Header.Set("Accept", "application/sdp")
++	}
+ 	req.Header.Set("User-Agent", "BeeperDotsBridge/0.1")
++	c.addClovyVoiceContextHeaders(req, sessionToken)
+ 	if req.URL.Host == "codex-cloud-backend.chatgpt.com" {
+ 		req.Header.Set("X-OpenAI-Product-Sku", "unknown")
+ 	}
+@@ -358,6 +370,9 @@ func (c *Client) request(ctx context.Context, method, target string, body, out a
+ 	if answer, ok := out.(*dotSDP); ok {
+ 		return decodeDotSDP(resp, answer)
+ 	}
++	if call, ok := out.(*ClovyVoiceCall); ok {
++		return decodeClovyVoiceCall(resp, call)
++	}
+ 	limit := int64(maxResponseBytes)
+ 	stream, streamed := out.(jsonStreamDecoder)
+ 	if streamed {
+@@ -448,7 +463,7 @@ func (c *Client) refresh(ctx context.Context) error {
+ 		req.Header.Set("X-OpenAI-Failed-Access-Token-Iat", strconv.FormatInt(current.Issued.Unix(), 10))
+ 	}
+ 	req.Header.Set("User-Agent", "BeeperDotsBridge/0.1")
+-	req.AddCookie(&http.Cookie{Name: "__Secure-next-auth.session-token", Value: c.credentials.SessionToken})
++	req.AddCookie(&http.Cookie{Name: chatGPTSessionCookieName, Value: c.credentials.SessionToken})
+ 	resp, err := c.http.Do(req)
+ 	if err != nil {
+ 		return fmt.Errorf("%w during session renewal; retry when the connection is restored", ErrTransport)
+diff --git a/pkg/chatgpt/clovy_voice.go b/pkg/chatgpt/clovy_voice.go
+new file mode 100644
+index 0000000..cbe9134
+--- /dev/null
++++ b/pkg/chatgpt/clovy_voice.go
+@@ -0,0 +1,233 @@
++package chatgpt
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/url"
++	"regexp"
++	"strconv"
++	"strings"
++	"time"
++)
++
++var clovyVoiceCallID = regexp.MustCompile(`^rtc_[A-Za-z0-9_-]{8,180}$`)
++
++const clovyVoiceSessionCookieChunkSize = 3936
++
++const clovyVoiceBrowserUserAgent = "CodexBrowser Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
++
++type ClovyVoiceCall struct {
++	Answer string
++	CallID string
++}
++
++type clovyVoiceStartRequest struct {
++	SDP            string `json:"sdp"`
++	InstantConnect bool   `json:"instant_connect"`
++}
++
++func (c *Client) ensureClovyVoiceContextIDs() (string, string, error) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.voiceDeviceID != "" && c.voiceClientSession != "" {
++		return c.voiceDeviceID, c.voiceClientSession, nil
++	}
++	newUUID := func() (string, error) {
++		var raw [16]byte
++		if _, err := rand.Read(raw[:]); err != nil {
++			return "", err
++		}
++		raw[6] = (raw[6] & 0x0f) | 0x40
++		raw[8] = (raw[8] & 0x3f) | 0x80
++		encoded := hex.EncodeToString(raw[:])
++		return encoded[:8] + "-" + encoded[8:12] + "-" + encoded[12:16] + "-" + encoded[16:20] + "-" + encoded[20:], nil
++	}
++	deviceID, err := newUUID()
++	if err != nil {
++		return "", "", errors.New("could not initialize the Dot voice client")
++	}
++	sessionID, err := newUUID()
++	if err != nil {
++		return "", "", errors.New("could not initialize the Dot voice client")
++	}
++	session, err := json.Marshal(struct {
++		ID          string `json:"client_session_id"`
++		StartedAtMS int64  `json:"client_session_start_ts"`
++	}{ID: sessionID, StartedAtMS: time.Now().UnixMilli()})
++	if err != nil {
++		return "", "", errors.New("could not initialize the Dot voice client")
++	}
++	c.voiceDeviceID = deviceID
++	c.voiceClientSession = string(session)
++	return c.voiceDeviceID, c.voiceClientSession, nil
++}
++
++func (c *Client) addClovyVoiceContextHeaders(req *http.Request, sessionToken string) {
++	const prefix = "/backend-api/tbo/"
++	escapedPath := req.URL.EscapedPath()
++	if req.URL.Scheme != "https" || req.URL.Hostname() != "chatgpt.com" ||
++		(req.URL.Port() != "" && req.URL.Port() != "443") ||
++		!strings.HasPrefix(escapedPath, prefix) || !strings.Contains(escapedPath, "/voice/calls") {
++		return
++	}
++	if sessionToken != "" {
++		for offset, index := 0, 0; offset < len(sessionToken); offset, index = offset+clovyVoiceSessionCookieChunkSize, index+1 {
++			end := min(offset+clovyVoiceSessionCookieChunkSize, len(sessionToken))
++			name := chatGPTSessionCookieName
++			if len(sessionToken) > clovyVoiceSessionCookieChunkSize {
++				name += "." + strconv.Itoa(index)
++			}
++			req.AddCookie(&http.Cookie{Name: name, Value: sessionToken[offset:end]})
++		}
++	}
++	c.mu.RLock()
++	deviceID := c.voiceDeviceID
++	clientSession := c.voiceClientSession
++	c.mu.RUnlock()
++	if deviceID == "" || clientSession == "" {
++		return
++	}
++	req.Header.Set("Origin", "https://chatgpt.com")
++	req.Header.Set("Accept", "*/*")
++	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
++	req.Header.Set("User-Agent", clovyVoiceBrowserUserAgent)
++	req.Header.Set("Sec-Ch-Ua", `"Chromium";v="158", "Not.A/Brand";v="24", "Google Chrome";v="158", "CodexBrowser";v="158"`)
++	req.Header.Set("Sec-Ch-Ua-Arch", `"arm"`)
++	req.Header.Set("Sec-Ch-Ua-Bitness", `"64"`)
++	req.Header.Set("Sec-Ch-Ua-Full-Version", `"158.0.8127.89"`)
++	req.Header.Set("Sec-Ch-Ua-Full-Version-List", `"Chromium";v="158.0.8127.89", "Not.A/Brand";v="24.0.0.0", "Google Chrome";v="158.0.8127.89", "CodexBrowser";v="158.0.8127.89"`)
++	req.Header.Set("Sec-Ch-Ua-Mobile", "?0")
++	req.Header.Set("Sec-Ch-Ua-Model", `""`)
++	req.Header.Set("Sec-Ch-Ua-Platform", `"macOS"`)
++	req.Header.Set("Sec-Ch-Ua-Platform-Version", `"27.0.0"`)
++	req.Header.Set("Sec-Fetch-Dest", "empty")
++	req.Header.Set("Sec-Fetch-Mode", "cors")
++	req.Header.Set("Sec-Fetch-Site", "same-origin")
++	req.Header.Set("Priority", "u=1, i")
++	req.Header.Set("Originator", "Codex Browser")
++	req.Header.Set("OAI-Device-Id", deviceID)
++	req.Header.Set("oai-did", deviceID)
++	req.Header.Set("OAI-Client-Session", clientSession)
++	req.Header.Set("OAI-Language", "en-US")
++	req.Header.Set("X-OpenAI-Web-Frontend", "codex_webview")
++	req.Header.Set("X-OpenAI-Codex-Window-Type", "browser")
++	req.Header.Set("Referer", "https://chatgpt.com/")
++}
++
++func decodeClovyVoiceCall(response *http.Response, call *ClovyVoiceCall) error {
++	var answer dotSDP
++	if err := decodeDotSDP(response, &answer); err != nil {
++		return err
++	}
++	rawLocation := response.Header.Get("Location")
++	if rawLocation == "" {
++		return errors.New("Dot voice response has no call location")
++	}
++	location, err := url.Parse(rawLocation)
++	if err != nil || location.RawQuery != "" || location.Fragment != "" || location.User != nil {
++		return errors.New("invalid Dot voice call location")
++	}
++	if location.IsAbs() {
++		if location.Scheme != "https" || location.Hostname() != "chatgpt.com" ||
++			(location.Port() != "" && location.Port() != "443") {
++			return errors.New("unexpected Dot voice call origin")
++		}
++	} else if location.Host != "" || location.Scheme != "" {
++		return errors.New("unexpected Dot voice call origin")
++	}
++	const prefix = "/v1/realtime/calls/"
++	escapedPath := location.EscapedPath()
++	if !strings.HasPrefix(escapedPath, prefix) {
++		return errors.New("unexpected Dot voice call path")
++	}
++	id, err := url.PathUnescape(strings.TrimPrefix(escapedPath, prefix))
++	if err != nil || strings.Contains(id, "/") || !clovyVoiceCallID.MatchString(id) {
++		return errors.New("invalid Dot voice call ID")
++	}
++	call.Answer = string(answer)
++	call.CallID = id
++	return nil
++}
++
++// ClovyVoiceOffer permits one bidirectional audio track and an optional data channel.
++func ClovyVoiceOffer(offer string) bool {
++	if len(offer) > ClovyMaxSDP || !strings.HasPrefix(offer, "v=0\r\n") {
++		return false
++	}
++	section := ""
++	sessionDirection := "sendrecv"
++	audioDirection := ""
++	audioCount := 0
++	for _, line := range strings.Split(offer, "\r\n") {
++		if strings.HasPrefix(line, "m=") {
++			fields := strings.Fields(strings.TrimPrefix(line, "m="))
++			if len(fields) < 4 {
++				return false
++			}
++			section = fields[0]
++			if section != "audio" && section != "application" {
++				return false
++			}
++			if section == "audio" {
++				audioCount++
++				if strings.Split(fields[1], "/")[0] == "0" {
++					return false
++				}
++				audioDirection = sessionDirection
++			}
++		}
++		switch line {
++		case "a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive":
++			direction := strings.TrimPrefix(line, "a=")
++			if section == "" {
++				sessionDirection = direction
++			} else if section == "audio" {
++				audioDirection = direction
++			}
++		}
++	}
++	return audioCount == 1 && audioDirection == "sendrecv"
++}
++
++func (c *Client) ClovyVoiceStart(ctx context.Context, profile Profile, offer string) (ClovyVoiceCall, error) {
++	c.mu.RLock()
++	verified := c.rooms[profile.Room]
++	c.mu.RUnlock()
++	if !verified || profile.ID == "" || profile.Thread == "" || !ClovyVoiceOffer(offer) {
++		return ClovyVoiceCall{}, errors.New("unverified Dot voice session")
++	}
++	_, _, err := c.ensureClovyVoiceContextIDs()
++	if err != nil {
++		return ClovyVoiceCall{}, err
++	}
++	var call ClovyVoiceCall
++	path := "/tbo/" + url.PathEscape(profile.ID) + "/voice/calls"
++	err = c.do(ctx, http.MethodPost, path, clovyVoiceStartRequest{SDP: offer, InstantConnect: true}, &call)
++	return call, err
++}
++
++func (c *Client) ClovyVoiceAttach(ctx context.Context, profile Profile, callID string) error {
++	c.mu.RLock()
++	verified := c.rooms[profile.Room]
++	c.mu.RUnlock()
++	if !verified || profile.ID == "" || profile.Thread == "" || !clovyVoiceCallID.MatchString(callID) {
++		return errors.New("unverified Dot voice call")
++	}
++	path := "/tbo/" + url.PathEscape(profile.ID) + "/voice/calls/" + url.PathEscape(callID) + "/attach"
++	return c.do(ctx, http.MethodPost, path, nil, nil)
++}
++
++func (c *Client) ClovyVoiceStop(ctx context.Context, profile Profile, callID string) error {
++	c.mu.RLock()
++	verified := c.rooms[profile.Room]
++	c.mu.RUnlock()
++	if !verified || profile.ID == "" || profile.Thread == "" || !clovyVoiceCallID.MatchString(callID) {
++		return errors.New("unverified Dot voice call")
++	}
++	path := "/tbo/" + url.PathEscape(profile.ID) + "/voice/calls/" + url.PathEscape(callID) + "/stop"
++	return c.do(ctx, http.MethodPost, path, nil, nil)
++}
+diff --git a/pkg/chatgpt/clovy_voice_test.go b/pkg/chatgpt/clovy_voice_test.go
+new file mode 100644
+index 0000000..c7000e1
+--- /dev/null
++++ b/pkg/chatgpt/clovy_voice_test.go
+@@ -0,0 +1,170 @@
++package chatgpt
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++)
++
++const voiceOffer = "v=0\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
++
++type dotVoiceTransport func(*http.Request) (*http.Response, error)
++
++func (f dotVoiceTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
++
++func TestClovyVoiceSDPAndLifecycleUseVerifiedDot(t *testing.T) {
++	profile := Profile{Room: "room", ID: "dot", Thread: "thread"}
++	sessionToken := strings.Repeat("x", clovyVoiceSessionCookieChunkSize+17)
++	requests := []string{}
++	var deviceID string
++	var clientSession string
++	client := &Client{
++		credentials: Credentials{AccessToken: "test-access", SessionToken: sessionToken},
++		Identity:    Identity{Account: "test-account", Expires: time.Now().Add(time.Hour)},
++		rooms:       map[string]bool{"room": true},
++		http: &http.Client{Transport: dotVoiceTransport(func(r *http.Request) (*http.Response, error) {
++			if r.Header.Get("Authorization") != "Bearer test-access" ||
++				r.Header.Get("ChatGPT-Account-Id") != "test-account" ||
++				r.Header.Get("X-OpenAI-Expected-Account-Id") != "test-account" {
++				t.Fatal("ChatGPT request did not use the stored account auth")
++			}
++			if strings.Contains(r.URL.Path, "/voice/calls") {
++				var gotCookies []string
++				for _, cookie := range r.Cookies() {
++					if strings.HasPrefix(cookie.Name, chatGPTSessionCookieName) {
++						gotCookies = append(gotCookies, cookie.Name+"="+cookie.Value)
++					}
++				}
++				if len(gotCookies) != 2 || gotCookies[0] != chatGPTSessionCookieName+".0="+sessionToken[:clovyVoiceSessionCookieChunkSize] ||
++					gotCookies[1] != chatGPTSessionCookieName+".1="+sessionToken[clovyVoiceSessionCookieChunkSize:] {
++					t.Fatal("voice request did not chunk the stored ChatGPT session cookie")
++				}
++				gotDeviceID := r.Header.Get("OAI-Device-Id")
++				gotClientSession := r.Header.Get("OAI-Client-Session")
++				var session struct {
++					ID          string `json:"client_session_id"`
++					StartedAtMS int64  `json:"client_session_start_ts"`
++				}
++				if json.Unmarshal([]byte(gotClientSession), &session) != nil || session.ID == "" || session.StartedAtMS <= 0 {
++					t.Fatal("voice request did not include the observed client session shape")
++				}
++				if gotDeviceID == "" || r.Header.Get("oai-did") != gotDeviceID ||
++					r.Header.Get("Origin") != "https://chatgpt.com" ||
++					r.Header.Get("Accept") != "*/*" ||
++					r.Header.Get("Accept-Language") != "en-US,en;q=0.9" ||
++					r.Header.Get("User-Agent") != clovyVoiceBrowserUserAgent ||
++					r.Header.Get("Sec-Fetch-Site") != "same-origin" ||
++					r.Header.Get("Sec-Fetch-Mode") != "cors" ||
++					r.Header.Get("Sec-Fetch-Dest") != "empty" ||
++					r.Header.Get("Originator") != "Codex Browser" ||
++					r.Header.Get("OAI-Language") != "en-US" ||
++					r.Header.Get("X-OpenAI-Web-Frontend") != "codex_webview" ||
++					r.Header.Get("X-OpenAI-Codex-Window-Type") != "browser" ||
++					r.Header.Get("Referer") != "https://chatgpt.com/" {
++					t.Fatal("voice request did not include the observed browser context")
++				}
++				if deviceID != "" && deviceID != gotDeviceID {
++					t.Fatal("voice call changed its device context")
++				}
++				if clientSession != "" && clientSession != gotClientSession {
++					t.Fatal("voice call changed its client session context")
++				}
++				deviceID = gotDeviceID
++				clientSession = gotClientSession
++			}
++			switch r.URL.Path {
++			case "/backend-api/tbo/dot/voice/calls":
++				if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" {
++					t.Fatal("voice call did not use a JSON POST")
++				}
++				var body struct {
++					SDP            string `json:"sdp"`
++					InstantConnect bool   `json:"instant_connect"`
++				}
++				if json.NewDecoder(r.Body).Decode(&body) != nil || body.SDP != voiceOffer || !body.InstantConnect {
++					t.Fatal("voice offer did not match the Dot web call payload")
++				}
++				requests = append(requests, "start")
++				return &http.Response{StatusCode: http.StatusCreated,
++					Header: http.Header{"Content-Type": {"application/sdp"}, "Location": {"/v1/realtime/calls/rtc_test_call_12345678"}},
++					Body:   io.NopCloser(strings.NewReader("v=0\r\ns=-\r\n"))}, nil
++			case "/backend-api/tbo/dot/voice/calls/rtc_test_call_12345678/attach":
++				if r.Method != http.MethodPost {
++					t.Fatal("voice attach did not use POST")
++				}
++				if r.Body != nil {
++					body, _ := io.ReadAll(r.Body)
++					if len(body) != 0 {
++						t.Fatal("voice attach unexpectedly sent a body")
++					}
++				}
++				requests = append(requests, "attach")
++				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
++					Body: io.NopCloser(strings.NewReader("{}"))}, nil
++			case "/backend-api/tbo/dot/voice/calls/rtc_test_call_12345678/stop":
++				if r.Method != http.MethodPost {
++					t.Fatal("voice stop did not use POST")
++				}
++				requests = append(requests, "stop")
++				return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader(""))}, nil
++			default:
++				t.Fatalf("unexpected Dot voice path %s", r.URL.Path)
++				return nil, nil
++			}
++		})},
++	}
++	call, err := client.ClovyVoiceStart(context.Background(), profile, voiceOffer)
++	if err != nil || call.Answer != "v=0\r\ns=-\r\n" || call.CallID != "rtc_test_call_12345678" {
++		t.Fatalf("unexpected call creation, call=%+v err=%v", call, err)
++	}
++	if err = client.ClovyVoiceAttach(context.Background(), profile, call.CallID); err != nil {
++		t.Fatal(err)
++	}
++	if err = client.ClovyVoiceStop(context.Background(), profile, call.CallID); err != nil {
++		t.Fatal(err)
++	}
++	if strings.Join(requests, ",") != "start,attach,stop" {
++		t.Fatalf("unexpected request lifecycle: %v", requests)
++	}
++}
++
++func TestClovyVoiceRejectsUnverifiedOrNonSendingOffers(t *testing.T) {
++	if !ClovyVoiceOffer(voiceOffer) {
++		t.Fatal("valid bidirectional audio offer was rejected")
++	}
++	for _, offer := range []string{
++		"v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=recvonly\r\n",
++		"v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n",
++		"v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendrecv\r\n",
++		"not sdp",
++	} {
++		if ClovyVoiceOffer(offer) {
++			t.Fatalf("unsafe voice offer was accepted: %q", offer)
++		}
++	}
++	client := &Client{rooms: map[string]bool{"other-room": true}}
++	if _, err := client.ClovyVoiceStart(context.Background(), Profile{Room: "room", ID: "dot", Thread: "thread"}, voiceOffer); err == nil {
++		t.Fatal("voice offer for an unverified room was accepted")
++	}
++}
++
++func TestDecodeClovyVoiceCallRejectsUntrustedLocation(t *testing.T) {
++	for _, location := range []string{
++		"https://evil.example/v1/realtime/calls/rtc_test_call_12345678",
++		"//evil.example/v1/realtime/calls/rtc_test_call_12345678",
++		"/v1/realtime/calls/rtc_test_call_12345678?next=evil",
++		"/v1/realtime/calls/rtc_bad",
++	} {
++		response := &http.Response{StatusCode: http.StatusCreated,
++			Header: http.Header{"Content-Type": {"application/sdp"}, "Location": {location}},
++			Body:   io.NopCloser(strings.NewReader("v=0\r\n"))}
++		var call ClovyVoiceCall
++		if decodeClovyVoiceCall(response, &call) == nil {
++			t.Fatalf("untrusted call location was accepted: %s", location)
++		}
++	}
++}
+diff --git a/pkg/connector/clovy_voice.go b/pkg/connector/clovy_voice.go
+new file mode 100644
+index 0000000..ae294d4
+--- /dev/null
++++ b/pkg/connector/clovy_voice.go
+@@ -0,0 +1,154 @@
++package connector
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"strings"
++	"time"
++
++	"github.com/beeper/chatgpt-dots/pkg/chatgpt"
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/id"
++)
++
++func decodeClovyVoiceInput(w http.ResponseWriter, r *http.Request, limit int64, target any) bool {
++	if r.Header.Get("Content-Type") != "application/json" {
++		http.Error(w, "A JSON voice request is required", http.StatusBadRequest)
++		return false
++	}
++	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
++	decoder.DisallowUnknownFields()
++	if decoder.Decode(target) != nil {
++		http.Error(w, "Invalid Dot voice request", http.StatusBadRequest)
++		return false
++	}
++	var extra any
++	if decoder.Decode(&extra) != io.EOF {
++		http.Error(w, "Invalid Dot voice request", http.StatusBadRequest)
++		return false
++	}
++	return true
++}
++
++func writeClovyVoiceError(w http.ResponseWriter, err error, action string) {
++	var upstream *chatgpt.HTTPError
++	message := "ChatGPT could not complete the Dot voice request"
++	if errors.As(err, &upstream) {
++		detail := upstream.Detail
++		if detail == "" {
++			detail = upstream.Body
++		}
++		detail = strings.Join(strings.Fields(detail), " ")
++		detail = strings.Map(func(r rune) rune {
++			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune(" _.,:;()/-", r) {
++				return r
++			}
++			return -1
++		}, detail)
++		if len(detail) > 120 {
++			detail = detail[:120]
++		}
++		if detail == "" {
++			message = fmt.Sprintf("ChatGPT rejected the Dot voice %s request (HTTP %d)", action, upstream.Status)
++		} else {
++			message = fmt.Sprintf("ChatGPT rejected the Dot voice %s request (HTTP %d: %s)", action, upstream.Status, detail)
++		}
++	} else {
++		detail := strings.Join(strings.Fields(err.Error()), " ")
++		detail = strings.Map(func(r rune) rune {
++			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune(" _.,:;()/-", r) {
++				return r
++			}
++			return -1
++		}, detail)
++		if len(detail) > 120 {
++			detail = detail[:120]
++		}
++		if detail != "" {
++			message = fmt.Sprintf("ChatGPT could not complete the Dot voice %s request (%s)", action, detail)
++		}
++	}
++	http.Error(w, message, http.StatusBadGateway)
++}
++
++func (c *Connector) registerClovyVoice() {
++	matrix, ok := c.bridge.Matrix.(bridgev2.MatrixConnectorWithProvisioning)
++	if !ok || matrix.GetProvisioning() == nil {
++		return
++	}
++	prov := matrix.GetProvisioning()
++	prov.GetRouter().HandleFunc("POST /v3/clovy/voice/{room}/{action}", func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Cache-Control", "no-store")
++		portal, err := c.bridge.GetPortalByMXID(r.Context(), id.RoomID(r.PathValue("room")))
++		if err != nil || portal == nil {
++			http.Error(w, "Dot room not found", http.StatusNotFound)
++			return
++		}
++		client := clovyComputerClient(portal.PortalKey.Receiver, prov.GetUser(r).GetUserLogins())
++		if client == nil {
++			http.Error(w, "Dot room not found", http.StatusNotFound)
++			return
++		}
++		action := r.PathValue("action")
++		if action != "start" && action != "attach" && action != "stop" {
++			http.NotFound(w, r)
++			return
++		}
++		var input struct {
++			Offer  string `json:"offer"`
++			CallID string `json:"callId"`
++		}
++		limit := int64(4 << 10)
++		if action == "start" {
++			limit = 70 << 10
++		}
++		if !decodeClovyVoiceInput(w, r, limit, &input) {
++			return
++		}
++		if action == "start" {
++			if input.Offer == "" || input.CallID != "" {
++				http.Error(w, "A WebRTC audio offer is required", http.StatusBadRequest)
++				return
++			}
++		} else if input.CallID == "" || input.Offer != "" {
++			http.Error(w, "A Dot voice call ID is required", http.StatusBadRequest)
++			return
++		}
++
++		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
++		defer cancel()
++		ctx, api, state, finish, err := client.reactionClient(ctx, portal, portal.PortalKey)
++		if err != nil {
++			http.Error(w, "The Dot room could not be verified", http.StatusBadGateway)
++			return
++		}
++		defer finish()
++		w.Header().Set("Content-Type", "application/json")
++		encoder := json.NewEncoder(w)
++		switch action {
++		case "start":
++			call, callErr := api.ClovyVoiceStart(ctx, state.Profile, input.Offer)
++			if callErr != nil {
++				writeClovyVoiceError(w, callErr, action)
++				return
++			}
++			_ = encoder.Encode(map[string]string{"answer": call.Answer, "callId": call.CallID})
++		case "attach":
++			if err = api.ClovyVoiceAttach(ctx, state.Profile, input.CallID); err != nil {
++				writeClovyVoiceError(w, err, action)
++				return
++			}
++			_ = encoder.Encode(map[string]bool{"attached": true})
++		case "stop":
++			if err = api.ClovyVoiceStop(ctx, state.Profile, input.CallID); err != nil {
++				writeClovyVoiceError(w, err, action)
++				return
++			}
++			_ = encoder.Encode(map[string]bool{"stopped": true})
++		}
++	})
++}
+diff --git a/pkg/connector/clovy_voice_test.go b/pkg/connector/clovy_voice_test.go
+new file mode 100644
+index 0000000..23f9fc0
+--- /dev/null
++++ b/pkg/connector/clovy_voice_test.go
+@@ -0,0 +1,36 @@
++package connector
++
++import (
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/beeper/chatgpt-dots/pkg/chatgpt"
++)
++
++func TestWriteClovyVoiceErrorIncludesSanitizedDetail(t *testing.T) {
++	response := httptest.NewRecorder()
++	writeClovyVoiceError(response, &chatgpt.HTTPError{Status: 422, Detail: "Access\n"}, "start")
++
++	if response.Code != http.StatusBadGateway {
++		t.Fatalf("unexpected status: got %d, want %d", response.Code, http.StatusBadGateway)
++	}
++	if got, want := strings.TrimSpace(response.Body.String()), "ChatGPT rejected the Dot voice start request (HTTP 422: Access)"; got != want {
++		t.Fatalf("unexpected error message: got %q, want %q", got, want)
++	}
++}
++
++func TestWriteClovyVoiceErrorIncludesSafeTransportReason(t *testing.T) {
++	response := httptest.NewRecorder()
++	err := errors.New("ChatGPT transport failed; delivery may be unknown")
++	writeClovyVoiceError(response, err, "start")
++
++	if response.Code != http.StatusBadGateway {
++		t.Fatalf("unexpected status: got %d, want %d", response.Code, http.StatusBadGateway)
++	}
++	if got, want := strings.TrimSpace(response.Body.String()), "ChatGPT could not complete the Dot voice start request (ChatGPT transport failed; delivery may be unknown)"; got != want {
++		t.Fatalf("unexpected error message: got %q, want %q", got, want)
++	}
++}
+diff --git a/pkg/connector/connector.go b/pkg/connector/connector.go
+index ba4bd1a..c4edbf4 100644
+--- a/pkg/connector/connector.go
++++ b/pkg/connector/connector.go
+@@ -44,6 +44,7 @@ func (c *Connector) Start(context.Context) error {
+ 	c.registerClovyHistory()
+ 	c.registerClovyComputer()
+ 	c.registerClovyProfile()
++	c.registerClovyVoice()
+ 	return c.registerConfirmationCommands()
+ }
+ 

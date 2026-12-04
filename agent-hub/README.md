@@ -31,6 +31,8 @@ For **profile editing**, also apply `dot-profile.patch` (after the other two) be
 
 For **questions and confirmations in older history**, apply `dot-cards.patch` last. It makes `GET /v3/clovy/history/{room}` keep what an older question asked (its options and the one you chose) and how a confirmation ended, instead of only their text, and reads older history with whichever linked account owns the Dot room (the original patch refused when more than one Dot account was linked). Live questions and confirmations need no patch: they arrive as Matrix polls, and Clovy answers them with a poll response that the bridge passes to ChatGPT.
 
+For **experimental Dot voice**, apply `dot-voice.patch` after all the patches above, then rebuild `chatgpt-dots-clovy`. The local composer requests microphone access and negotiates WebRTC with ChatGPT's `POST /backend-api/tbo/{dot_id}/voice/calls`; the bridge attaches and stops the returned call. The app sends a JSON object containing `sdp` and `instant_connect: true`. A signed-in browser control returned HTTP 201 and attached/stopped with HTTP 200, including a no-cookie Bearer-authenticated browser request. Clovy's Bearer-authenticated bridge still receives HTTP 409, `The main Orbit task is paused`, without a call ID. The browser Dot profile currently reports active with both pause flags false, so microphone permission is not the cause and the Orbit response remains unexplained. The endpoint is private and version-sensitive; Clovy voice call creation is not yet verified.
+
 ## Checks
 
 ```sh
@@ -38,6 +40,7 @@ node --check inbox.js
 node --check grok_voice.js
 node --check grok_voice_worklet.js
 node --check grok_voice.mjs
+node --check dot_voice.js
 node --check orb.js
 node --test test_orb.cjs
 node --test test_grok_voice.cjs

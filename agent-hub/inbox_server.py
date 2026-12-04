@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 from urllib.request import Request, build_opener, urlopen
 
 from dot_characters import CHARACTERS
-from dot_matrix import ATTACHMENT_LIMIT, DOT_ROUTE, DotError, DotMatrix, NoRedirect
+from dot_matrix import ATTACHMENT_LIMIT, DOT_ROUTE, DotError, DotMatrix, NoRedirect, SUPPORT
 from grok_nuncio import GrokError, INSTALLED, Nuncio, VOICE_TOOLS, cached_entry
 from messages_mac import MacMessages, MessagesError
 from slack_direct import MANIFEST as SLACK_MANIFEST, TIMESTAMP as SLACK_TIMESTAMP, SlackDirect, SlackError
@@ -38,6 +38,7 @@ STATIC = {
     '/inbox.js': ('inbox.js', 'text/javascript'),
     '/grok_voice.js': ('grok_voice.js', 'text/javascript'),
     '/grok_voice_worklet.js': ('grok_voice_worklet.js', 'text/javascript'),
+    '/dot_voice.js': ('dot_voice.js', 'text/javascript'),
     '/orb.js': ('orb.js', 'text/javascript'),
     '/vendor/thinking-orbs/engine.js': ('vendor/thinking-orbs/engine.js', 'text/javascript'),
 }
@@ -472,6 +473,7 @@ try {
                     if entry['ready']:
                         entry['dotProfile'] = target.profile()
                         entry['dotComputer'] = target.computer_available
+                        entry['dotVoice'] = target.voice_available
                         entry['dotLive'] = True
                         entry['attachmentLimit'] = ATTACHMENT_LIMIT
                         if target.older_available:
@@ -776,6 +778,21 @@ class Handler(BaseHTTPRequestHandler):
                     raise InboxError('The Dot live sync cursor is invalid.', 400)
                 self.json(self.inbox.dot.updates(since))
                 return
+            if self.command == 'POST' and url.path == '/api/dot/voice/start' and self.inbox.dot:
+                body = self.read_body(140000)
+                if set(body) != {'agent', 'offer'} or not isinstance(body['agent'], str):
+                    raise InboxError('The Dot voice request is invalid.', 400)
+                target = self.inbox.dot.conversation(body['agent'])
+                self.json(target.start_voice(body['offer']))
+                return
+            if self.command == 'POST' and url.path in ('/api/dot/voice/attach', '/api/dot/voice/end') and self.inbox.dot:
+                body = self.read_body()
+                if set(body) != {'agent', 'callId'} or not isinstance(body['agent'], str):
+                    raise InboxError('The Dot voice call ID is invalid.', 400)
+                target = self.inbox.dot.conversation(body['agent'])
+                action = 'attach' if url.path.endswith('/attach') else 'stop'
+                self.json(target.voice_action(action, body['callId']))
+                return
             portrait = re.fullmatch(r'/api/dot-characters/([a-z0-9_]{1,40})\.png', url.path)
             if self.command == 'GET' and portrait:
                 image = CHARACTERS.portrait(portrait[1])
@@ -954,9 +971,9 @@ class Handler(BaseHTTPRequestHandler):
         except (URLError, TimeoutError, OSError, KeyError, ValueError):
             self.json({'error': 'The connector could not complete this request. Check the conversation before retrying a send.'}, 502)
 
-    def read_body(self):
+    def read_body(self, maximum=70000):
         size = int(self.headers.get('Content-Length') or 0)
-        if not 0 < size <= 70000 or self.headers.get_content_type() != 'application/json':
+        if not 0 < size <= maximum or self.headers.get_content_type() != 'application/json':
             raise InboxError('Send a small JSON object.', 400)
         try:
             value = json.loads(self.rfile.read(size))
@@ -1009,6 +1026,7 @@ def main():
     parser.add_argument('--frontend-origin', help='Allow writes from one additional loopback frontend origin.')
     parser.add_argument('--grokbot', default=os.getenv('AGENT_HUB_GROKBOT') or shutil.which('grokbot'))
     parser.add_argument('--grok-agent', default=os.getenv('AGENT_HUB_GROK_AGENT'))
+    parser.add_argument('--dot-runtime', type=Path, help='Use an alternate local Dot runtime directory.')
     parser.add_argument('--mac-messages', action='store_true', help='Use local Apple Messages for Instinct and Fo.')
     args = parser.parse_args()
     if args.frontend_origin and not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}', args.frontend_origin):
@@ -1017,7 +1035,7 @@ def main():
     if args.grokbot and not grokbot:
         parser.error('The supplied Nuncio CLI is not executable.')
     native_key = os.getenv('MOSS_DOT_NATIVE_KEY')
-    dot = DotMatrix() if native_key else None
+    dot = DotMatrix(runtime=args.dot_runtime or SUPPORT / 'runtime') if native_key or args.dot_runtime else None
     if native_key and not grokbot:
         grokbot = shutil.which(INSTALLED)
     nuncio = Nuncio(grokbot, args.grok_agent) if native_key and grokbot else None

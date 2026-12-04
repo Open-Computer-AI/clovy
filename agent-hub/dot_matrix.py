@@ -144,6 +144,9 @@ class DotConversation:
         self.ended = {}
         self.older_available = False
         self.computer_available = False
+        self.voice_available = False
+        self.voice_calls = {}
+        self.voice_starting = False
         self.archive_state = None
         archive_file = 'history-cache.json' if route == 'dot' else f'{route}-history.json'
         self.archive_path = data / archive_file
@@ -162,6 +165,8 @@ class DotConversation:
             if self.account != account:
                 self.account = account
                 self.room = self.cursor = None
+                self.voice_calls.clear()
+                self.voice_starting = False
                 self.profile_media = None
                 self.typing_source = None
                 self.timeline.clear()
@@ -318,6 +323,85 @@ class DotConversation:
         if not isinstance(answer, str) or not answer.startswith('v=0'):
             raise DotError('Dot returned an invalid video answer.')
         return {'answer': answer}
+
+    def start_voice(self, offer):
+        with self.lock:
+            now = time.monotonic()
+            self.voice_calls = {key: call for key, call in self.voice_calls.items() if now < call['expires']}
+            if not self.room or not self.voice_available:
+                raise DotError('Install the voice-enabled local Dots bridge first.')
+            if not isinstance(offer, str) or len(offer) > 65536 or not offer.startswith('v=0\r\n'):
+                raise DotError('A WebRTC audio offer is required.')
+            if self.voice_calls or self.voice_starting:
+                raise DotError('A Dot voice call is already active.')
+            self.voice_starting = True
+            room, account = self.room, self.account
+        try:
+            try:
+                result = self.provision('/clovy/voice/' + quote(room, safe='') + '/start',
+                                        body={'offer': offer}, timeout=50)
+            except HTTPError as error:
+                detail = error.read(180).decode(errors='replace').strip()
+                if re.fullmatch(r"(?:ChatGPT rejected the Dot voice start request \(HTTP [1-5][0-9]{2}(?:: [A-Za-z0-9 _.,:;()/'-]{1,120})?\)|ChatGPT could not complete the Dot voice start request \([A-Za-z0-9 _.,:;()/'-]{1,120}\))", detail):
+                    raise DotError(detail + '.') from error
+                raise DotError(f'Dot voice bridge returned HTTP {error.code}.') from error
+            except (OSError, ValueError, KeyError) as error:
+                raise DotError(f'Dot voice bridge request failed ({type(error).__name__}).') from error
+            answer, upstream = result.get('answer'), result.get('callId')
+            if (not isinstance(answer, str) or len(answer) > 65536 or not answer.startswith('v=0')
+                    or not isinstance(upstream, str) or not re.fullmatch(r'rtc_[A-Za-z0-9_-]{8,180}', upstream)):
+                raise DotError('Dot returned an invalid voice answer.')
+            call_id = secrets.token_urlsafe(24)
+            with self.lock:
+                if self.room != room or self.account != account:
+                    changed = True
+                else:
+                    changed = False
+                    self.voice_calls[call_id] = {
+                        'upstream': upstream, 'room': room, 'account': account,
+                        'expires': time.monotonic() + 3600, 'attached': False,
+                    }
+            if changed:
+                try:
+                    self.provision('/clovy/voice/' + quote(room, safe='') + '/stop',
+                                   body={'callId': upstream}, timeout=10)
+                except (HTTPError, OSError, ValueError):
+                    pass
+                raise DotError('The linked Dot changed while voice was starting.')
+            return {'answer': answer, 'callId': call_id}
+        finally:
+            with self.lock:
+                self.voice_starting = False
+
+    def voice_action(self, action, call_id):
+        if (action not in ('attach', 'stop') or not isinstance(call_id, str)
+                or not re.fullmatch(r'[A-Za-z0-9_-]{24,64}', call_id)):
+            raise DotError('The Dot voice call ID is invalid.')
+        with self.lock:
+            call = self.voice_calls.get(call_id)
+            if (not call or time.monotonic() >= call['expires'] or self.room != call['room']
+                    or self.account != call['account']):
+                self.voice_calls.pop(call_id, None)
+                raise DotError('This Dot voice call has expired.')
+            if action == 'attach' and call['attached']:
+                raise DotError('This Dot voice call is already attached.')
+            room, upstream = call['room'], call['upstream']
+        try:
+            self.provision('/clovy/voice/' + quote(room, safe='') + '/' + action,
+                           body={'callId': upstream}, timeout=20)
+        except HTTPError as error:
+            detail = error.read(180).decode(errors='replace').strip()
+            if re.fullmatch(r"(?:ChatGPT rejected the Dot voice " + action + r" request \(HTTP [1-5][0-9]{2}(?:: [A-Za-z0-9 _.,:;()/'-]{1,120})?\)|ChatGPT could not complete the Dot voice " + action + r" request \([A-Za-z0-9 _.,:;()/'-]{1,120}\))", detail):
+                raise DotError(detail + '.') from error
+            raise DotError(f'Dot voice bridge returned HTTP {error.code}.') from error
+        except (OSError, ValueError, KeyError) as error:
+            raise DotError(f'Dot voice bridge request failed ({type(error).__name__}).') from error
+        with self.lock:
+            if action == 'stop':
+                self.voice_calls.pop(call_id, None)
+            elif call_id in self.voice_calls:
+                self.voice_calls[call_id]['attached'] = True
+        return {'attached': True} if action == 'attach' else {'ended': True}
 
     def editable_profile(self, change=None):
         """Read Dot's name and character from ChatGPT, or change them first.
@@ -717,6 +801,7 @@ class DotMatrix(DotConversation):
                 target = DotConversation(self.data, route=route, token=self.token)
                 target.older_available = self.older_available
                 target.computer_available = self.computer_available
+            target.voice_available = self.voice_available
             next_accounts[route] = target
             state = login.get('state') or {}
             if state.get('state_event') in ('BAD_CREDENTIALS', 'LOGGED_OUT'):
@@ -906,6 +991,7 @@ class DotMatrix(DotConversation):
         self.wait_for(BRIDGE + '/login/flows' + PROVISION_OWNER, token=token)
         self.older_available = binary in (history_binary, computer_binary)
         self.computer_available = binary == computer_binary
+        self.voice_available = binary == computer_binary
         self.token = token
 
     def launch(self, argv, label):

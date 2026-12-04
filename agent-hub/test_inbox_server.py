@@ -11,6 +11,7 @@ import time
 import unittest
 import unittest.mock
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from grok_nuncio import cached_entry
@@ -1158,6 +1159,88 @@ class NewConnectorTests(unittest.TestCase):
             with self.assertRaises(DotError):
                 connector.computer(offer)
             provision.assert_called_once()
+
+    def test_dot_voice_tracks_private_upstream_call_behind_local_handle(self):
+        connector = DotMatrix()
+        connector.select_account('linked')
+        connector.room = '!dot:mossline.localhost'
+        connector.voice_available = True
+        offer = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n'
+        answer = 'v=0\r\ns=-\r\n'
+        with patch.object(connector, 'provision', side_effect=[
+            {'answer': answer, 'callId': 'rtc_test_call_12345678'}, {}, {},
+        ]) as provision:
+            call = connector.start_voice(offer)
+            self.assertEqual(call['answer'], answer)
+            self.assertRegex(call['callId'], r'^[A-Za-z0-9_-]{24,64}$')
+            self.assertNotEqual(call['callId'], 'rtc_test_call_12345678')
+            self.assertEqual(connector.voice_action('attach', call['callId']), {'attached': True})
+            self.assertEqual(connector.voice_action('stop', call['callId']), {'ended': True})
+            self.assertEqual([entry.args[0] for entry in provision.call_args_list], [
+                '/clovy/voice/%21dot%3Amossline.localhost/start',
+                '/clovy/voice/%21dot%3Amossline.localhost/attach',
+                '/clovy/voice/%21dot%3Amossline.localhost/stop',
+            ])
+            self.assertEqual(provision.call_args_list[0].kwargs['body'], {'offer': offer})
+            self.assertEqual(provision.call_args_list[1].kwargs['body'], {'callId': 'rtc_test_call_12345678'})
+            with self.assertRaises(DotError):
+                connector.voice_action('stop', call['callId'])
+
+    def test_dot_voice_preserves_sanitized_upstream_rejection_reason(self):
+        connector = DotMatrix()
+        connector.select_account('linked')
+        connector.room = '!dot:mossline.localhost'
+        connector.voice_available = True
+        offer = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n'
+        error = HTTPError('http://bridge.local/voice', 502, 'Bad Gateway', Message(),
+                          BytesIO(b'ChatGPT rejected the Dot voice start request (HTTP 422: Access)'))
+        try:
+            with patch.object(connector, 'provision', side_effect=error):
+                with self.assertRaisesRegex(DotError, r'HTTP 422: Access'):
+                    connector.start_voice(offer)
+        finally:
+            error.close()
+
+    def test_dot_voice_preserves_safe_transport_failure_reason(self):
+        connector = DotMatrix()
+        connector.select_account('linked')
+        connector.room = '!dot:mossline.localhost'
+        connector.voice_available = True
+        offer = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n'
+        error = HTTPError('http://bridge.local/voice', 502, 'Bad Gateway', Message(),
+                          BytesIO(b'ChatGPT could not complete the Dot voice start request (ChatGPT transport failed delivery may be unknown)'))
+        try:
+            with patch.object(connector, 'provision', side_effect=error):
+                with self.assertRaisesRegex(DotError, r'ChatGPT transport failed'):
+                    connector.start_voice(offer)
+        finally:
+            error.close()
+
+    def test_dot_voice_reports_unclassified_bridge_http_status(self):
+        connector = DotMatrix()
+        connector.select_account('linked')
+        connector.room = '!dot:mossline.localhost'
+        connector.voice_available = True
+        offer = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n'
+        error = HTTPError('http://bridge.local/voice', 404, 'Not Found', Message(),
+                          BytesIO(b'404 page not found'))
+        try:
+            with patch.object(connector, 'provision', side_effect=error):
+                with self.assertRaisesRegex(DotError, r'HTTP 404'):
+                    connector.start_voice(offer)
+        finally:
+            error.close()
+
+    def test_dot_voice_requires_supported_bridge_and_audio_offer(self):
+        connector = DotMatrix()
+        connector.select_account('linked')
+        connector.room = '!dot:mossline.localhost'
+        offer = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n'
+        with self.assertRaises(DotError):
+            connector.start_voice(offer)
+        connector.voice_available = True
+        with self.assertRaises(DotError):
+            connector.start_voice('v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n')
 
     def test_dot_profile_reads_and_patches_through_the_linked_room(self):
         with tempfile.TemporaryDirectory() as directory:
