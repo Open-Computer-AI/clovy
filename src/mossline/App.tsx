@@ -148,6 +148,7 @@ function Avatar({
   return (
     <img
       className={isDot(id) ? "mossline-avatar mossline-dot-avatar" : "mossline-avatar"}
+      data-agent={id}
       src={avatar || fallback}
       data-responding={isDot(id) && dotTyping && animate ? true : undefined}
       onError={(event) => {
