@@ -1,0 +1,70 @@
+/**
+ * Slack sends message text in its own markup ("mrkdwn"): links as
+ * `<url|label>`, `*bold*`, `_italic_`, `~strike~`, `&amp;` entities, and
+ * mentions as `<@U123>`. Messages posted through the API often arrive with
+ * their line breaks flattened into runs of spaces too. These turn that into
+ * the markdown Clovy's chat renderer draws, so a thread reads the way it was
+ * written.
+ */
+
+const ENTITIES: Record<string, string> = { "&amp;": "&", "&lt;": "<", "&gt;": ">" };
+
+function decode(text: string) {
+  return text.replace(/&(?:amp|lt|gt);/g, (entity) => ENTITIES[entity] ?? entity);
+}
+
+/** A bare link reads as its address without the scheme, shortened if long. */
+function linkLabel(url: string) {
+  const short = url.replace(/^(?:https?:\/\/|mailto:)/, "").replace(/\/$/, "");
+  return short.length > 48 ? `${short.slice(0, 47)}…` : short;
+}
+
+/** Slack's angle-bracket tokens: links, mentions, channels, broadcasts. */
+function tokens(text: string, link: (url: string, label: string) => string) {
+  return text.replace(/<([^<>\s][^<>]*)>/g, (whole, inner: string) => {
+    const [target, label] = inner.split("|", 2) as [string, string | undefined];
+    if (/^(?:https?:\/\/|mailto:)/.test(target)) {
+      const text = decode(label?.trim() || "");
+      return link(target, !text || text === target ? linkLabel(target) : text);
+    }
+    if (target.startsWith("@")) return `@${label?.trim() || "someone"}`;
+    if (target.startsWith("#")) return `#${label?.trim() || "channel"}`;
+    if (target.startsWith("!")) return `@${(label || target.slice(1)).split("^")[0]}`;
+    return whole;
+  });
+}
+
+/** Plain text for one-line places like the thread list: links become their labels. */
+export function slackPlain(text: string) {
+  return decode(tokens(text, (_, label) => label))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function slackMarkdown(text: string) {
+  let out = tokens(
+    text,
+    (url, label) => `[${label.replace(/[[\]]/g, "")}](${url.replace(/\)/g, "%29")})`,
+  );
+  out = decode(out);
+  // Emphasis: Slack's *bold*, _italic_ and ~strike~, only where they hug words.
+  const edge = "(^|[\\s(\"'“‘])";
+  const end = "(?=$|[\\s.,!?;:)\"'”’])";
+  out = out
+    .replace(new RegExp(`${edge}\\*(?=\\S)([^*\\n]*?\\S)\\*${end}`, "gm"), "$1**$2**")
+    .replace(new RegExp(`${edge}_(?=\\S)([^_\\n]*?\\S)_${end}`, "gm"), "$1*$2*")
+    .replace(new RegExp(`${edge}~(?=\\S)([^~\\n]*?\\S)~${end}`, "gm"), "$1~~$2~~");
+  // Line breaks that were flattened into runs of spaces: a list item starts
+  // its own line, and a run after the end of a sentence starts a paragraph.
+  out = out
+    .replace(/[ \t]{2,}(?=(?:\d{1,2}[.)]|[•◦▪‣-])\s)/g, "\n")
+    .replace(/([.!?:…)\]])[ \t]{2,}(?=\S)/g, "$1\n\n")
+    .replace(/[ \t]{2,}/g, " ");
+  // Slack bullets become list items, and a list sits on its own after a sentence.
+  out = out
+    .replace(/^[ \t]*[•◦▪‣][ \t]+/gm, "- ")
+    .replace(/^[ \t]*(\d{1,2})\)[ \t]+/gm, "$1. ")
+    .replace(/([^\n])\n((?:- |\d{1,2}\. ))/g, "$1\n\n$2")
+    .replace(/^((?:- |\d{1,2}\. ).*)\n\n(?=(?:- |\d{1,2}\. ))/gm, "$1\n");
+  return out.trim();
+}

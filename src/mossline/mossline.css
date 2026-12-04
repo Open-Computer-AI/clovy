@@ -818,6 +818,14 @@ body {
     display: inline-flex;
   }
 }
+/* Slack messages run long, so two of them sit further apart than two
+   paragraphs of one; otherwise a thread reads as one clump. */
+.mossline-slack-chat .agent-timeline[data-home="true"]
+  .agent-assistant-turn
+  + .agent-assistant-turn,
+.mossline-slack-chat .agent-timeline[data-home="true"] .agent-user-turn + .agent-user-turn {
+  margin-top: var(--sp-5);
+}
 .mossline-subtle {
   border: 0;
   background: transparent;

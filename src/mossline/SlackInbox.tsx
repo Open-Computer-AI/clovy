@@ -1,6 +1,7 @@
 import { IconChevronLeftSmall } from "central-icons/IconChevronLeftSmall";
 import { type ReactNode, useRef, useState } from "react";
 import { useScrollFade } from "../lib/use-scroll-fade";
+import { slackPlain } from "./slackFormat";
 import { UnreadCount, unreadLabel } from "./UnreadCount";
 import type { useSlackInbox } from "./useSlackInbox";
 
@@ -104,12 +105,7 @@ function SlackConnect({ slack }: { slack: Inbox }) {
 }
 
 function threadTitle(text: string) {
-  return (
-    text
-      .replace(/<[^>|]+\|([^>]+)>/g, "$1")
-      .replace(/\s+/g, " ")
-      .trim() || "Slack thread"
-  );
+  return slackPlain(text) || "Slack thread";
 }
 
 export function SlackInbox({

@@ -1,6 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { localValue, type Message, type Mode, saveValue } from "./model";
+import { slackMarkdown } from "./slackFormat";
 import { inboxRequest } from "./useInbox";
 
 export type SlackThread = Message & { replies: number; lastReply: string };
@@ -338,13 +339,18 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
 
   const threads = sample ? sampleThreads : list.threads;
   const thread = threads.find((thread) => thread.id === selected);
-  const messages = selected
+  const raw = selected
     ? sample
       ? thread
         ? [thread, ...(sampleReplies[selected] ?? [])]
         : []
-      : (history[selected]?.messages ?? [])
-    : [];
+      : history[selected]?.messages
+    : undefined;
+  // Slack's markup turned into the chat's markdown, once per loaded page.
+  const messages = useMemo(
+    () => (raw ?? []).map((message) => ({ ...message, text: slackMarkdown(message.text) })),
+    [raw],
+  );
   const value = selected ? (drafts[selected] ?? "") : "";
 
   return {

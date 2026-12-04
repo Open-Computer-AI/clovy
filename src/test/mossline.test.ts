@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Mossline } from "../mossline/App";
+import { slackMarkdown, slackPlain } from "../mossline/slackFormat";
 import {
   matchesAgent,
   responses,
@@ -1128,5 +1129,39 @@ describe("Mossline", () => {
     expect(screen.getByText("New Dot message")).toBeVisible();
     expect(transport.mock.calls.filter(([path]) => path === "/api/dot/archive")).toHaveLength(1);
     expect(transport.mock.calls.some(([path]) => path.startsWith("/api/dot/older"))).toBe(false);
+  });
+});
+
+describe("Slack text", () => {
+  it("restores the lists and paragraphs Slack flattened into spaces", () => {
+    expect(
+      slackMarkdown(
+        "Morning batch, two warm intros sitting on you:  1. Marco (<http://Neuram.ai|Neuram.ai>, Milan): pick a slot.  2. New one overnight: Hari at Lookout AI.  Want me to draft it?",
+      ),
+    ).toBe(
+      "Morning batch, two warm intros sitting on you:\n\n1. Marco ([Neuram.ai](http://Neuram.ai), Milan): pick a slot.\n2. New one overnight: Hari at Lookout AI.\n\nWant me to draft it?",
+    );
+  });
+
+  it("turns Slack links, mentions and entities into readable text", () => {
+    expect(
+      slackMarkdown(
+        "Drafts: <https://files.instinct.com/0n9fgrw9meit-todays-20-outreach-drafts>  Sweep still running. Founder &amp; CEO, ping <@U123|maya> in <#C9|growth>",
+      ),
+    ).toBe(
+      "Drafts: [files.instinct.com/0n9fgrw9meit-todays-20-outre…](https://files.instinct.com/0n9fgrw9meit-todays-20-outreach-drafts)\n\nSweep still running. Founder & CEO, ping @maya in #growth",
+    );
+    expect(slackPlain("Warm intro: <http://Neuram.ai|Neuram.ai>  &amp; more")).toBe(
+      "Warm intro: Neuram.ai & more",
+    );
+  });
+
+  it("maps Slack emphasis and bullets onto markdown", () => {
+    expect(slackMarkdown("*Done* and _soon_, not ~this~\n• one\n• two")).toBe(
+      "**Done** and *soon*, not ~~this~~\n\n- one\n- two",
+    );
+    expect(slackMarkdown("keep snake_case_names and 2*3*4 as they are")).toBe(
+      "keep snake_case_names and 2*3*4 as they are",
+    );
   });
 });
