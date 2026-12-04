@@ -935,14 +935,17 @@ class DotMatrix(DotConversation):
         if not self.token:
             raise DotError('The local Dots bridge is still starting.')
         with self.login_lock:
-            self.login = None
-            try:
-                step = self.provision('/login/start/cookies', body={})
-                if step.get('step_id') != 'chatgpt-dots.cookies':
-                    raise DotError('The Dots bridge returned an unexpected sign-in step.')
-                self.login = step['login_id']
-            except (OSError, KeyError, ValueError) as error:
-                raise DotError('Could not start ChatGPT sign-in.') from error
+            self.start_login()
+
+    def start_login(self):
+        self.login = None
+        try:
+            step = self.provision('/login/start/cookies', body={})
+            if step.get('step_id') != 'chatgpt-dots.cookies':
+                raise DotError('The Dots bridge returned an unexpected sign-in step.')
+            self.login = step['login_id']
+        except (OSError, KeyError, ValueError) as error:
+            raise DotError('Could not start ChatGPT sign-in.') from error
 
     def finish_login(self, access, session):
         if not all(isinstance(value, str) and 0 < len(value) < 24000 for value in (access, session)):
@@ -956,8 +959,37 @@ class DotMatrix(DotConversation):
                 result = self.provision(endpoint, body={'access_token': access, 'session_token': session}, timeout=55)
                 if result.get('type') != 'complete':
                     raise DotError('The bridge could not finish ChatGPT sign-in.')
+            except HTTPError as error:
+                failure = DotError(login_problem(error))
             except (OSError, ValueError, KeyError) as error:
-                raise DotError('The bridge could not link your Dot. Check the ChatGPT account and try again.') from error
+                failure = DotError('The bridge could not link your Dot. Check the ChatGPT account and try again.')
+            except DotError as error:
+                failure = error
+            else:
+                return
+            # A failed step ends that sign-in on the bridge. Start a fresh one so
+            # the same ChatGPT window can try again once the account is fixed.
+            try:
+                self.start_login()
+            except DotError:
+                pass
+            raise failure
+
+
+def login_problem(error):
+    """The bridge's own reason a sign-in failed, such as a ChatGPT account with
+    no Dot chosen, which the person can fix and retry. Its first sentence only:
+    anything after is the bridge's internal detail."""
+    try:
+        reason = json.loads(error.read(4096)).get('error')
+    except (OSError, ValueError, AttributeError):
+        reason = None
+    if not isinstance(reason, str) or not reason.strip():
+        return 'The bridge could not link your Dot. Check the ChatGPT account and try again.'
+    reason = ' '.join(reason.split())
+    match = re.match(r'(.+?[.!?])(?::\s|$)', reason)
+    return (match.group(1) if match else reason)[:240]
+
 
 def poll_answers(poll):
     """A poll's answers as (id, label) pairs."""

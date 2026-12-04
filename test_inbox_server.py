@@ -976,6 +976,40 @@ class NewConnectorTests(unittest.TestCase):
                 self.assertEqual(set(json.loads(params['filter'][0])['room']['rooms']), set(rooms))
                 self.assertEqual(params['since'], ['cursor-1'])
 
+    def test_failed_dot_sign_in_says_why_and_can_be_tried_again(self):
+        from urllib.error import HTTPError
+        connector = DotMatrix()
+        connector.token = 'test-only'
+        connector.login = 'first'
+        reason = ('No Dot is selected in ChatGPT. Pick your Dot at chatgpt.com/dots, then connect again.'
+                  ': no available primary Dot; select an existing Dot in ChatGPT')
+        refused = HTTPError('http://bridge', 400, 'Bad Request', Message(),
+                            BytesIO(json.dumps({'errcode': 'M_UNKNOWN', 'error': reason}).encode()))
+        steps = [refused, {'step_id': 'chatgpt-dots.cookies', 'login_id': 'second'}]
+
+        def provision(endpoint, **kwargs):
+            step = steps.pop(0)
+            if isinstance(step, Exception):
+                raise step
+            return step
+
+        with patch.object(connector, 'provision', side_effect=provision) as bridge:
+            with self.assertRaises(DotError) as failure:
+                connector.finish_login('access', 'session')
+        self.assertEqual(str(failure.exception),
+                         'No Dot is selected in ChatGPT. Pick your Dot at chatgpt.com/dots, then connect again.')
+        self.assertIn('/login/step/first/', bridge.call_args_list[0].args[0])
+        self.assertEqual(bridge.call_args_list[1].args[0], '/login/start/cookies')
+        self.assertEqual(connector.login, 'second')
+
+        garbled = HTTPError('http://bridge', 500, 'Error', Message(), BytesIO(b'<html>'))
+        steps[:] = [garbled, OSError('down')]
+        with patch.object(connector, 'provision', side_effect=provision):
+            with self.assertRaises(DotError) as failure:
+                connector.finish_login('access', 'session')
+        self.assertIn('could not link your Dot', str(failure.exception))
+        self.assertIsNone(connector.login)
+
     def test_dot_profile_serves_only_the_linked_conversations_local_avatar(self):
         connector = DotMatrix()
         connector.token = 'test-only'
