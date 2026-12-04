@@ -30,6 +30,8 @@ export type AgentChatApprovalPart = {
   command: string;
   description: string;
   allowPermanent: boolean;
+  /** Offer "Approve for this session" in the scope menu. */
+  allowSession?: boolean;
   choice?: AgentApprovalChoice;
   status: "pending" | "resolved" | "expired";
   retiredReason?: string;

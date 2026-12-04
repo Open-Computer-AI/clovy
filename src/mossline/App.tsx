@@ -87,6 +87,7 @@ import {
   itemMessages,
   TranscriptEventRow,
   type GrokActions,
+  VoiceRun,
 } from "./TranscriptRows";
 import { useInbox } from "./useInbox";
 import { useSlackInbox } from "./useSlackInbox";
@@ -536,6 +537,7 @@ function Thread({
                 if (item.kind === "bots")
                   return <BotExchange messages={item.messages} avatar={botAvatar} />;
                 if (item.kind === "automations") return <AutomationRun messages={item.messages} />;
+                if (item.kind === "voices") return <VoiceRun messages={item.messages} />;
                 const entry = item.entry;
                 if ("approval" in entry)
                   return (
@@ -1307,11 +1309,11 @@ export function Mossline() {
                 retry={inbox.recheck}
                 bots={grok}
                 actions={
-                  usingLive && isGrok(view)
+                  usingLive && (isGrok(view) || isDot(view))
                     ? {
                         answer: (entryId, action, value) =>
-                          inbox.answerGrokCard(view, entryId, action, value),
-                        openFile: (entryId) => inbox.openGrokFile(view, entryId),
+                          inbox.answerCard(view, entryId, action, value),
+                        openFile: (entryId) => inbox.openBotFile(view, entryId),
                       }
                     : undefined
                 }

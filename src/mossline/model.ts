@@ -91,23 +91,30 @@ export type TranscriptEvent =
     }
   | { type: "automation"; action: string; name: string }
   | { type: "notice" }
+  /** A voice call with Dot, as the summary ChatGPT wrote of it. */
+  | { type: "voice" }
   | { type: "approval"; title: string; target?: string; status?: string }
-  | { type: "choice"; prompt: string; options: string[] }
+  | { type: "choice"; prompt: string; options: string[]; answer?: string }
   | { type: "file"; name: string }
   | ({ type: "ask" } & GrokAsk);
-/** A card that is still waiting for you. Clovy answers questions and approvals; the rest wait in Grok's app. */
-/** One question of a Grok question card. */
+/** One question of a bot's question card. */
 export type GrokQuestion = {
   prompt: string;
   options: { label: string; value: string }[];
   multiSelect: boolean;
   allowCustom: boolean;
 };
+/**
+ * A card from Grok or Dot that is still waiting for you. Clovy answers
+ * questions and approvals; the rest wait in the bot's own app. `skip` is
+ * false when the question cannot be dismissed; an approval offers "always"
+ * unless `always` is false, and "this session" only when `session` is true.
+ */
 export type GrokAsk =
-  | ({ ask: "question"; steps?: GrokQuestion[] } & GrokQuestion)
-  | { ask: "approval"; title: string; target?: string }
+  | ({ ask: "question"; steps?: GrokQuestion[]; skip?: boolean } & GrokQuestion)
+  | { ask: "approval"; title: string; target?: string; always?: boolean; session?: boolean }
   | { ask: "owner"; text: string };
-export type CardAction = "answer" | "dismiss" | "approve" | "always" | "deny";
+export type CardAction = "answer" | "dismiss" | "approve" | "session" | "always" | "deny";
 /**
  * True for what the bot said back: its messages, the files it sends, and the
  * questions it waits on.

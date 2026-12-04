@@ -30,7 +30,7 @@ import type {
 
 type Glyph = typeof IconCall;
 
-/** What Clovy may do with a live Grok bot's open cards and files. */
+/** What Clovy may do with a live Grok bot's or Dot's open cards and files. */
 export type GrokActions = {
   answer: (entryId: string, action: CardAction, value?: string) => Promise<void>;
   openFile: (entryId: string) => Promise<unknown>;
@@ -42,15 +42,17 @@ const failure = (error: unknown, fallback: string) =>
 export type TranscriptItem =
   | { kind: "entry"; entry: Entry }
   | { kind: "bots"; id: string; messages: Message[] }
-  | { kind: "automations"; id: string; messages: Message[] };
+  | { kind: "automations"; id: string; messages: Message[] }
+  | { kind: "voices"; id: string; messages: Message[] };
 
 const isMessage = (entry: Entry | undefined): entry is Message => Boolean(entry && "text" in entry);
 const botLink = (entry: Entry | undefined) =>
   isMessage(entry) && !entry.event ? (entry.from ?? entry.to) : undefined;
 const isAutomation = (entry: Entry | undefined) =>
   isMessage(entry) && entry.event?.type === "automation";
+const isVoice = (entry: Entry | undefined) => isMessage(entry) && entry.event?.type === "voice";
 
-/** Fold each run of bot-to-bot messages, and each run of automation changes, into one row. */
+/** Fold each run of bot-to-bot messages, automation changes, or voice calls into one row. */
 export function groupTranscript(entries: Entry[]): TranscriptItem[] {
   const items: TranscriptItem[] = [];
   for (const entry of entries) {
@@ -61,13 +63,16 @@ export function groupTranscript(entries: Entry[]): TranscriptItem[] {
     } else if (isAutomation(entry) && isMessage(entry)) {
       if (last?.kind === "automations") last.messages.push(entry);
       else items.push({ kind: "automations", id: `automations-${entry.id}`, messages: [entry] });
+    } else if (isVoice(entry) && isMessage(entry)) {
+      if (last?.kind === "voices") last.messages.push(entry);
+      else items.push({ kind: "voices", id: `voices-${entry.id}`, messages: [entry] });
     } else {
       items.push({ kind: "entry", entry });
     }
   }
-  // A lone automation change needs no fold.
+  // A lone automation change or call needs no fold.
   return items.map((item) =>
-    item.kind === "automations" && item.messages.length === 1
+    (item.kind === "automations" || item.kind === "voices") && item.messages.length === 1
       ? { kind: "entry", entry: item.messages[0] }
       : item,
   );
@@ -185,6 +190,21 @@ function CallRow({
 }
 
 const declined = new Set(["denied", "declined", "rejected", "blocked"]);
+const approved = new Set(["approved", "accepted", "accept", "allowed", "completed", "done"]);
+
+/** How a past approval ended. One without a status is one Grok approved. */
+function outcome(status?: string) {
+  if (declined.has(status ?? ""))
+    return { label: "Declined", icon: IconShieldCrossed, tone: "declined" } as const;
+  if (!status || approved.has(status))
+    return { label: "Approved", icon: IconShieldCheck, tone: "done" } as const;
+  return {
+    // ChatGPT marks a confirmation "resolved" once answered, without saying how.
+    label: status === "pending" ? "Waiting" : status === "resolved" ? "Answered" : "Closed",
+    icon: IconShieldCheck,
+    tone: undefined,
+  };
+}
 
 /** A file the bot posted: Clovy's attachment tile, which opens it when it can. */
 function BotFile({
@@ -353,14 +373,16 @@ function QuestionCard({
           Choices
         </button>
       ) : null}
-      <button
-        type="button"
-        className="btn btn-ghost"
-        disabled={sending}
-        onClick={() => choose(null)}
-      >
-        Skip
-      </button>
+      {ask.skip === false ? null : (
+        <button
+          type="button"
+          className="btn btn-ghost"
+          disabled={sending}
+          onClick={() => choose(null)}
+        >
+          Skip
+        </button>
+      )}
       {submit}
     </div>
   );
@@ -470,20 +492,23 @@ function QuestionCard({
   );
 }
 
-const verbs: Record<Exclude<AgentApprovalChoice, "session">, CardAction> = {
+const verbs: Record<AgentApprovalChoice, CardAction> = {
   once: "approve",
+  session: "session",
   always: "always",
   deny: "deny",
 };
 
-/** Grok asking to run something: Clovy's own approval card. */
+/** A bot asking to run something: Clovy's own approval card. */
 function ApprovalCard({
   ask,
   id,
+  name,
   answer,
 }: {
   ask: Extract<GrokAsk, { ask: "approval" }>;
   id: string;
+  name: string;
   answer: (action: CardAction) => Promise<void>;
 }) {
   const [submitting, setSubmitting] = useState<AgentApprovalChoice>();
@@ -495,7 +520,8 @@ function ApprovalCard({
     runId: id,
     command: ask.target ?? "",
     description: ask.title,
-    allowPermanent: true,
+    allowPermanent: ask.always !== false,
+    allowSession: ask.session === true,
     choice,
     status: choice ? "resolved" : "pending",
   };
@@ -506,12 +532,11 @@ function ApprovalCard({
         submitting={submitting}
         explain={false}
         onApproval={(_, next) => {
-          if (next === "session") return;
           setSubmitting(next);
           setError(undefined);
           answer(verbs[next])
             .then(() => setChoice(next))
-            .catch((reason) => setError(failure(reason, "Grok did not take that. Try again.")))
+            .catch((reason) => setError(failure(reason, `${name} did not take that. Try again.`)))
             .finally(() => setSubmitting(undefined));
         }}
       />
@@ -524,7 +549,7 @@ function ApprovalCard({
   );
 }
 
-/** An open Grok card: answered here when Clovy can, pointed at Grok's app when it can't. */
+/** An open card: answered here when Clovy can, pointed at the bot's app when it can't. */
 function AskCard({
   message,
   ask,
@@ -555,7 +580,7 @@ function AskCard({
         {ask.ask === "question" ? (
           <QuestionCard ask={ask} name={name} answer={answer} />
         ) : (
-          <ApprovalCard ask={ask} id={message.id} answer={answer} />
+          <ApprovalCard ask={ask} id={message.id} name={name} answer={answer} />
         )}
       </div>
     </article>
@@ -584,17 +609,23 @@ export function TranscriptEventRow({
         <CallRow event={event} name={name} />
       ) : event.type === "automation" ? (
         <MetaRow icon={IconLightning} label={`${event.action} automation ${event.name}`} />
+      ) : event.type === "voice" ? (
+        <VoiceRow message={message} />
       ) : event.type === "notice" ? (
         <MetaRow icon={IconInfoSimple} label={message.text} wrap />
       ) : event.type === "approval" ? (
         <MetaRow
-          icon={declined.has(event.status ?? "") ? IconShieldCrossed : IconShieldCheck}
-          tone={declined.has(event.status ?? "") ? "declined" : "done"}
-          label={`${declined.has(event.status ?? "") ? "Declined" : "Approved"} · ${event.title}`}
+          icon={outcome(event.status).icon}
+          tone={outcome(event.status).tone}
+          label={`${outcome(event.status).label} · ${event.title}`}
           detail={event.target}
         />
       ) : (
-        <MetaRow icon={IconListBullets} label={`${name} asked · ${event.prompt}`}>
+        <MetaRow
+          icon={IconListBullets}
+          label={`${name} asked · ${event.prompt}`}
+          detail={event.answer ? `You chose ${event.answer}` : undefined}
+        >
           {event.options.length ? (
             <ul className="mossline-choice">
               {event.options.map((option) => (
@@ -604,6 +635,27 @@ export function TranscriptEventRow({
           ) : undefined}
         </MetaRow>
       )}
+    </Turn>
+  );
+}
+
+/** A call with Dot: the start of ChatGPT's summary, opening to all of it. */
+function VoiceRow({ message }: { message: Message }) {
+  return (
+    <MetaRow icon={IconCall} label="Voice call" detail={message.text.split("\n")[0]}>
+      <MarkdownContent markdown={message.text} repairProse />
+    </MetaRow>
+  );
+}
+
+export function VoiceRun({ messages }: { messages: Message[] }) {
+  return (
+    <Turn>
+      <MetaRow icon={IconCall} label={`${messages.length} voice calls`}>
+        {messages.map((message) => (
+          <VoiceRow key={message.id} message={message} />
+        ))}
+      </MetaRow>
     </Turn>
   );
 }

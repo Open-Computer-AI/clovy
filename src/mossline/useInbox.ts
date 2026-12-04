@@ -664,12 +664,12 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
     }
   }
 
-  async function answerGrokCard(id: AgentId, entryId: string, action: CardAction, value?: string) {
+  async function answerCard(id: AgentId, entryId: string, action: CardAction, value?: string) {
     await inboxRequest(`/api/${id}/card`, { entryId, action, ...(value ? { value } : {}) });
     refreshThread.current(id);
   }
 
-  async function openGrokFile(id: AgentId, entryId: string) {
+  async function openBotFile(id: AgentId, entryId: string) {
     return inboxRequest<{ name: string; opened: boolean }>(`/api/${id}/file`, { entryId });
   }
 
@@ -814,8 +814,8 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
         load: () => loadOlderGrok(id),
       };
     },
-    answerGrokCard,
-    openGrokFile,
+    answerCard,
+    openBotFile,
     checking,
     send,
     recheck: () => refreshConnections.current(true),

@@ -145,10 +145,12 @@ export function CollapsibleActionCard({
 export function ApproveSplitButton({
   disabled,
   allowPermanent,
+  allowSession,
   onChoice,
 }: {
   disabled: boolean;
   allowPermanent?: boolean;
+  allowSession?: boolean;
   onChoice: (choice: AgentApprovalChoice) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -188,6 +190,9 @@ export function ApproveSplitButton({
 
   const items: { choice: AgentApprovalChoice; label: string }[] = [
     { choice: "once", label: "Approve once" },
+    ...(allowSession
+      ? [{ choice: "session" as AgentApprovalChoice, label: "Approve for this session" }]
+      : []),
     ...(allowPermanent
       ? [{ choice: "always" as AgentApprovalChoice, label: "Always approve" }]
       : []),

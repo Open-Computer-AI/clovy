@@ -1251,6 +1251,8 @@ body {
   white-space: normal;
 }
 .mossline-meta-detail {
+  /* Only the room the label leaves: the label never truncates for it. */
+  flex: 1 1 0%;
   min-width: 0;
   overflow: hidden;
   color: var(--muted-foreground);

@@ -454,6 +454,7 @@ export function ApprovalPart({
       <ApproveSplitButton
         disabled={disabled}
         allowPermanent={part.allowPermanent}
+        allowSession={part.allowSession}
         onChoice={(choice) => onApproval(part, choice)}
       />
       <button
