@@ -17,7 +17,13 @@ type Setup = {
     model: string;
     websocketUrl: string;
   };
-  session: { instructions: string; tools: Tool[]; voice?: string };
+  session: {
+    instructions: string;
+    tools: Tool[];
+    voice?: string;
+    greeting?: string;
+    userFirstGraceMs?: number;
+  };
 };
 type Call = {
   agentId: string;
@@ -38,6 +44,8 @@ type Call = {
   endAfterResponse: boolean;
   pendingToolCalls: number;
   closed: boolean;
+  lastError: string;
+  greetTimer?: number;
 };
 type RealtimeEvent = {
   type?: string;
@@ -45,6 +53,7 @@ type RealtimeEvent = {
   call_id?: unknown;
   name?: unknown;
   arguments?: unknown;
+  error?: { message?: unknown; code?: unknown };
 };
 
 const RATE = 24000;
@@ -213,13 +222,26 @@ async function openAudio(call: Call) {
   await call.audio.resume();
 }
 
+/** Like Grok's own client: if the caller stays quiet, the bot opens the call. */
+function scheduleGreeting(call: Call) {
+  const direction = call.session.greeting;
+  if (!direction || call.greetTimer !== undefined) return;
+  const grace = call.session.userFirstGraceMs ?? 3000;
+  call.greetTimer = window.setTimeout(() => {
+    if (call.closed || call.responseActive) return;
+    send(call, { type: "response.create", response: { instructions: direction } });
+  }, grace);
+}
+
 async function handleEvent(call: Call, event: RealtimeEvent) {
   switch (event.type) {
     case "session.updated":
       await openAudio(call);
       if (!call.closed) publish("listening", call.agentId);
+      scheduleGreeting(call);
       break;
     case "input_audio_buffer.speech_started":
+      window.clearTimeout(call.greetTimer);
       clearPlayback(call);
       if (call.responseActive) send(call, { type: "response.cancel" });
       publish("listening", call.agentId);
@@ -241,14 +263,21 @@ async function handleEvent(call: Call, event: RealtimeEvent) {
       else if (call.endAfterResponse) finishAfterPlayback(call);
       else if (!call.closed) publish("listening", call.agentId);
       break;
-    case "error":
-      throw new Error("Grok voice returned an error.");
+    case "error": {
+      // Realtime error events are usually about one request (a cancel with
+      // nothing to cancel, a bad tool output) and the session carries on. Keep
+      // the call; if the server really gives up it closes the socket.
+      const message = event.error?.message;
+      call.lastError = typeof message === "string" ? message.slice(0, 200) : "";
+      break;
+    }
   }
 }
 
 async function closeCall(call: Call) {
   if (call.closed) return;
   call.closed = true;
+  window.clearTimeout(call.greetTimer);
   clearPlayback(call);
   call.capture?.disconnect();
   call.input?.disconnect();
@@ -303,6 +332,9 @@ function connect(call: Call, setup: Setup, token: number) {
       try {
         const event = JSON.parse(String(data)) as RealtimeEvent;
         await handleEvent(call, event);
+        if (event.type === "error" && !configured) {
+          throw new Error(call.lastError || "Grok voice rejected the session.");
+        }
         if (event.type === "session.updated" && !configured) {
           configured = true;
           window.clearTimeout(timeout);
@@ -332,8 +364,9 @@ function connect(call: Call, setup: Setup, token: number) {
       () => {
         window.clearTimeout(timeout);
         if (!call.closed && token === generation) {
+          const reason = call.lastError ? ` (${call.lastError})` : "";
           void stopGrokVoice().then(() =>
-            publish("error", call.agentId, "Grok voice disconnected. Start a new call."),
+            publish("error", call.agentId, `Grok voice disconnected${reason}. Start a new call.`),
           );
         }
       },
@@ -383,7 +416,9 @@ async function start(agentId: string) {
       endAfterResponse: false,
       pendingToolCalls: 0,
       closed: false,
+      lastError: "",
     };
+    if (token !== generation) throw new Error("Voice call was cancelled.");
     active = call;
     await connect(call, setup, token);
     if (token !== generation) throw new Error("Voice call was cancelled.");
@@ -408,12 +443,13 @@ async function start(agentId: string) {
       );
     }
   } finally {
-    starting = false;
+    if (token === generation) starting = false;
   }
 }
 
 export async function stopGrokVoice() {
   generation++;
+  starting = false;
   const call = active;
   active = null;
   if (call) await closeCall(call);
@@ -422,8 +458,14 @@ export async function stopGrokVoice() {
 
 /** Start a call with this bot, or end the one in progress. */
 export async function toggleGrokVoice(agentId: string) {
-  if (starting) return;
-  const ongoing = active?.agentId === agentId;
+  // Tapping while connecting cancels; the pending attempt sees the new
+  // generation and tears itself down.
+  const ongoing = starting ? state.agentId === agentId : active?.agentId === agentId;
+  if (starting) {
+    await stopGrokVoice();
+    if (!ongoing) await start(agentId);
+    return;
+  }
   if (active) await stopGrokVoice();
   if (!ongoing) await start(agentId);
 }

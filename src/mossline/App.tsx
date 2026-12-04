@@ -1098,7 +1098,7 @@ export function Mossline() {
                       voiceStatus === "idle" || voiceStatus === "error"
                         ? `Call ${name}`
                         : voiceStatus === "connecting"
-                          ? `Calling ${name}…`
+                          ? `Calling ${name}… · tap to cancel`
                           : "End call"
                     }
                     compact
@@ -1113,7 +1113,6 @@ export function Mossline() {
                           ? `Start voice call with ${name}`
                           : `End voice call with ${name}`
                       }
-                      disabled={voiceStatus === "connecting"}
                       onClick={() => void toggleGrokVoice(active)}
                     >
                       {voiceStatus === "idle" || voiceStatus === "error" ? (
