@@ -25,7 +25,7 @@ from urllib.request import Request, build_opener, urlopen
 
 from dot_characters import CHARACTERS
 from dot_matrix import ATTACHMENT_LIMIT, DOT_ROUTE, DotError, DotMatrix, NoRedirect
-from grok_nuncio import GrokError, INSTALLED, Nuncio, VOICE_TOOLS
+from grok_nuncio import GrokError, INSTALLED, Nuncio, VOICE_TOOLS, cached_entry
 from messages_mac import MacMessages, MessagesError
 from slack_direct import MANIFEST as SLACK_MANIFEST, TIMESTAMP as SLACK_TIMESTAMP, SlackDirect, SlackError
 
@@ -89,27 +89,86 @@ def message(text, identifier, outgoing, timestamp):
     return {'text': text, 'id': identifier, 'self': outgoing, 'timestamp': timestamp}
 
 
-def grok_messages(entries):
+AUTOMATION_ACTIONS = {'created': 'Created', 'updated': 'Updated', 'deleted': 'Deleted',
+                      'disabled': 'Paused', 'enabled': 'Resumed'}
+
+
+def grok_event(row):
+    """Describe a transcript row that is not a chat message, or return None."""
+    raw = row.get('raw') or {}
+    message = row.get('message') or {}
+    reply = row.get('reply') or {}
+    if reply.get('type') == 'attachment':
+        return reply['fileName'], {'type': 'file', 'name': reply['fileName']}
+    if row['kind'] == 'card' and 'widget' in message:
+        widget = message['widget']
+        return widget['prompt'], {'type': 'choice', 'prompt': widget['prompt'],
+                                  'options': [option['label'] for option in widget['options']]}
+    if row['kind'] == 'card' and 'approval' in message:
+        approval = message['approval']
+        return approval['cardDescription'], {'type': 'approval', 'title': approval['cardDescription'],
+                                             'target': approval['cardTarget'], 'status': approval['status']}
+    if raw.get('kind') == 'voice-call':
+        return 'Voice call', {'type': 'call', 'durationMs': raw['call']['durationMs'],
+                              'ending': raw['call']['ending'], 'turns': raw['conversation']['turns']}
+    if raw.get('kind') == 'event':
+        action = AUTOMATION_ACTIONS.get(raw['event']['action'], 'Changed')
+        name = raw['event']['automationName']
+        return f'{action} automation {name}', {'type': 'automation', 'action': action, 'name': name}
+    if raw.get('kind') == 'notice':
+        return raw['text'], {'type': 'notice'}
+    return None
+
+
+def grok_messages(entries, route=None):
+    rows = [row for row in map(cached_entry, entries) if row]
+    files = {}
+    for row in rows:
+        raw = row.get('raw') or {}
+        if raw.get('kind') == 'user-attachment':
+            files.setdefault(raw.get('clientNonce') or row['entryId'], []).append(raw['file_name'])
+    claimed = {row.get('clientNonce') for row in rows if row['kind'] == 'user-message'}
     output = []
-    for entry in entries:
-        kind = entry['kind']
-        raw_time = entry.get('timestampMs')
+    for row in rows:
+        kind = row['kind']
+        raw_time = row.get('timestampMs')
         timestamp = datetime.fromtimestamp(raw_time / 1000, timezone.utc).isoformat() if raw_time is not None else None
-        outgoing = kind == 'user-message' and not entry.get('fromAgent')
-        text = entry.get('content') if kind in {'user-message', 'assistant-message'} else (entry.get('reply') or {}).get('content')
-        if kind == 'card' and entry.get('open'):
+        raw = row.get('raw') or {}
+        if raw.get('kind') == 'user-attachment':
+            key = raw.get('clientNonce') or row['entryId']
+            if key in claimed or files.get(key, [None])[0] != raw['file_name']:
+                continue  # Shown on its message, or with the first file of its batch.
+            names = files[key]
+            output.append({**message(names[0], row['entryId'], True, timestamp),
+                           'attachment': True, 'attachmentName': names[0], 'attachmentNames': names})
+            continue
+        outgoing = kind == 'user-message' and not row.get('fromAgent')
+        text = row.get('content') if kind in {'user-message', 'assistant-message'} else (row.get('reply') or {}).get('content')
+        if kind == 'card' and row.get('open'):
             text = 'Grok has a question or approval waiting in its app.'
-        if isinstance(text, str) and text.strip():
-            item = message(text, entry['entryId'], outgoing, timestamp)
-            if outgoing:
-                display_text = NUNCIO_HEADER.sub('', text, count=1)
-                if display_text and display_text != text:
-                    item['displayText'] = display_text
-                if entry.get('clientNonce'):
-                    item['clientNonce'] = entry['clientNonce']
-                if entry.get('attachmentName'):
-                    item.update(attachment=True, attachmentName=entry['attachmentName'])
-            output.append(item)
+        event = None if text else grok_event(row)
+        if event:
+            text, event = event
+        if not (isinstance(text, str) and text.strip()):
+            continue
+        item = message(text, row['entryId'], outgoing, timestamp)
+        if event:
+            item['event'] = event
+        for key, field in (('fromAgent', 'from'), ('toAgent', 'to')):
+            if row.get(key):
+                agent = row[key]
+                item[field] = {'id': route(agent['id']) if route else agent['id'], 'name': agent['name']}
+        if outgoing:
+            display_text = NUNCIO_HEADER.sub('', text, count=1)
+            if display_text and display_text != text:
+                item['displayText'] = display_text
+            if row.get('clientNonce'):
+                item['clientNonce'] = row['clientNonce']
+            names = list(dict.fromkeys(
+                ([row['attachmentName']] if row.get('attachmentName') else []) + files.get(row.get('clientNonce'), [])))
+            if names:
+                item.update(attachment=True, attachmentName=names[0], attachmentNames=names)
+        output.append(item)
     return output
 
 
@@ -477,7 +536,8 @@ try {
                 raise DotError('Could not refresh the Dot conversation.') from error
         if agent == 'grok' or GROK_ROUTE.fullmatch(agent):
             entries = self.nuncio.live_entries(agent) if self.nuncio else None
-            return grok_messages(self.grok('tail', '-n', '50', route=agent)['entries'] if entries is None else entries)
+            return grok_messages(self.grok('tail', '-n', '50', route=agent)['entries'] if entries is None else entries,
+                                 self.nuncio.route if self.nuncio else None)
         token, path = self.get_beeper_chat(agent)
         items = beeper(path, token=token)['items']
         return sorted((message(item['text'], item['id'], item.get('isSender', False), item.get('timestamp'))
@@ -734,7 +794,7 @@ class Handler(BaseHTTPRequestHandler):
                 for bot in state.get('bots', {}).values():
                     entries = bot.pop('entries', None)
                     if entries is not None:
-                        bot['messages'] = grok_messages(entries)
+                        bot['messages'] = grok_messages(entries, self.inbox.nuncio.route)
                 self.json(state)
                 return
             if self.command == 'POST' and url.path == '/api/grok/voice/session' and self.inbox.nuncio:

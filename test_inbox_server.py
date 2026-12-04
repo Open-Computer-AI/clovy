@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
+from grok_nuncio import cached_entry
 from inbox_server import Handler, Inbox, InboxError, grok_messages
 from dot_matrix import BOT, OWNER, DotConversation, DotError, DotMatrix, message_from_event
 from grok_nuncio import GrokError, Nuncio
@@ -215,6 +216,57 @@ class InboxTests(unittest.TestCase):
         bubble, = grok_messages([{'kind': 'user-message', 'entryId': 'plain', 'content': ordinary}])
         self.assertEqual(bubble['text'], ordinary)
         self.assertNotIn('displayText', bubble)
+
+    def test_grok_shows_calls_events_cards_files_and_bot_links_without_private_data(self):
+        def entry(seq, kind, **fields):
+            return {'seq': str(seq), 'entryId': f'e{seq}', 'kind': kind, 'timestampMs': 1796355782760, **fields}
+
+        raw = [
+            entry(1, 'assistant-message', content='Rule for you', toAgent={'id': 'research', 'name': 'Research Bot'}),
+            entry(2, 'user-message', content='New lead', clientNonce='n2', fromAgent={'id': 'main', 'name': 'Outreach'}),
+            entry(3, 'unknown', raw={'kind': 'event', 'event': {
+                'type': 'automation-changed', 'action': 'disabled', 'automationId': 'x', 'automationName': 'Daily batch'}}),
+            entry(4, 'card', cardType='widget', open=False, message={'type': 'widget', 'widget': {
+                'prompt': 'Which first?', 'options': [{'label': 'Reply watch', 'value': 'secret value'}]}}),
+            entry(5, 'card', cardType='auto-review-approval', open=False, message={'approval': {
+                'cardDescription': 'Send a DM', 'cardTarget': 'Run a script', 'status': 'approved',
+                'command': 'PRIVATE SCRIPT', 'fullRequest': 'PRIVATE REQUEST'}}),
+            entry(6, 'unknown', raw={'kind': 'notice', 'text': 'A task was stopped.'}),
+            entry(7, 'reply', reply={'type': 'attachment', 'url': 'file:///private', 'fileName': 'brief.md'}),
+            entry(8, 'user-message', content='What is this?', clientNonce='n8'),
+            entry(9, 'unknown', raw={'kind': 'user-attachment', 'file_name': 'photo.jpg', 'clientNonce': 'n8',
+                                     'file_path': '/private/photo.jpg', 'author': {'name': 'Private'}}),
+            entry(10, 'unknown', raw={'kind': 'user-attachment', 'file_name': 'alone.txt', 'clientNonce': 'n10'}),
+            entry(11, 'unknown', raw={'kind': 'voice-call', 'call': {'durationMs': 99890, 'ending': 'hung-up',
+                                                                     'description': 'PRIVATE'},
+                                      'conversation': {'turns': [{'speaker': 'user', 'text': 'Hello', 'atMs': 1},
+                                                                 {'speaker': 'tool', 'text': 'PRIVATE'}]}}),
+            entry(12, 'unknown', raw={'kind': 'feedback', 'text': 'PRIVATE'}),
+            entry(13, 'card', cardType='connector', open=False, message={'connector': 'PRIVATE'}),
+        ]
+        cached = [row for row in map(cached_entry, raw) if row]
+        self.assertEqual(cached, [row for row in map(cached_entry, cached) if row])
+        self.assertNotIn('PRIVATE', json.dumps(cached))
+        self.assertNotIn('secret value', json.dumps(cached))
+        self.assertNotIn('/private', json.dumps(cached))
+
+        items = {item['id']: item for item in grok_messages(cached, lambda agent: f'grok-{agent}')}
+        self.assertEqual(list(items), ['e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7', 'e8', 'e10', 'e11'])
+        self.assertEqual(items['e1']['to'], {'id': 'grok-research', 'name': 'Research Bot'})
+        self.assertEqual(items['e2']['from'], {'id': 'grok-main', 'name': 'Outreach'})
+        self.assertFalse(items['e2']['self'])
+        self.assertEqual(items['e3']['event'], {'type': 'automation', 'action': 'Paused', 'name': 'Daily batch'})
+        self.assertEqual(items['e4']['event'], {'type': 'choice', 'prompt': 'Which first?', 'options': ['Reply watch']})
+        self.assertEqual(items['e5']['event'], {'type': 'approval', 'title': 'Send a DM',
+                                                'target': 'Run a script', 'status': 'approved'})
+        self.assertEqual(items['e6'], {**items['e6'], 'text': 'A task was stopped.', 'event': {'type': 'notice'}})
+        self.assertEqual(items['e7']['event'], {'type': 'file', 'name': 'brief.md'})
+        self.assertEqual(items['e8']['attachmentNames'], ['photo.jpg'])
+        self.assertTrue(items['e10']['self'])
+        self.assertEqual(items['e10']['attachmentNames'], ['alone.txt'])
+        self.assertEqual(items['e11']['event'], {'type': 'call', 'durationMs': 99890, 'ending': 'hung-up',
+                                                 'turns': [{'speaker': 'user', 'text': 'Hello'}]})
+        self.assertTrue(all(not item['self'] for key, item in items.items() if 'event' in item))
 
     def test_invalid_oauth_state_never_exchanges_a_code(self):
         with patch('inbox_server.beeper') as request:

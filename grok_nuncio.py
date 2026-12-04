@@ -20,20 +20,90 @@ PROFILE_EDITOR = Path(__file__).with_name('grok_profile.mjs')
 VOICE_BRIDGE = Path(__file__).with_name('grok_voice.mjs')
 VOICE_TOOLS = frozenset({'search_conversations'})
 CACHE = SUPPORT / 'grok' / 'history-cache.json'
+# Version 2 keeps calls, automation changes, notices, closed cards, files and bot links.
+CACHE_VERSION = 2
+
+
+def clean_text(value, limit):
+    return value.strip()[:limit] if isinstance(value, str) else ''
+
+
+def agent_ref(value):
+    if isinstance(value, dict) and clean_text(value.get('id'), 100) and clean_text(value.get('name'), 100):
+        return {'id': clean_text(value['id'], 100), 'name': clean_text(value['name'], 100)}
+    return None
+
+
+def cached_raw(raw):
+    """Keep only the shown fields of the rows grokbot-core leaves unparsed."""
+    if not isinstance(raw, dict):
+        return None
+    kind = raw.get('kind')
+    if kind == 'voice-call' and isinstance(raw.get('call'), dict):
+        duration = raw['call'].get('durationMs')
+        conversation = raw.get('conversation') if isinstance(raw.get('conversation'), dict) else {}
+        turns = [{'speaker': turn['speaker'], 'text': clean_text(turn.get('text'), 2000)}
+                 for turn in conversation.get('turns') or []
+                 if isinstance(turn, dict) and turn.get('speaker') in {'user', 'assistant'}
+                 and clean_text(turn.get('text'), 2000)]
+        return {'kind': kind, 'call': {
+            'durationMs': duration if isinstance(duration, (int, float)) and duration >= 0 else 0,
+            'ending': clean_text(raw['call'].get('ending'), 40),
+        }, 'conversation': {'turns': turns[:80]}}
+    event = raw.get('event') if kind == 'event' else None
+    if isinstance(event, dict) and event.get('type') == 'automation-changed' and clean_text(
+            event.get('automationName'), 200):
+        return {'kind': kind, 'event': {'type': 'automation-changed', 'action': clean_text(event.get('action'), 40),
+                                        'automationName': clean_text(event['automationName'], 200)}}
+    if kind == 'notice' and clean_text(raw.get('text'), 2000):
+        return {'kind': kind, 'text': clean_text(raw['text'], 2000)}
+    if kind == 'user-attachment' and clean_text(raw.get('file_name'), 255):
+        return {'kind': kind, 'file_name': clean_text(raw['file_name'], 255),
+                **({'clientNonce': raw['clientNonce']} if clean_text(raw.get('clientNonce'), 200) else {})}
+    return None
+
+
+def cached_card(card_type, message):
+    """Keep the question or approval a closed card showed, never its script or request."""
+    message = message if isinstance(message, dict) else {}
+    widget = message.get('widget')
+    if card_type == 'widget' and isinstance(widget, dict) and clean_text(widget.get('prompt'), 1000):
+        options = [clean_text(option.get('label'), 200) for option in widget.get('options') or []
+                   if isinstance(option, dict)]
+        return {'type': card_type, 'widget': {'prompt': clean_text(widget['prompt'], 1000),
+                                              'options': [{'label': label} for label in options if label][:12]}}
+    approval = message.get('approval')
+    if card_type == 'auto-review-approval' and isinstance(approval, dict):
+        title = clean_text(approval.get('cardDescription'), 300) or clean_text(approval.get('summary'), 300)
+        if title:
+            return {'type': card_type, 'approval': {'cardDescription': title,
+                                                    'cardTarget': clean_text(approval.get('cardTarget'), 300),
+                                                    'status': clean_text(approval.get('status'), 40)}}
+    return None
 
 
 def cached_entry(entry, attachment_name=None):
+    """Reduce a transcript row to what Clovy shows. Applying it twice changes nothing."""
     kind = entry['kind']
     row = {key: entry[key] for key in ('seq', 'entryId', 'kind', 'timestampMs') if key in entry}
+    attachment_name = attachment_name or entry.get('attachmentName')
     if kind in {'user-message', 'assistant-message'} and entry.get('content', '').strip():
-        return {**row, 'content': entry['content'], 'fromAgent': bool(entry.get('fromAgent')),
+        agents = {key: agent_ref(entry.get(key)) for key in ('fromAgent', 'toAgent')}
+        return {**row, 'content': entry['content'], **{key: value for key, value in agents.items() if value},
                 **({'clientNonce': entry['clientNonce']} if entry.get('clientNonce') else {}),
                 **({'attachmentName': attachment_name} if attachment_name else {})}
-    if kind == 'reply' and entry.get('reply', {}).get('content', '').strip():
-        return {**row, 'reply': {'content': entry['reply']['content']}}
+    reply = entry.get('reply') if isinstance(entry.get('reply'), dict) else {}
+    if kind == 'reply' and reply.get('content', '').strip():
+        return {**row, 'reply': {'content': reply['content']}}
+    if kind == 'reply' and reply.get('type') == 'attachment' and clean_text(reply.get('fileName'), 255):
+        return {**row, 'reply': {'type': 'attachment', 'fileName': clean_text(reply['fileName'], 255)}}
     if kind == 'card' and entry.get('open'):
         return {**row, 'open': True}
-    return None
+    card = cached_card(entry.get('cardType'), entry.get('message')) if kind == 'card' else None
+    if card:
+        return {**row, 'cardType': card['type'], 'message': card}
+    raw = cached_raw(entry.get('raw')) if kind == 'unknown' else None
+    return {**row, 'raw': raw} if raw else None
 
 
 class GrokError(Exception):
@@ -66,7 +136,7 @@ class Nuncio:
     def restore_transcripts(self, bots):
         try:
             saved = json.loads(self.cache_path.read_text())
-            if saved['version'] != 1:
+            if saved['version'] != CACHE_VERSION:
                 return
             for agent, transcript in saved['transcripts'].items():
                 if agent in bots and agent not in self.transcripts:
@@ -97,7 +167,7 @@ class Nuncio:
             self.transcripts[agent] = transcript
             try:
                 self.cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                write_private(self.cache_path, {'version': 1, 'transcripts': {
+                write_private(self.cache_path, {'version': CACHE_VERSION, 'transcripts': {
                     bot: {'cursor': saved['cursor'], 'entries': self.ordered_entries(saved)}
                     for bot, saved in self.transcripts.items()
                 }}, compact=True)
