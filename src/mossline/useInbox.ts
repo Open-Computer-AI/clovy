@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   type AgentId,
+  type CardAction,
   agentIds,
   agents,
   type Connections,
@@ -60,6 +61,8 @@ function removeConfirmed(outbox: Outbox, id: AgentId, messages: Message[]): Outb
   });
   return remaining.length === outgoing.length ? outbox : { ...outbox, [id]: remaining };
 }
+
+type OlderGrok = { messages: Message[]; loading: boolean; exhausted: boolean; error?: string };
 
 export async function inboxRequest<T>(
   path: string,
@@ -604,9 +607,70 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
 
   function messages(id: AgentId): Entry[] {
     if (mode === "live" && id === activeDot) return dotMessages;
-    return mode === "sample" && isBuiltinAgent(id)
-      ? sample[id]
-      : (optimistic[id] ?? live[id]?.messages ?? emptyThread);
+    if (mode === "sample" && isBuiltinAgent(id)) return sample[id];
+    return withOlderGrok(id, optimistic[id] ?? live[id]?.messages ?? emptyThread);
+  }
+
+  // Older Grok pages sit in front of the live window. The merged list is kept
+  // per bot so the thread sees a new array only when something changed.
+  const [grokOlder, setGrokOlder] = useState<Partial<Record<AgentId, OlderGrok>>>({});
+  const grokOlderRef = useRef(grokOlder);
+  grokOlderRef.current = grokOlder;
+  const merged = useRef(new Map<AgentId, { older: Message[]; base: Entry[]; entries: Entry[] }>());
+  function withOlderGrok(id: AgentId, base: Entry[]): Entry[] {
+    const older = mode === "live" && isGrok(id) ? grokOlder[id]?.messages : undefined;
+    if (!older?.length) return base;
+    const hit = merged.current.get(id);
+    if (hit?.older === older && hit.base === base) return hit.entries;
+    const shown = new Set(base.map((entry) => entry.id));
+    const entries = [...older.filter((message) => !shown.has(message.id)), ...base];
+    merged.current.set(id, { older, base, entries });
+    return entries;
+  }
+
+  async function loadOlderGrok(id: AgentId) {
+    const current = grokOlderRef.current[id];
+    if (current?.loading || current?.exhausted) return;
+    const oldest = [...(current?.messages ?? []), ...(live[id]?.messages ?? [])].find(
+      (message) => message.seq,
+    )?.seq;
+    const update = (next: Partial<OlderGrok>) =>
+      setGrokOlder((all) => ({
+        ...all,
+        [id]: { messages: [], loading: false, exhausted: false, ...all[id], ...next },
+      }));
+    if (!oldest) {
+      update({ exhausted: true });
+      return;
+    }
+    update({ loading: true, error: undefined });
+    try {
+      const page = await inboxRequest<{ messages: Message[]; more: boolean }>(
+        `/api/${id}/history?before=${encodeURIComponent(oldest)}`,
+      );
+      setGrokOlder((all) => ({
+        ...all,
+        [id]: {
+          messages: [...page.messages, ...(all[id]?.messages ?? [])],
+          loading: false,
+          exhausted: !page.more || !page.messages.length,
+        },
+      }));
+    } catch (error) {
+      update({
+        loading: false,
+        error: error instanceof Error ? error.message : "Older messages did not load.",
+      });
+    }
+  }
+
+  async function answerGrokCard(id: AgentId, entryId: string, action: CardAction, value?: string) {
+    await inboxRequest(`/api/${id}/card`, { entryId, action, ...(value ? { value } : {}) });
+    refreshThread.current(id);
+  }
+
+  async function openGrokFile(id: AgentId, entryId: string) {
+    return inboxRequest<{ name: string; opened: boolean }>(`/api/${id}/file`, { entryId });
   }
 
   async function send(id: AgentId, text: string, file?: File) {
@@ -739,6 +803,19 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
           load: loadOlderDot,
         }
       : undefined,
+    olderGrok: (id: AgentId) => {
+      if (mode !== "live" || !isGrok(id) || !connections[id]?.ready || !live[id]?.messages) return;
+      const state = grokOlder[id];
+      return {
+        loading: Boolean(state?.loading),
+        error: state?.error,
+        exhausted: Boolean(state?.exhausted),
+        count: state?.messages.length ?? 0,
+        load: () => loadOlderGrok(id),
+      };
+    },
+    answerGrokCard,
+    openGrokFile,
     checking,
     send,
     recheck: () => refreshConnections.current(true),

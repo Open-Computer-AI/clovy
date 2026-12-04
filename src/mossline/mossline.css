@@ -1305,6 +1305,41 @@ body {
   border-radius: var(--r-pill);
   box-shadow: 0 0 0 2px var(--background);
 }
-.mossline-transcript-file {
+span.mossline-transcript-file {
   cursor: default;
+}
+
+/* A choice picked on a multi-select Grok question: Clovy's pressed fill, a
+ * hairline to tell it from hover, and a check in place of its number. */
+.mossline-ask .agent-clarify-choices button[aria-pressed="true"] {
+  background: var(--muted);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.mossline-ask .agent-clarify-choices button[aria-pressed="true"] span {
+  color: var(--primary);
+}
+.mossline-ask-error {
+  margin: var(--sp-2) 0 0;
+  color: var(--destructive);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+}
+.mossline-file-error {
+  margin: calc(var(--sp-1) * -1) 0 var(--sp-2);
+  text-align: right;
+}
+/* A stepped Grok question: its title on the left, the step count on the right. */
+.mossline-ask-title {
+  justify-content: space-between;
+  align-items: baseline;
+}
+.mossline-ask-progress {
+  flex: 0 0 auto;
+  color: var(--muted-foreground);
+  font-size: var(--fs-sm);
+  font-weight: 400;
+}
+/* Back sits at the start of the row, apart from Skip and Next. */
+.mossline-ask .agent-clarify-form .mossline-ask-back {
+  margin-right: auto;
 }

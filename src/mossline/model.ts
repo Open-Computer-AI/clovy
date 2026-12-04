@@ -71,6 +71,10 @@ export type Message = {
   attachmentName?: string;
   /** Every file on the message, when Grok reports more than one. */
   attachmentNames?: string[];
+  /** Grok's ID for each of those files, in order, so Clovy can open them. */
+  attachmentIds?: string[];
+  /** Where the row sits in Grok's conversation, for loading what came before it. */
+  seq?: string;
   /** Another bot that wrote this message, or that Grok wrote it to. */
   from?: BotLink;
   to?: BotLink;
@@ -89,14 +93,32 @@ export type TranscriptEvent =
   | { type: "notice" }
   | { type: "approval"; title: string; target?: string; status?: string }
   | { type: "choice"; prompt: string; options: string[] }
-  | { type: "file"; name: string };
+  | { type: "file"; name: string }
+  | ({ type: "ask" } & GrokAsk);
+/** A card that is still waiting for you. Clovy answers questions and approvals; the rest wait in Grok's app. */
+/** One question of a Grok question card. */
+export type GrokQuestion = {
+  prompt: string;
+  options: { label: string; value: string }[];
+  multiSelect: boolean;
+  allowCustom: boolean;
+};
+export type GrokAsk =
+  | ({ ask: "question"; steps?: GrokQuestion[] } & GrokQuestion)
+  | { ask: "approval"; title: string; target?: string }
+  | { ask: "owner"; text: string };
+export type CardAction = "answer" | "dismiss" | "approve" | "always" | "deny";
 /**
- * True for what the bot said back: its messages and the files it sends.
+ * True for what the bot said back: its messages, the files it sends, and the
+ * questions it waits on.
  * Calls, notices and other transcript rows never mark a chat unread or end
  * the wait for a reply.
  */
 export function isReply(message: Message) {
-  return !message.self && (!message.event || message.event.type === "file");
+  return (
+    !message.self &&
+    (!message.event || message.event.type === "file" || message.event.type === "ask")
+  );
 }
 export type Entry =
   | Message

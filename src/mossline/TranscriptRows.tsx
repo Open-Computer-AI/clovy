@@ -5,10 +5,21 @@ import { IconLightning } from "central-icons/IconLightning";
 import { IconListBullets } from "central-icons/IconListBullets";
 import { IconShieldCheck } from "central-icons/IconShieldCheck";
 import { IconShieldCrossed } from "central-icons/IconShieldCrossed";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
+import { ResolvedActionRow } from "../components/agent/chat-turns/ActionCardPrimitives";
+import { ApprovalPart } from "../components/agent/chat-turns/AgentActionCards";
 import { FileTypeIcon } from "../components/agent/FileTypeIcon";
 import { MarkdownContent } from "../components/agent/MarkdownContent";
-import type { AgentId, BotLink, Entry, Message, TranscriptEvent } from "./model";
+import type { AgentApprovalChoice, AgentChatPart } from "../lib/agent-chat-runtime";
+import type {
+  AgentId,
+  BotLink,
+  CardAction,
+  Entry,
+  GrokAsk,
+  Message,
+  TranscriptEvent,
+} from "./model";
 
 /*
  * Grok's transcript holds more than chat bubbles: calls, automation changes,
@@ -18,6 +29,15 @@ import type { AgentId, BotLink, Entry, Message, TranscriptEvent } from "./model"
  */
 
 type Glyph = typeof IconCall;
+
+/** What Clovy may do with a live Grok bot's open cards and files. */
+export type GrokActions = {
+  answer: (entryId: string, action: CardAction, value?: string) => Promise<void>;
+  openFile: (entryId: string) => Promise<unknown>;
+};
+
+const failure = (error: unknown, fallback: string) =>
+  error instanceof Error && error.message ? error.message : fallback;
 
 export type TranscriptItem =
   | { kind: "entry"; entry: Entry }
@@ -166,25 +186,398 @@ function CallRow({
 
 const declined = new Set(["denied", "declined", "rejected", "blocked"]);
 
-/** A single transcript event as a meta row, or a file Grok sent as a file tile. */
-export function TranscriptEventRow({ message, name }: { message: Message; name: string }) {
+/** A file the bot posted: Clovy's attachment tile, which opens it when it can. */
+function BotFile({
+  entryId,
+  name,
+  open,
+}: {
+  entryId: string;
+  name: string;
+  open?: GrokActions["openFile"];
+}) {
+  const [opening, setOpening] = useState(false);
+  const [error, setError] = useState<string>();
+  const content = (
+    <>
+      <span className="agent-attachment-file-icon" aria-hidden="true">
+        <FileTypeIcon name={name} size={18} />
+      </span>
+      <span className="agent-user-attachment-name">{name}</span>
+    </>
+  );
+  return (
+    <article className="agent-assistant-turn mossline-transcript-row">
+      <div className="agent-assistant-turn-body">
+        <div className="agent-user-attachments">
+          {open ? (
+            <button
+              type="button"
+              className="agent-user-attachment mossline-transcript-file"
+              title={name}
+              aria-label={`Open ${name}`}
+              aria-busy={opening || undefined}
+              disabled={opening}
+              onClick={() => {
+                setOpening(true);
+                setError(undefined);
+                open(entryId)
+                  .catch((reason) => setError(failure(reason, `${name} did not open.`)))
+                  .finally(() => setOpening(false));
+              }}
+            >
+              {content}
+            </button>
+          ) : (
+            <span className="agent-user-attachment mossline-transcript-file" title={name}>
+              {content}
+            </span>
+          )}
+        </div>
+        {error && (
+          <p className="mossline-ask-error" role="alert">
+            {error}
+          </p>
+        )}
+      </div>
+    </article>
+  );
+}
+
+type Question = Extract<GrokAsk, { ask: "question" }>;
+type Picked = { values: string[]; labels: string[] } | null;
+
+/**
+ * Grok's question widget in Clovy's clarify card. A stepped widget walks its
+ * questions one at a time and sends every answer together; a plain question
+ * is the one-step case. A single choice moves on at once, a multi-select
+ * question toggles choices first.
+ */
+function QuestionCard({
+  ask,
+  name,
+  answer,
+}: {
+  ask: Question;
+  name: string;
+  answer: (action: CardAction, value?: string) => Promise<void>;
+}) {
+  const steps = ask.steps?.length ? ask.steps : [ask];
+  const stepped = steps.length > 1;
+  const [index, setIndex] = useState(0);
+  const [answers, setAnswers] = useState<Picked[]>([]);
+  const step = steps[index];
+  const [typing, setTyping] = useState(!step.options.length && step.allowCustom);
+  const [draft, setDraft] = useState("");
+  const [picked, setPicked] = useState<string[]>([]);
+  const [sending, setSending] = useState(false);
+  const [sent, setSent] = useState<Picked[]>();
+  const [error, setError] = useState<string>();
+  const last = index === steps.length - 1;
+
+  function go(to: number, all: Picked[]) {
+    const next = steps[to];
+    setIndex(to);
+    setPicked(all[to]?.values.filter((value) => next.options.some((o) => o.value === value)) ?? []);
+    setDraft("");
+    setTyping(!next.options.length && next.allowCustom);
+  }
+
+  function send(all: Picked[]) {
+    const lines = steps.flatMap((question, at) => {
+      const chosen = all[at];
+      if (!chosen) return [];
+      const value = chosen.values.join(", ");
+      return [stepped ? `${question.prompt}\n${value}` : value];
+    });
+    setSending(true);
+    setError(undefined);
+    answer(lines.length ? "answer" : "dismiss", lines.length ? lines.join("\n\n") : undefined)
+      .then(() => setSent(all))
+      .catch((reason) => setError(failure(reason, `${name} did not get your answer. Try again.`)))
+      .finally(() => setSending(false));
+  }
+
+  /** Keep this step's answer, then move on, or send them all after the last. */
+  function choose(chosen: Picked) {
+    const all = steps.map((_, at) => (at === index ? chosen : (answers[at] ?? null)));
+    setAnswers(all);
+    if (last) send(all);
+    else go(index + 1, all);
+  }
+
+  const option = (value: string) => step.options.find((candidate) => candidate.value === value);
+
+  if (sent) {
+    const answered = sent.some(Boolean);
+    return (
+      <ResolvedActionRow label={answered ? "Answered" : "Skipped"} detail={ask.prompt}>
+        {steps.map((question, at) => (
+          // A card's questions never reorder.
+          // biome-ignore lint/suspicious/noArrayIndexKey: see above.
+          <div key={at}>
+            <p>{question.prompt}</p>
+            {sent[at] ? (
+              <p className="agent-clarify-answer">{sent[at]?.labels.join(", ")}</p>
+            ) : stepped ? (
+              <p className="agent-clarify-answer">Skipped</p>
+            ) : null}
+          </div>
+        ))}
+      </ResolvedActionRow>
+    );
+  }
+
+  const footer = (submit: ReactNode) => (
+    <div>
+      {index > 0 ? (
+        <button
+          type="button"
+          className="btn btn-ghost mossline-ask-back"
+          disabled={sending}
+          onClick={() => go(index - 1, answers)}
+        >
+          Back
+        </button>
+      ) : null}
+      {typing && step.options.length ? (
+        <button
+          type="button"
+          className="btn btn-ghost"
+          disabled={sending}
+          onClick={() => {
+            setDraft("");
+            setTyping(false);
+          }}
+        >
+          Choices
+        </button>
+      ) : null}
+      <button
+        type="button"
+        className="btn btn-ghost"
+        disabled={sending}
+        onClick={() => choose(null)}
+      >
+        Skip
+      </button>
+      {submit}
+    </div>
+  );
+  const onward = sending ? "Sending" : last ? "Send" : "Next";
+
+  return (
+    <article className="agent-clarify-card mossline-ask" data-status="pending">
+      <div>
+        <div className="agent-tool-title mossline-ask-title">
+          <span>{stepped ? ask.prompt : `${name} asks`}</span>
+          {stepped ? (
+            <span className="mossline-ask-progress">{`${index + 1} of ${steps.length}`}</span>
+          ) : null}
+        </div>
+        <p className="agent-clarify-question">{step.prompt}</p>
+        {!typing && step.options.length ? (
+          <div className="agent-clarify-choices">
+            {step.options.map((choice, at) => {
+              const on = picked.includes(choice.value);
+              return (
+                <button
+                  type="button"
+                  key={choice.value}
+                  disabled={sending}
+                  aria-pressed={step.multiSelect ? on : undefined}
+                  onClick={() =>
+                    step.multiSelect
+                      ? setPicked((all) =>
+                          on
+                            ? all.filter((value) => value !== choice.value)
+                            : [...all, choice.value],
+                        )
+                      : choose({ values: [choice.value], labels: [choice.label] })
+                  }
+                >
+                  <span>{step.multiSelect && on ? "✓" : at + 1}</span>
+                  {choice.label}
+                </button>
+              );
+            })}
+            {step.allowCustom ? (
+              <button type="button" disabled={sending} onClick={() => setTyping(true)}>
+                <span>+</span>
+                Other
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {typing ? (
+          <form
+            className="agent-clarify-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const text = draft.trim();
+              if (text) choose({ values: [text], labels: [text] });
+            }}
+          >
+            <textarea
+              className="dialog-textarea agent-clarify-textarea"
+              value={draft}
+              disabled={sending}
+              rows={3}
+              placeholder="Type your answer"
+              onChange={(event) => setDraft(event.currentTarget.value)}
+            />
+            {footer(
+              <button
+                type="submit"
+                className="btn btn-secondary"
+                disabled={sending || !draft.trim()}
+              >
+                {onward}
+              </button>,
+            )}
+          </form>
+        ) : (
+          <div className="agent-clarify-form">
+            {footer(
+              step.multiSelect ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={sending || !picked.length}
+                  onClick={() => {
+                    const values = step.options
+                      .map((choice) => choice.value)
+                      .filter((value) => picked.includes(value));
+                    choose({
+                      values,
+                      labels: values.map((value) => option(value)?.label ?? value),
+                    });
+                  }}
+                >
+                  {onward}
+                </button>
+              ) : null,
+            )}
+          </div>
+        )}
+        {error && (
+          <p className="mossline-ask-error" role="alert">
+            {error}
+          </p>
+        )}
+      </div>
+    </article>
+  );
+}
+
+const verbs: Record<Exclude<AgentApprovalChoice, "session">, CardAction> = {
+  once: "approve",
+  always: "always",
+  deny: "deny",
+};
+
+/** Grok asking to run something: Clovy's own approval card. */
+function ApprovalCard({
+  ask,
+  id,
+  answer,
+}: {
+  ask: Extract<GrokAsk, { ask: "approval" }>;
+  id: string;
+  answer: (action: CardAction) => Promise<void>;
+}) {
+  const [submitting, setSubmitting] = useState<AgentApprovalChoice>();
+  const [choice, setChoice] = useState<AgentApprovalChoice>();
+  const [error, setError] = useState<string>();
+  const part: Extract<AgentChatPart, { type: "approval" }> = {
+    type: "approval",
+    id,
+    runId: id,
+    command: ask.target ?? "",
+    description: ask.title,
+    allowPermanent: true,
+    choice,
+    status: choice ? "resolved" : "pending",
+  };
+  return (
+    <>
+      <ApprovalPart
+        part={part}
+        submitting={submitting}
+        explain={false}
+        onApproval={(_, next) => {
+          if (next === "session") return;
+          setSubmitting(next);
+          setError(undefined);
+          answer(verbs[next])
+            .then(() => setChoice(next))
+            .catch((reason) => setError(failure(reason, "Grok did not take that. Try again.")))
+            .finally(() => setSubmitting(undefined));
+        }}
+      />
+      {error && (
+        <p className="mossline-ask-error" role="alert">
+          {error}
+        </p>
+      )}
+    </>
+  );
+}
+
+/** An open Grok card: answered here when Clovy can, pointed at Grok's app when it can't. */
+function AskCard({
+  message,
+  ask,
+  name,
+  actions,
+}: {
+  message: Message;
+  ask: GrokAsk;
+  name: string;
+  actions?: GrokActions;
+}) {
+  const answer = (action: CardAction, value?: string) =>
+    actions ? actions.answer(message.id, action, value) : Promise.resolve();
+  if (!actions || ask.ask === "owner")
+    return (
+      <Turn>
+        <MetaRow
+          icon={IconListBullets}
+          label={ask.ask === "owner" ? ask.text : ask.ask === "question" ? ask.prompt : ask.title}
+          detail={ask.ask === "owner" ? undefined : `Answer in ${name}`}
+          wrap
+        />
+      </Turn>
+    );
+  return (
+    <article className="agent-assistant-turn mossline-transcript-row">
+      <div className="agent-assistant-turn-body agent-assistant-turn-body-action-card">
+        {ask.ask === "question" ? (
+          <QuestionCard ask={ask} name={name} answer={answer} />
+        ) : (
+          <ApprovalCard ask={ask} id={message.id} answer={answer} />
+        )}
+      </div>
+    </article>
+  );
+}
+
+/** A single transcript event as a meta row, a live card, or a file Grok sent. */
+export function TranscriptEventRow({
+  message,
+  name,
+  actions,
+}: {
+  message: Message;
+  name: string;
+  actions?: GrokActions;
+}) {
   const event = message.event;
   if (!event) return null;
   if (event.type === "file")
-    return (
-      <article className="agent-assistant-turn mossline-transcript-row">
-        <div className="agent-assistant-turn-body">
-          <div className="agent-user-attachments">
-            <span className="agent-user-attachment mossline-transcript-file" title={event.name}>
-              <span className="agent-attachment-file-icon" aria-hidden="true">
-                <FileTypeIcon name={event.name} size={18} />
-              </span>
-              <span className="agent-user-attachment-name">{event.name}</span>
-            </span>
-          </div>
-        </div>
-      </article>
-    );
+    return <BotFile entryId={message.id} name={event.name} open={actions?.openFile} />;
+  if (event.type === "ask")
+    return <AskCard message={message} ask={event} name={name} actions={actions} />;
   return (
     <Turn>
       {event.type === "call" ? (

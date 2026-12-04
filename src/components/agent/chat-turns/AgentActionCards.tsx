@@ -338,6 +338,7 @@ export function ApprovalPart({
   onApproval,
   part,
   submitting,
+  explain = true,
 }: {
   onApproval: (
     part: Extract<AgentChatPart, { type: "approval" }>,
@@ -345,6 +346,8 @@ export function ApprovalPart({
   ) => void;
   part: Extract<AgentChatPart, { type: "approval" }>;
   submitting?: AgentApprovalChoice;
+  /** Offer "Explain first"; off where Clovy has no model to ask. */
+  explain?: boolean;
 }) {
   const disabled = Boolean(submitting) || part.status !== "pending";
   const activeChoice = part.choice ?? submitting;
@@ -461,19 +464,21 @@ export function ApprovalPart({
       >
         Deny
       </button>
-      <button
-        type="button"
-        className="btn btn-ghost agent-approval-explain"
-        aria-expanded={explainOpen}
-        // Only advertise the panel while it's actually in the DOM (the body
-        // renders only when the card is expanded and the explanation is open).
-        aria-controls={explainOpen ? explanationId : undefined}
-        disabled={disabled}
-        onClick={toggleExplain}
-      >
-        <IconLightBulbSimple size={14} aria-hidden />
-        {explainOpen ? "Hide explanation" : "Explain first"}
-      </button>
+      {explain ? (
+        <button
+          type="button"
+          className="btn btn-ghost agent-approval-explain"
+          aria-expanded={explainOpen}
+          // Only advertise the panel while it's actually in the DOM (the body
+          // renders only when the card is expanded and the explanation is open).
+          aria-controls={explainOpen ? explanationId : undefined}
+          disabled={disabled}
+          onClick={toggleExplain}
+        >
+          <IconLightBulbSimple size={14} aria-hidden />
+          {explainOpen ? "Hide explanation" : "Explain first"}
+        </button>
+      ) : null}
     </div>
   );
 

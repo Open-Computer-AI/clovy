@@ -86,6 +86,7 @@ import {
   groupTranscript,
   itemMessages,
   TranscriptEventRow,
+  type GrokActions,
 } from "./TranscriptRows";
 import { useInbox } from "./useInbox";
 import { useSlackInbox } from "./useSlackInbox";
@@ -413,11 +414,14 @@ function Thread({
   syncError,
   retry,
   bots,
+  actions,
 }: {
   id: AgentId;
   name: string;
   entries: Entry[];
   bots?: Partial<Record<AgentId, GrokPresentation>>;
+  /** A live Grok bot's cards and files, when Clovy may act on them. */
+  actions?: GrokActions;
   pending?: Pending;
   animate: boolean;
   connection?: Connection;
@@ -438,6 +442,7 @@ function Thread({
   const fade = useScrollFade(scroll);
   const [unseen, setUnseen] = useState(false);
   const items = useMemo(() => groupTranscript(entries), [entries]);
+  const [fileError, setFileError] = useState<{ id: string; text: string }>();
   const botAvatar = useCallback((bot: AgentId) => <Avatar id={bot} grok={bots?.[bot]} />, [bots]);
   const follow = useRef(true);
   follow.current = !fade.bottom;
@@ -540,7 +545,7 @@ function Thread({
                     </details>
                   );
                 if ("event" in entry && entry.event)
-                  return <TranscriptEventRow message={entry} name={name} />;
+                  return <TranscriptEventRow message={entry} name={name} actions={actions} />;
                 const turn = toConversationTurn(entry, id);
                 const nextItem = items[index + 1];
                 const next = nextItem?.kind === "entry" ? nextItem.entry : undefined;
@@ -550,21 +555,48 @@ function Thread({
                   next.self &&
                   !next.event &&
                   (!day || !next.timestamp || day === clovyHomeDayKey(next.timestamp));
+                const fileIds = actions && "text" in entry ? entry.attachmentIds : undefined;
                 return (
-                  <AgentChatTurnRow
-                    turn={turn}
-                    homeUserRunEnd={turn.role === "user" && !continuesUserRun}
-                    approvalSubmitting={noSubmission}
-                    clarifySubmitting={noSubmission}
-                    sudoSubmitting={noSubmission}
-                    secretSubmitting={noSubmission}
-                    thinkingOpen={() => false}
-                    onThinkingOpenChange={() => {}}
-                    onApproval={() => {}}
-                    onClarify={() => {}}
-                    onSudo={() => {}}
-                    onSecret={() => {}}
-                  />
+                  <>
+                    <AgentChatTurnRow
+                      turn={turn}
+                      homeUserRunEnd={turn.role === "user" && !continuesUserRun}
+                      approvalSubmitting={noSubmission}
+                      clarifySubmitting={noSubmission}
+                      sudoSubmitting={noSubmission}
+                      secretSubmitting={noSubmission}
+                      thinkingOpen={() => false}
+                      onThinkingOpenChange={() => {}}
+                      onApproval={() => {}}
+                      onClarify={() => {}}
+                      onSudo={() => {}}
+                      onSecret={() => {}}
+                      onOpenArtifact={
+                        fileIds
+                          ? (artifact) => {
+                              // Each file tile's path is "<message id>:<index>".
+                              const fileId = fileIds[Number(artifact.path.split(":").at(-1))];
+                              if (!fileId) return;
+                              setFileError(undefined);
+                              actions?.openFile(fileId).catch((error) =>
+                                setFileError({
+                                  id: entry.id,
+                                  text:
+                                    error instanceof Error && error.message
+                                      ? error.message
+                                      : `${artifact.name} did not open.`,
+                                }),
+                              );
+                            }
+                          : undefined
+                      }
+                    />
+                    {fileError?.id === entry.id && (
+                      <p className="mossline-ask-error mossline-file-error" role="alert">
+                        {fileError.text}
+                      </p>
+                    )}
+                  </>
                 );
               })();
               return (
@@ -1270,10 +1302,19 @@ export function Mossline() {
                 grok={grok[view]}
                 connect={() => connect(view)}
                 phase={phase}
-                olderDot={isDot(view) ? inbox.olderDot : undefined}
+                olderDot={isDot(view) ? inbox.olderDot : inbox.olderGrok(view)}
                 syncError={syncError}
                 retry={inbox.recheck}
                 bots={grok}
+                actions={
+                  usingLive && isGrok(view)
+                    ? {
+                        answer: (entryId, action, value) =>
+                          inbox.answerGrokCard(view, entryId, action, value),
+                        openFile: (entryId) => inbox.openGrokFile(view, entryId),
+                      }
+                    : undefined
+                }
               />
               <Composer
                 key={draftKey}
