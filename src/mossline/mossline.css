@@ -194,6 +194,35 @@ body {
 .mossline-nav-status {
   margin-inline-start: auto;
 }
+/* How many replies are waiting, in the unread colour the dot used. The text
+   takes the sidebar's own colour, so it reads in both themes. */
+.mossline-unread {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding-inline: 5px;
+  overflow: hidden;
+  border-radius: var(--r-pill);
+  background: var(--warm-strong);
+  color: var(--sidebar);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+/* A new reply rolls the number up, like a counter ticking over. */
+@media (prefers-reduced-motion: no-preference) {
+  .mossline-unread > span {
+    animation: mossline-count-tick 280ms var(--ease-spring);
+  }
+}
+@keyframes mossline-count-tick {
+  from {
+    opacity: 0;
+    transform: translateY(70%);
+  }
+}
 .mossline-sidebar-bottom {
   margin-top: auto;
   border-top: 1px solid var(--sidebar-border);

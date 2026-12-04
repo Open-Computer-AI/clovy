@@ -7,6 +7,7 @@ import {
   responses,
   sampleThreads,
   sidebarLayout,
+  unreadCount,
   waitMotion,
 } from "../mossline/model";
 
@@ -771,10 +772,14 @@ describe("Mossline", () => {
     expect(screen.getByRole("button", { name })).not.toHaveAccessibleDescription();
     messages.push({ id: "three", text: "New iMessage reply", self: false });
     await act(async () => vi.advanceTimersByTime(5000));
-    expect(screen.getByRole("button", { name })).toHaveAccessibleDescription("New reply");
+    expect(screen.getByRole("button", { name })).toHaveAccessibleDescription("1 new reply");
+    // The sidebar counts every reply that came in since you last looked.
+    messages.push({ id: "three-b", text: "And another", self: false });
+    await act(async () => vi.advanceTimersByTime(5000));
+    expect(screen.getByRole("button", { name })).toHaveAccessibleDescription("2 new replies");
     app.unmount();
     await act(async () => render(createElement(Mossline)));
-    expect(screen.getByRole("button", { name })).toHaveAccessibleDescription("New reply");
+    expect(screen.getByRole("button", { name })).toHaveAccessibleDescription("2 new replies");
     await act(async () => fireEvent.click(screen.getByRole("button", { name })));
     expect(screen.getByRole("button", { name })).not.toHaveAccessibleDescription();
     expect(screen.getByText("New iMessage reply")).toBeVisible();
@@ -848,13 +853,13 @@ describe("Mossline", () => {
       pushDot(Response.json({ cursor: "next", changed: [otherDot], typing: {} }));
       pushGrok(Response.json({ revision: 2, bots: { [worker]: { messages: grok } } }));
     });
-    expect(dotButton).toHaveAccessibleDescription("New reply");
-    expect(grokButton).toHaveAccessibleDescription("New reply");
+    expect(dotButton).toHaveAccessibleDescription("1 new reply");
+    expect(grokButton).toHaveAccessibleDescription("1 new reply");
     expect(screen.getByRole("button", { name: "Dot" })).not.toHaveAccessibleDescription();
     expect(screen.getByRole("button", { name: "Grok Bot" })).not.toHaveAccessibleDescription();
     await act(async () => fireEvent.click(dotButton));
     expect(dotButton).not.toHaveAccessibleDescription();
-    expect(grokButton).toHaveAccessibleDescription("New reply");
+    expect(grokButton).toHaveAccessibleDescription("1 new reply");
   });
 
   it("starts every newly connected history without waiting for Grok or opening the chat", async () => {
@@ -993,6 +998,20 @@ describe("Mossline", () => {
       { kind: "family", family: "dot", ids: ["dot", "dot-2"] },
       { kind: "family", family: "grok", ids: ["grok-a", "grok-b", "grok-c"] },
     ]);
+  });
+
+  it("counts the replies that came in after the last one you saw", () => {
+    const thread = [
+      { id: "a", self: false, text: "Seen", timestamp: "2026-12-04T10:00:00Z" },
+      { id: "me", self: true, text: "Mine", timestamp: "2026-12-04T10:01:00Z" },
+      { id: "b", self: false, text: "New", timestamp: "2026-12-04T10:02:00Z" },
+      { id: "c", self: false, text: "Newer", timestamp: "2026-12-04T10:03:00Z" },
+    ];
+    expect(unreadCount(thread, { id: "a" })).toBe(2);
+    expect(unreadCount(thread, { id: "c" })).toBe(0);
+    expect(unreadCount(thread)).toBe(0);
+    // The last one you saw has scrolled out of the window: count what is newer.
+    expect(unreadCount(thread, { id: "gone", timestamp: "2026-12-04T10:02:30Z" })).toBe(1);
   });
 
   it("counts the agent's reactions, not yours, as answers that end the wait", () => {

@@ -31,7 +31,15 @@ const backgroundSyncMs = 30_000;
 type Outgoing = { message: Message; known: Set<string>; sentMessageId?: string };
 type Outbox = Partial<Record<AgentId, Outgoing[]>>;
 type ReadMarkers = Partial<
-  Record<AgentId, { latest?: Pick<Message, "id" | "timestamp">; unread: boolean }>
+  Record<
+    AgentId,
+    {
+      latest?: Pick<Message, "id" | "timestamp">;
+      /** The last reply you saw, so the sidebar can count what came after it. */
+      read?: Pick<Message, "id" | "timestamp">;
+      unread: boolean;
+    }
+  >
 >;
 type DotArchive = {
   key?: string;
@@ -160,7 +168,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       setReadMarkers((current) => {
         const marker = current[visibleChat];
         return marker?.unread
-          ? { ...current, [visibleChat]: { ...marker, unread: false } }
+          ? { ...current, [visibleChat]: { ...marker, unread: false, read: marker.latest } }
           : current;
       });
     }
@@ -200,7 +208,11 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
           const currentTime = Date.parse(previous.latest.timestamp ?? "");
           if (!(Date.parse(latest.timestamp ?? "") > currentTime)) return current;
         }
-        return { ...current, [id]: { latest, unread: Boolean(previous) && !visible } };
+        const unread = Boolean(previous) && !visible;
+        return {
+          ...current,
+          [id]: { latest, read: unread ? (previous?.read ?? previous?.latest) : latest, unread },
+        };
       });
       setLive((current) => {
         const previous = current[id];

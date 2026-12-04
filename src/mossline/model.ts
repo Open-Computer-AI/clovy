@@ -166,6 +166,22 @@ export function isReply(message: Message) {
   );
 }
 /**
+ * How many replies came in after `read`, the last reply you saw. When `read` has
+ * scrolled out of the loaded window, replies newer than it still count.
+ */
+export function unreadCount(entries: Entry[], read?: Pick<Message, "id" | "timestamp">) {
+  if (!read) return 0;
+  const replies = entries.filter(
+    (entry): entry is Message =>
+      !("activities" in entry) && !("approval" in entry) && isReply(entry),
+  );
+  const at = replies.findIndex((reply) => reply.id === read.id);
+  if (at >= 0) return replies.length - at - 1;
+  const since = Date.parse(read.timestamp ?? "");
+  if (Number.isNaN(since)) return 0;
+  return replies.filter((reply) => Date.parse(reply.timestamp ?? "") > since).length;
+}
+/**
  * Everything the agent has answered with: its replies, plus each reaction it
  * put on a message. A reaction is an answer too (👀 means it saw the message,
  * ✅ that it's done), so it also ends the wait for a reply.

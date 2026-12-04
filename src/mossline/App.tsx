@@ -84,6 +84,7 @@ import {
   sidebarLayout,
   syncLabels,
   type SyncPhase,
+  unreadCount,
 } from "./model";
 import { Settings } from "./Settings";
 import { SlackInbox } from "./SlackInbox";
@@ -114,6 +115,31 @@ const grokShapes = new Set([
   "cloud",
   "teardrop",
 ]);
+
+/** In sample mode, how many replies each unread sample chat shows. */
+const sampleUnreadCounts: Partial<Record<AgentId, number>> = { fo: 3, dot: 1 };
+
+function unreadLabel(count: number) {
+  return count === 1 ? "1 new reply" : `${count} new replies`;
+}
+
+/**
+ * The count of replies waiting in a chat, as a small pill where the dot used to
+ * be. The number is keyed so a new reply bumps it instead of swapping silently.
+ */
+function UnreadCount({ count }: { count: number }) {
+  const text = count > 99 ? "99+" : String(count);
+  return (
+    <span
+      className="mossline-nav-status mossline-unread"
+      data-status="unread"
+      data-wide={text.length > 1 || undefined}
+      aria-hidden="true"
+    >
+      <span key={text}>{text}</span>
+    </span>
+  );
+}
 
 function Avatar({
   id,
@@ -997,12 +1023,17 @@ export function Mossline() {
     !ready ||
     Boolean(currentPending && (inbox.mode === "sample" || currentPending.state === "sending"));
 
-  const unreadFor = (id: AgentId) =>
-    Boolean(usingLive ? inbox.readMarkers[id]?.unread : sampleUnread.includes(id));
+  /** Replies waiting in a chat you haven't opened since they came in. */
+  const unreadCountFor = (id: AgentId) => {
+    if (!usingLive) return sampleUnread.includes(id) ? (sampleUnreadCounts[id] ?? 1) : 0;
+    const marker = inbox.readMarkers[id];
+    return marker?.unread ? Math.max(1, unreadCount(inbox.messages(id), marker.read)) : 0;
+  };
   /** One agent's sidebar row. Inside a family the family name is the header, so
    * a Dot row names just the Dot and puts its account beside it. */
   const agentRow = (id: AgentId, inFamily = false) => {
-    const hasUnread = unreadFor(id);
+    const unread = unreadCountFor(id);
+    const hasUnread = unread > 0;
     const unreadId = `mossline-unread-${id}`;
     const profile = usingLive ? inbox.connections[id]?.dotProfile : undefined;
     const account =
@@ -1031,14 +1062,9 @@ export function Mossline() {
         </span>
         {hasUnread ? (
           <>
-            <span
-              className="agent-sidebar-working mossline-nav-status"
-              data-status="unread"
-              title="New reply"
-              aria-hidden="true"
-            />
+            <UnreadCount count={unread} />
             <span id={unreadId} hidden>
-              New reply
+              {unreadLabel(unread)}
             </span>
           </>
         ) : (
@@ -1144,7 +1170,10 @@ export function Mossline() {
             const isFolded = folds[family] ?? ids.length >= foldFrom;
             const label = familyLabels[family];
             const shows = (id: AgentId) => !isFolded || id === view;
-            const unread = isFolded && ids.some((id) => id !== view && unreadFor(id));
+            // A folded family adds up what its hidden members are holding.
+            const unread = isFolded
+              ? ids.reduce((sum, id) => sum + (id === view ? 0 : unreadCountFor(id)), 0)
+              : 0;
             return (
               <section key={family} className="mossline-family" data-folded={isFolded || undefined}>
                 <button
@@ -1176,15 +1205,12 @@ export function Mossline() {
                       ))}
                     </span>
                   )}
-                  {unread && (
+                  {unread > 0 && (
                     <>
-                      <span
-                        className="agent-sidebar-working mossline-nav-status"
-                        data-status="unread"
-                        title="New reply"
-                        aria-hidden="true"
-                      />
-                      <span className="mossline-sr">New reply in {label}</span>
+                      <UnreadCount count={unread} />
+                      <span className="mossline-sr">
+                        {unreadLabel(unread)} in {label}
+                      </span>
                     </>
                   )}
                 </button>
