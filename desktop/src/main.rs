@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,19 +25,49 @@ async fn dot_request(endpoint: &'static str, body: String) -> Result<(), String>
             body.len()
         )
         .map_err(|_| "Could not reach the local Dot service.")?;
+        let mut reader = BufReader::new(socket);
         let mut status = String::new();
-        BufReader::new(socket)
+        reader
             .read_line(&mut status)
             .map_err(|_| "The local Dot service did not respond.")?;
         if status.split_whitespace().nth(1) == Some("200") {
-            Ok(())
-        } else {
-            Err("The local Dots bridge could not finish this sign-in step.")
+            return Ok(());
         }
+        // Agent Hub says why in its JSON reply, in words meant for the person.
+        let mut rest = String::new();
+        let _ = reader.take(16384).read_to_string(&mut rest);
+        Err(error_text(&rest)
+            .unwrap_or_else(|| "The local Dots bridge could not finish this sign-in step.".into()))
     })
     .await
     .map_err(|_| "The local Dot service is unavailable.".to_string())?
-    .map_err(str::to_string)
+}
+
+/// The `error` text of an Agent Hub JSON reply, from its headers and body.
+fn error_text(response: &str) -> Option<String> {
+    let body = response.split_once("\r\n\r\n")?.1;
+    let start = body.find("\"error\": \"")? + "\"error\": \"".len();
+    let mut text = String::new();
+    let mut chars = body[start..].chars();
+    while let Some(next) = chars.next() {
+        match next {
+            '"' => {
+                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                return (!text.is_empty()).then(|| text.chars().take(300).collect());
+            }
+            '\\' => match chars.next()? {
+                'n' | 'r' | 't' => text.push(' '),
+                'u' => {
+                    let code: String = chars.by_ref().take(4).collect();
+                    let decoded = u32::from_str_radix(&code, 16).ok().and_then(char::from_u32);
+                    text.push(decoded.unwrap_or('\u{fffd}'));
+                }
+                other => text.push(other),
+            },
+            other => text.push(other),
+        }
+    }
+    None
 }
 
 #[tauri::command]
@@ -85,6 +115,10 @@ async fn finish_dot_login(window: WebviewWindow, request: Request<'_>) -> Result
         return Err("ChatGPT returned an unexpected sign-in response.".into());
     }
     dot_request("finish", payload).await?;
+    // Back to Clovy, which checks its connections again as it comes forward.
+    if let Some(main) = window.app_handle().get_webview_window("main") {
+        let _ = main.set_focus();
+    }
     let _ = window.close();
     Ok(())
 }
@@ -310,4 +344,23 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("Clovy desktop window should open");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::error_text;
+
+    #[test]
+    fn reads_the_reason_agent_hub_gives() {
+        let reply = "Content-Type: application/json\r\nContent-Length: 99\r\n\r\n{\"error\": \"No Dot is selected in ChatGPT. Pick your Dot at chatgpt.com/dots, then \\\"connect\\\" again.\"}";
+        assert_eq!(
+            error_text(reply).as_deref(),
+            Some("No Dot is selected in ChatGPT. Pick your Dot at chatgpt.com/dots, then \"connect\" again.")
+        );
+        let curly = "\r\n\r\n{\"error\": \"Could not connect to Dot\\u2019s cloud browser.\"}";
+        assert_eq!(error_text(curly).as_deref(), Some("Could not connect to Dot\u{2019}s cloud browser."));
+        assert_eq!(error_text("\r\n\r\n{\"ok\": true}"), None);
+        assert_eq!(error_text("\r\n\r\n{\"error\": \"   \"}"), None);
+        assert_eq!(error_text("no body"), None);
+    }
 }
