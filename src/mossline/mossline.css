@@ -912,20 +912,6 @@ body {
 .mossline-connection-title strong {
   font-weight: var(--fw-medium);
 }
-/* Sign in again / Remove under a Dot account, and the confirmation that
- * replaces them in place. */
-.mossline-account-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-3);
-  margin-top: var(--sp-3);
-}
-.mossline-account-actions > span {
-  flex-basis: 100%;
-  color: var(--muted-foreground);
-  font-size: var(--fs-md);
-}
 .mossline-connection-entry p {
   margin: var(--sp-1) 0;
 }
@@ -2100,5 +2086,177 @@ button.mossline-reply-quote:focus-visible {
   }
   [data-flash] :is(.agent-user-turn-body, .agent-assistant-turn-body) {
     animation-duration: 0.01s;
+  }
+}
+
+/* Dot accounts (Settings > ChatGPT Dot): one grouped list, a row per account
+ * with its face, number and status, and its actions on the right. */
+/* The account list needs more room than the setup card's usual width. */
+.mossline-setup .welcome-card:has(.mossline-dot-accounts) {
+  width: min(100%, 36rem);
+  max-width: min(100%, 36rem);
+}
+.mossline-dot-accounts {
+  --account-attention: oklch(68% 0.15 65);
+  margin: var(--sp-6) 0 var(--sp-4);
+  text-align: left;
+}
+[data-theme="dark"] .mossline-dot-accounts {
+  --account-attention: oklch(0.8 0.13 75);
+}
+.mossline-account-list {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: var(--r-xl);
+  background: var(--card);
+}
+.mossline-account {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--sp-5);
+  min-height: 64px;
+  padding: var(--sp-4) var(--sp-5) var(--sp-4) var(--sp-6);
+  transition: background-color var(--t-med) ease;
+}
+.mossline-account + .mossline-account {
+  border-top: 1px solid var(--border-subtle);
+}
+.mossline-account[data-confirming] {
+  background: color-mix(in oklch, var(--destructive) 7%, transparent);
+}
+.mossline-account-face {
+  display: grid;
+  place-items: center;
+  width: var(--control-lg);
+  height: var(--control-lg);
+  border-radius: 50%;
+  object-fit: cover;
+  background: var(--muted);
+}
+.mossline-account-text {
+  display: grid;
+  gap: var(--sp-px);
+  min-width: 0;
+}
+.mossline-account-text strong {
+  overflow: hidden;
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-medium);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mossline-account-name {
+  color: var(--muted-foreground);
+  font-weight: 400;
+}
+.mossline-account-status,
+.mossline-account-detail {
+  color: var(--muted-foreground);
+  font-size: var(--fs-sm);
+  line-height: 1.35;
+}
+.mossline-account-status {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.mossline-account-status i {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.6;
+}
+.mossline-account[data-state="ready"] .mossline-account-status i {
+  background: var(--success);
+  opacity: 1;
+}
+.mossline-account[data-state="signed-out"] .mossline-account-status {
+  color: var(--account-attention);
+}
+.mossline-account[data-state="signed-out"] .mossline-account-status i {
+  opacity: 1;
+}
+.mossline-account-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.mossline-account-remove {
+  display: grid;
+  place-items: center;
+  width: var(--control-md);
+  height: var(--control-md);
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  transition:
+    background-color var(--t-fast) ease,
+    color var(--t-fast) ease;
+}
+.mossline-account-remove:hover {
+  background: color-mix(in oklch, var(--destructive) 12%, transparent);
+  color: var(--destructive);
+}
+.mossline-account-remove:focus-visible,
+.mossline-account-add button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.mossline-account-add {
+  padding: 0;
+}
+.mossline-account-add button {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--sp-5);
+  width: 100%;
+  min-height: 64px;
+  padding: var(--sp-4) var(--sp-5) var(--sp-4) var(--sp-6);
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--t-fast) ease;
+}
+.mossline-account-add button:hover {
+  background: color-mix(in oklch, var(--foreground) 4%, transparent);
+}
+.mossline-account-add .mossline-account-face {
+  border: 1px dashed color-mix(in oklch, var(--foreground) 28%, transparent);
+  background: transparent;
+  color: var(--muted-foreground);
+}
+.mossline-account-add strong {
+  font-weight: var(--fw-medium);
+}
+.mossline-account-notice {
+  margin: var(--sp-3) 0 0;
+  color: var(--destructive);
+  font-size: var(--fs-sm);
+}
+.mossline-account-note {
+  margin: var(--sp-3) var(--sp-1) 0;
+  color: var(--muted-foreground);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+}
+@media (prefers-reduced-motion: reduce) {
+  .mossline-account,
+  .mossline-account-remove,
+  .mossline-account-add button {
+    transition: none;
   }
 }
