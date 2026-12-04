@@ -108,6 +108,11 @@ def write_private(path, data, *, compact=False):
     temporary.replace(path)
 
 
+def route_of(account, primary):
+    """The inbox route for a bridge login: plain 'dot' for the primary account."""
+    return 'dot' if account == primary else 'dot-' + hashlib.sha256(account.encode()).hexdigest()[:24]
+
+
 class DotConversation:
     def __init__(self, data, *, route='dot', token=None):
         self.data = data
@@ -647,6 +652,8 @@ class DotMatrix(DotConversation):
         self.login_lock = threading.Lock()
         self.accounts_lock = threading.Lock()
         self.accounts = {'dot': self}
+        # Routes that have a ChatGPT sign-in in the bridge, working or not.
+        self.login_routes = set()
         self.primary_path = data / 'primary-account.json'
 
     def connection(self):
@@ -676,9 +683,10 @@ class DotMatrix(DotConversation):
         result = {'dot': (self, sign_in)}
         next_accounts = {'dot': self}
         pending = []
+        self.login_routes = {route_of(login['id'], primary) for login in logins}
         for login in logins:
             account = login['id']
-            route = 'dot' if account == primary else 'dot-' + hashlib.sha256(account.encode()).hexdigest()[:24]
+            route = route_of(account, primary)
             target = self.accounts.get(route)
             if target is None:
                 target = DotConversation(self.data, route=route, token=self.token)
@@ -708,6 +716,30 @@ class DotMatrix(DotConversation):
                 result[route] = (target, label)
         self.accounts = next_accounts
         return result
+
+    def remove_account(self, route):
+        """Sign the bridge out of one ChatGPT account and drop it from Clovy. Its
+        number stays reserved, so signing in to it again brings it back as it was."""
+        if not self.token:
+            raise DotError('The local Dots bridge is still starting.')
+        with self.accounts_lock:
+            try:
+                logins = self.provision('/whoami')['logins']
+                primary = json.loads(self.primary_path.read_text())['id'] if self.primary_path.exists() else None
+            except (OSError, ValueError, KeyError) as error:
+                raise DotError('The local Dots bridge did not respond.') from error
+            account = next((login['id'] for login in logins if route_of(login['id'], primary) == route), None)
+            if account is None:
+                raise DotError('That ChatGPT account is not signed in here.')
+            try:
+                self.provision('/logout/' + quote(account, safe=''), body={}, method='POST', timeout=30)
+            except (OSError, ValueError) as error:
+                raise DotError('The Dots bridge could not sign out of that account.') from error
+            target = self.accounts.pop(route, None) if route != 'dot' else self
+            if target is not None:
+                target.select_account(None)
+            self.login_routes.discard(route)
+        return {'removed': True}
 
     def account_numbers(self, routes):
         """The number each account is shown with. The primary account is 1; every

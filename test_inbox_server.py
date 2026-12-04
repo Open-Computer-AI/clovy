@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from grok_nuncio import cached_entry
 from inbox_server import Handler, Inbox, InboxError, grok_messages
-from dot_matrix import BOT, OWNER, DotConversation, DotError, DotMatrix, message_from_event
+from dot_matrix import BOT, OWNER, DotConversation, DotError, DotMatrix, message_from_event, route_of
 from grok_nuncio import GrokError, Nuncio
 from messages_mac import URL_BALLOON, MacMessages, MessagesError, attributed_text, rich_link
 
@@ -1269,6 +1269,24 @@ class NewConnectorTests(unittest.TestCase):
             numbers = connector.account_numbers(['dot', 'dot-aaa', 'dot-bbb', 'dot-ccc'])
             self.assertEqual(numbers, {'dot': 1, 'dot-bbb': 2, 'dot-aaa': 3, 'dot-ccc': 4})
             self.assertEqual(DotMatrix(data=Path(scratch)).account_numbers(['dot', 'dot-ccc'])['dot-ccc'], 4)
+
+    def test_removing_a_dot_account_signs_the_bridge_out_of_that_login_only(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            connector = DotMatrix(data=Path(scratch))
+            connector.token = 'test-only'
+            connector.primary_path.write_text(json.dumps({'id': 'first'}))
+            second = route_of('second', 'first')
+            calls = []
+
+            def provision(endpoint, **kwargs):
+                calls.append((endpoint, kwargs.get('method')))
+                return {'logins': [{'id': 'first'}, {'id': 'second'}]} if endpoint == '/whoami' else {}
+
+            with patch.object(connector, 'provision', side_effect=provision):
+                self.assertEqual(connector.remove_account(second), {'removed': True})
+                self.assertEqual(calls[-1], ('/logout/second', 'POST'))
+                with self.assertRaises(DotError):
+                    connector.remove_account('dot-' + '0' * 24)
 
     def test_dot_messages_typed_in_chatgpt_are_the_users_own(self):
         def sent_by(sender):

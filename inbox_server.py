@@ -460,6 +460,9 @@ try {
                     index = numbers.get(route, 1)
                     target, connection = accounts[route]
                     entry = statuses[route] = status(*connection)
+                    entry['dotNumber'] = index
+                    if route in self.dot.login_routes:
+                        entry['canRemove'] = True
                     if entry['ready']:
                         entry['dotProfile'] = target.profile()
                         entry['dotComputer'] = target.computer_available
@@ -752,6 +755,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.command == 'GET' and url.path == '/api/status':
                 self.json(self.inbox.connections(force=parse_qs(url.query).get('refresh') == ['1']))
+                return
+            removing = re.fullmatch(r'/api/dot/accounts/(dot(?:-[a-f0-9]{24})?)/remove', url.path)
+            if self.command == 'POST' and removing and self.inbox.dot:
+                self.read_body()
+                result = self.inbox.dot.remove_account(removing[1])
+                with self.inbox.lock:
+                    self.inbox.status_cache = None
+                self.json(result)
                 return
             if self.command == 'GET' and url.path == '/api/dot/updates' and self.inbox.dot:
                 since = parse_qs(url.query).get('since', [''])[0]
