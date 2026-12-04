@@ -552,6 +552,20 @@ class MacMessagesTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0], ['/usr/bin/open', str((folder / 'deck.pdf').resolve())])
         self.assertIsNone(rich_link(b'not a plist'))
 
+    def test_inline_replies_carry_the_message_they_answer_from_the_same_chat_only(self):
+        self.connector.link('fo', '+15555550123')
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.executescript("""
+                ALTER TABLE message ADD COLUMN thread_originator_guid TEXT;
+                INSERT INTO message VALUES ('answer','Here you go',NULL,1100000000,0,0,'iMessage',0,0,'test'),
+                    ('sneaky','Reply',NULL,1200000000,0,0,'iMessage',0,0,'unrelated');
+                INSERT INTO chat_message_join VALUES (1,4), (1,5);
+            """)
+        history = {row['id']: row for row in self.connector.history('fo')}
+        self.assertEqual(history['answer']['replyTo'],
+                         {'id': 'test', 'self': True, 'text': 'Recent Fo message'})
+        self.assertNotIn('replyTo', history['sneaky'])
+
     def test_boardy_links_and_routes_to_its_own_direct_imessage_chat(self):
         with closing(sqlite3.connect(self.database)) as db, db:
             db.executescript("""

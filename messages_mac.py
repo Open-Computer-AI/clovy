@@ -240,10 +240,11 @@ class MacMessages:
             columns = {row[1] for row in db.execute('PRAGMA table_info(message)')}
             balloon = 'm.balloon_bundle_id' if 'balloon_bundle_id' in columns else 'NULL'
             payload = 'm.payload_data' if 'payload_data' in columns else 'NULL'
+            thread = 'm.thread_originator_guid' if 'thread_originator_guid' in columns else 'NULL'
             rows = db.execute(
                 f"""
                 SELECT m.guid, m.text, m.attributedBody, m.date, m.is_from_me,
-                       m.cache_has_attachments, m.ROWID, {balloon}, {payload}
+                       m.cache_has_attachments, m.ROWID, {balloon}, {payload}, {thread}
                 FROM chat_message_join j
                 JOIN message m ON m.ROWID = j.message_id
                 WHERE j.chat_id = ? AND m.service = 'iMessage'
@@ -254,8 +255,9 @@ class MacMessages:
             ).fetchall()
             reactions = self.reactions(db, chat, rows[-1][3] if rows else None)
             files = self.attachments(db, [row[6] for row in rows if row[5]])
+            originals = self.originals(db, chat, {row[9] for row in rows if row[9]}, balloon, payload)
         messages = []
-        for guid, plain, rich, date, outgoing, attachment, rowid, kind, data in reversed(rows):
+        for guid, plain, rich, date, outgoing, attachment, rowid, kind, data, original in reversed(rows):
             text = (plain or attributed_text(rich)).replace('\ufffc', '').strip()
             shown, previews = files.get(rowid, ([], []))
             link = rich_link(data) if kind == URL_BALLOON and data else None
@@ -272,9 +274,39 @@ class MacMessages:
                     **({'attachment': True} if attachment and not link else {}),
                     **({'attachments': shown} if shown else {}),
                     **({'link': link} if link else {}),
+                    **({'replyTo': originals[original]} if original in originals else {}),
                     **({'reactions': reactions[guid]} if guid in reactions else {}),
                 })
         return messages
+
+    def originals(self, db, chat, guids, balloon, payload):
+        """The messages that inline replies answer, from this chat only, as a
+        short quote: who wrote it and its words, or what it carried."""
+        if not guids:
+            return {}
+        marks = ','.join('?' * len(guids))
+        rows = db.execute(
+            f"""
+            SELECT m.guid, m.text, m.attributedBody, m.is_from_me, m.cache_has_attachments,
+                   m.ROWID, {balloon}, {payload}
+            FROM chat_message_join j
+            JOIN message m ON m.ROWID = j.message_id
+            WHERE j.chat_id = ? AND m.guid IN ({marks})
+            """, (chat, *guids),
+        ).fetchall()
+        files = self.attachments(db, [row[5] for row in rows if row[4]])
+        found = {}
+        for guid, plain, rich, outgoing, attachment, rowid, kind, data in rows:
+            text = (plain or attributed_text(rich)).replace('\ufffc', '').strip()
+            link = rich_link(data) if kind == URL_BALLOON and data else None
+            shown = files.get(rowid, ([], []))[0]
+            if link:
+                text = link.get('title') or text
+            if not text and shown:
+                first = shown[0]
+                text = 'Photo' if first['mime'].startswith('image/') else first['name']
+            found[guid] = {'id': guid, 'self': bool(outgoing), 'text': text[:280] or 'Attachment'}
+        return found
 
     def attachments(self, db, rowids):
         """Each message's files: the ones it shows (photos, PDFs, contact cards)
