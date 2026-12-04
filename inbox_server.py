@@ -93,8 +93,15 @@ AUTOMATION_ACTIONS = {'created': 'Created', 'updated': 'Updated', 'deleted': 'De
                       'disabled': 'Paused', 'enabled': 'Resumed'}
 
 
+POSITIONAL_CARDS = {'connector', 'scm-connect'}
+BOT_ROWS = {'reply', 'card', 'assistant-message'}
+
+
 def grok_event(row):
     """Describe a transcript row that is not a chat message, or return None."""
+    if row['kind'] == 'card' and row.get('open'):
+        ask = row['ask']
+        return ask.get('prompt') or ask.get('title') or ask.get('text'), {**ask, 'type': 'ask', 'ask': ask['type']}
     raw = row.get('raw') or {}
     message = row.get('message') or {}
     reply = row.get('reply') or {}
@@ -122,11 +129,17 @@ def grok_event(row):
 
 def grok_messages(entries, route=None):
     rows = [row for row in map(cached_entry, entries) if row]
-    files = {}
+    files, file_ids = {}, {}
     for row in rows:
         raw = row.get('raw') or {}
         if raw.get('kind') == 'user-attachment':
-            files.setdefault(raw.get('clientNonce') or row['entryId'], []).append(raw['file_name'])
+            key = raw.get('clientNonce') or row['entryId']
+            files.setdefault(key, []).append(raw['file_name'])
+            file_ids.setdefault(key, []).append(row['entryId'])
+    # A connector card never records that it closed: it passes once the bot posts again.
+    passed = {row['entryId'] for index, row in enumerate(rows)
+              if row['kind'] == 'card' and row.get('open') and row.get('cardType') in POSITIONAL_CARDS
+              and any(later['kind'] in BOT_ROWS for later in rows[index + 1:])}
     claimed = {row.get('clientNonce') for row in rows if row['kind'] == 'user-message'}
     output = []
     for row in rows:
@@ -139,19 +152,22 @@ def grok_messages(entries, route=None):
             if key in claimed or files.get(key, [None])[0] != raw['file_name']:
                 continue  # Shown on its message, or with the first file of its batch.
             names = files[key]
-            output.append({**message(names[0], row['entryId'], True, timestamp),
-                           'attachment': True, 'attachmentName': names[0], 'attachmentNames': names})
+            output.append({**message(names[0], row['entryId'], True, timestamp), 'seq': row.get('seq'),
+                           'attachment': True, 'attachmentName': names[0], 'attachmentNames': names,
+                           'attachmentIds': file_ids[key]})
+            continue
+        if row['entryId'] in passed:
             continue
         outgoing = kind == 'user-message' and not row.get('fromAgent')
         text = row.get('content') if kind in {'user-message', 'assistant-message'} else (row.get('reply') or {}).get('content')
-        if kind == 'card' and row.get('open'):
-            text = 'Grok has a question or approval waiting in its app.'
         event = None if text else grok_event(row)
         if event:
             text, event = event
         if not (isinstance(text, str) and text.strip()):
             continue
         item = message(text, row['entryId'], outgoing, timestamp)
+        if row.get('seq') is not None:
+            item['seq'] = row['seq']
         if event:
             item['event'] = event
         for key, field in (('fromAgent', 'from'), ('toAgent', 'to')):
@@ -164,10 +180,12 @@ def grok_messages(entries, route=None):
                 item['displayText'] = display_text
             if row.get('clientNonce'):
                 item['clientNonce'] = row['clientNonce']
-            names = list(dict.fromkeys(
-                ([row['attachmentName']] if row.get('attachmentName') else []) + files.get(row.get('clientNonce'), [])))
+            nonce = row.get('clientNonce')
+            names = list(dict.fromkeys(([row['attachmentName']] if row.get('attachmentName') else []) + files.get(nonce, [])))
             if names:
                 item.update(attachment=True, attachmentName=names[0], attachmentNames=names)
+                if len(file_ids.get(nonce, [])) == len(names):
+                    item['attachmentIds'] = file_ids[nonce]
         output.append(item)
     return output
 
@@ -820,6 +838,28 @@ class Handler(BaseHTTPRequestHandler):
                 change = self.read_body() if self.command == 'POST' else None
                 self.json(self.inbox.nuncio.profile(grok_profile[1], change))
                 return
+            grok_read = re.fullmatch(r'/api/(grok(?:-[0-9a-f-]{36})?)/(history|card|file)', url.path)
+            if grok_read and self.inbox.nuncio and (grok_read[1] == 'grok' or GROK_ROUTE.fullmatch(grok_read[1])):
+                route, action = grok_read[1], grok_read[2]
+                if self.command == 'GET' and action == 'history':
+                    page = self.inbox.nuncio.older(route, parse_qs(url.query).get('before', [''])[0])
+                    self.json({'messages': grok_messages(page['entries'], self.inbox.nuncio.route),
+                               'more': page['more']})
+                    return
+                if self.command == 'POST' and action == 'card':
+                    body = self.read_body()
+                    if (not set(body) <= {'entryId', 'action', 'value'} or not isinstance(body.get('entryId'), str)
+                            or body.get('action') not in {'answer', 'dismiss', 'approve', 'always', 'deny'}
+                            or not isinstance(body.get('value', ''), str)):
+                        raise InboxError('That answer is not one Clovy can send.', 400)
+                    self.json(self.inbox.nuncio.resolve_card(route, body['entryId'], body['action'], body.get('value')))
+                    return
+                if self.command == 'POST' and action == 'file':
+                    body = self.read_body()
+                    if set(body) != {'entryId'} or not isinstance(body['entryId'], str):
+                        raise InboxError('Choose one file to open.', 400)
+                    self.json(self.inbox.nuncio.open_file(route, body['entryId']))
+                    return
             if self.command == 'POST' and url.path == '/api/grok/computer' and self.inbox.nuncio:
                 self.read_body()
                 self.json({'url': self.inbox.open_grok_computer()})

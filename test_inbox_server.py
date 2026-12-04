@@ -268,6 +268,109 @@ class InboxTests(unittest.TestCase):
                                                  'turns': [{'speaker': 'user', 'text': 'Hello'}]})
         self.assertTrue(all(not item['self'] for key, item in items.items() if 'event' in item))
 
+    def test_grok_open_cards_are_answered_through_the_cli_and_only_when_clovy_may(self):
+        main = '11111111-1111-1111-1111-111111111111'
+        connector = Nuncio('/test/grokbot')
+        connector.agent = main
+        connector.bots = {main: 'Grok Bot'}
+        question = {'seq': '5', 'entryId': 'q', 'kind': 'card', 'cardType': 'widget', 'open': True,
+                    'message': {'widget': {'prompt': 'Send it?', 'allowCustom': True,
+                                           'options': [{'label': 'Send', 'value': 'Send the reply'}]}}}
+        approval = {'seq': '6', 'entryId': 'a', 'kind': 'card', 'cardType': 'auto-review-approval', 'open': True,
+                    'message': {'approval': {'cardDescription': 'Send a DM', 'cardTarget': 'Run a script',
+                                             'command': 'PRIVATE SCRIPT'}}}
+        call = {'seq': '7', 'entryId': 'c', 'kind': 'card', 'cardType': 'auto-review-approval', 'open': True,
+                'message': {'approval': {'summaryCopy': {'kind': 'phone_call'}, 'command': 'PRIVATE'}}}
+        link = {'seq': '8', 'entryId': 'l', 'kind': 'card', 'cardType': 'connector', 'open': True,
+                'message': {'connector': 'intent-1'}}
+        stepped = {'seq': '4', 'entryId': 's', 'kind': 'card', 'cardType': 'widget', 'open': True,
+                   'message': {'widget': {'prompt': 'Weekly plan', 'options': [], 'steps': [
+                       {'prompt': 'Cap replies?', 'options': [{'label': 'Yes', 'value': 'Cap at 3', 'style': 'primary'}]},
+                       {'prompt': 'Which hooks?', 'multiSelect': True,
+                        'options': [{'label': 'A', 'value': 'Hook A'}, {'label': 'B', 'value': 'Hook B'}]},
+                       'not a step']}}}
+        with connector.lock:
+            connector.save_transcript(main, {'generation': '0'}, [question, approval, call, stepped, link])
+        self.assertNotIn('PRIVATE', json.dumps(connector.transcripts))
+        items = {item['id']: item for item in grok_messages(connector.ordered_entries(connector.transcripts[main]))}
+        self.assertEqual(items['q']['event'], {'type': 'ask', 'ask': 'question', 'prompt': 'Send it?', 'multiSelect': False,
+                                               'allowCustom': True,
+                                               'options': [{'label': 'Send', 'value': 'Send the reply'}]})
+        self.assertEqual(items['q']['event']['type'], 'ask')
+        self.assertEqual(items['q']['event']['options'], [{'label': 'Send', 'value': 'Send the reply'}])
+        self.assertEqual(items['a']['text'], 'Send a DM')
+        self.assertEqual(items['c']['text'], 'Place a phone call')
+        self.assertEqual(items['l']['text'], 'Connect intent-1')
+        self.assertEqual(items['s']['event']['steps'], [
+            {'prompt': 'Cap replies?', 'options': [{'label': 'Yes', 'value': 'Cap at 3'}], 'multiSelect': False,
+             'allowCustom': False},
+            {'prompt': 'Which hooks?', 'options': [{'label': 'A', 'value': 'Hook A'}, {'label': 'B', 'value': 'Hook B'}],
+             'multiSelect': True, 'allowCustom': False}])
+        passed = grok_messages([link, {'seq': '9', 'entryId': 'r', 'kind': 'reply', 'reply': {'content': 'Done'}}])
+        self.assertEqual([item['id'] for item in passed], ['r'])
+
+        with patch('grok_nuncio.subprocess.run') as run:
+            connector.resolve_card('grok', 'q', 'answer', '--looks-like-a-flag')
+            self.assertEqual(run.call_args.args[0], ['/test/grokbot', 'answer', '--json', '--agent', main,
+                                                     '--card', 'q', '--', '--looks-like-a-flag'])
+            connector.resolve_card('grok', 'a', 'always')
+            self.assertEqual(run.call_args.args[0][1:], ['approve', '--json', '--agent', main, '--card', 'a',
+                                                         '--yes', '--always'])
+            connector.resolve_card('grok', 'a', 'deny')
+            self.assertEqual(run.call_args.args[0][1], 'deny')
+            with self.assertRaisesRegex(GrokError, 'too long'):
+                connector.resolve_card('grok', 's', 'answer', 'x' * 4001)
+            for entry_id, action in (('c', 'approve'), ('l', 'approve'), ('q', 'approve'), ('missing', 'answer')):
+                with self.assertRaises(GrokError):
+                    connector.resolve_card('grok', entry_id, action, 'x')
+            self.assertEqual(run.call_count, 3)
+
+    def test_grok_files_download_only_the_bots_own_files_and_never_run_them(self):
+        main = '11111111-1111-1111-1111-111111111111'
+        connector = Nuncio('/test/grokbot')
+        connector.node = 'node'
+        connector.agent = main
+        connector.bots = {main: 'Grok Bot'}
+        own = f'file:///home/box/agent-data/agents/{main}/assets/brief.md'
+        with connector.lock:
+            connector.save_transcript(main, {'generation': '0'}, [
+                {'seq': '1', 'entryId': 'md', 'kind': 'reply', 'reply': {'type': 'attachment', 'url': own,
+                                                                         'fileName': 'brief.md'}},
+                {'seq': '2', 'entryId': 'sh', 'kind': 'reply', 'reply': {
+                    'type': 'attachment', 'url': own.replace('brief.md', 'x'), 'fileName': '../run.command'}},
+                {'seq': '3', 'entryId': 'other', 'kind': 'reply', 'reply': {
+                    'type': 'attachment', 'url': 'file:///home/box/agent-data/agents/someone/assets/a.md',
+                    'fileName': 'a.md'}},
+            ])
+        with tempfile.TemporaryDirectory() as temp, patch('grok_nuncio.FILES', Path(temp)), \
+                patch.object(connector, 'read', return_value=b'# Brief') as read:
+            opener = MagicMock()
+            self.assertEqual(connector.open_file('grok', 'md', opener=opener), {'name': 'brief.md', 'opened': True})
+            self.assertEqual(read.call_args.args[0]['path'], own.removeprefix('file://'))
+            saved = next(Path(temp).rglob('brief.md'))
+            self.assertEqual(saved.read_bytes(), b'# Brief')
+            self.assertEqual(opener.call_args_list[0].args[0][:3], ['xattr', '-w', 'com.apple.quarantine'])
+            self.assertEqual(opener.call_args_list[1].args[0], ['open', str(saved)])
+            self.assertEqual(connector.open_file('grok', 'sh', opener=opener), {'name': '_run.command', 'opened': False})
+            self.assertEqual(opener.call_args_list[-1].args[0][:2], ['open', '-R'])
+            with self.assertRaises(GrokError):
+                connector.open_file('grok', 'other', opener=opener)
+
+    def test_grok_older_history_pages_before_a_seq_and_keeps_rows_for_files(self):
+        main = '11111111-1111-1111-1111-111111111111'
+        connector = Nuncio('/test/grokbot')
+        connector.node = 'node'
+        connector.agent = main
+        connector.bots = {main: 'Grok Bot'}
+        page = {'more': True, 'entries': [{'seq': '3', 'entryId': 'old', 'kind': 'assistant-message', 'content': 'Old'}]}
+        with patch.object(connector, 'read', return_value=json.dumps(page).encode()) as read:
+            self.assertEqual(connector.older('grok', '10')['more'], True)
+            self.assertEqual(read.call_args.args[0], {'action': 'history', 'agentId': main, 'beforeSeq': '10'})
+            with self.assertRaises(GrokError):
+                connector.older('grok', '10; rm')
+        self.assertEqual(connector.known_row(main, 'old')['content'], 'Old')
+        self.assertEqual(grok_messages(connector.older_rows[main].values())[0]['seq'], '3')
+
     def test_invalid_oauth_state_never_exchanges_a_code(self):
         with patch('inbox_server.beeper') as request:
             with self.assertRaises(InboxError):

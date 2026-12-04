@@ -1,6 +1,8 @@
 """Discover Grok bots and route each conversation by its Nuncio agent ID."""
 
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -18,10 +20,20 @@ FEED = Path(__file__).with_name('grok_feed.mjs')
 ATTACHMENT_SENDER = Path(__file__).with_name('grok_attachment.mjs')
 PROFILE_EDITOR = Path(__file__).with_name('grok_profile.mjs')
 VOICE_BRIDGE = Path(__file__).with_name('grok_voice.mjs')
+READER = Path(__file__).with_name('grok_reader.mjs')
+FILES = SUPPORT / 'grok' / 'files'
+BOT_FILE = re.compile(r'/home/box/agent-data/agents/([^/]+)/(?:assets|attachments)/(?!\.\.?$)[^/]+')
+# Files a downloaded copy may open directly. Anything else is shown in Finder,
+# so a script or app a bot sends never runs on a click.
+OPENABLE = frozenset({
+    'md', 'txt', 'pdf', 'csv', 'json', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'heic',
+    'mp3', 'm4a', 'wav', 'mp4', 'mov', 'docx', 'xlsx', 'pptx', 'pages', 'numbers', 'key',
+})
 VOICE_TOOLS = frozenset({'search_conversations'})
 CACHE = SUPPORT / 'grok' / 'history-cache.json'
-# Version 2 keeps calls, automation changes, notices, closed cards, files and bot links.
-CACHE_VERSION = 2
+# Version 3 keeps calls, automation changes, notices, cards (open ones with what they ask),
+# files with the bot's own path, and bot links.
+CACHE_VERSION = 4
 
 
 def clean_text(value, limit):
@@ -58,9 +70,73 @@ def cached_raw(raw):
     if kind == 'notice' and clean_text(raw.get('text'), 2000):
         return {'kind': kind, 'text': clean_text(raw['text'], 2000)}
     if kind == 'user-attachment' and clean_text(raw.get('file_name'), 255):
+        path = bot_file(raw.get('file_path'))
         return {'kind': kind, 'file_name': clean_text(raw['file_name'], 255),
-                **({'clientNonce': raw['clientNonce']} if clean_text(raw.get('clientNonce'), 200) else {})}
+                **({'clientNonce': raw['clientNonce']} if clean_text(raw.get('clientNonce'), 200) else {}),
+                **({'file_path': path} if path else {})}
     return None
+
+
+def bot_file(value):
+    path = value.removeprefix('file://') if isinstance(value, str) else ''
+    return path if BOT_FILE.fullmatch(path) else ''
+
+
+OWNER_CARDS = {
+    'connector': lambda message: f"Connect {clean_text(message.get('connector'), 80) or 'an app'}",
+    'scm-connect': lambda message: 'Connect a code host',
+    'secret-request': lambda message: 'Add a secret',
+    'user-form': lambda message: 'Fill in a secure form',
+    'credential-request': lambda message: 'Use a saved login',
+    'virtual-card-approval': lambda message: 'Approve a virtual card purchase',
+    'cookie-origin-approval': lambda message: "Let it use your browser's logins",
+    'meeting-join-consent': lambda message: 'Check in before it joins a meeting',
+    'connector-grant': lambda message: 'Allow a connector for this turn',
+    'appearance-picker': lambda message: 'Pick a look for it',
+    'email-offer': lambda message: 'Take an email address of its own',
+}
+
+
+ANSWER_LIMIT = 4000
+
+
+def widget_question(widget):
+    """One question of a widget: its prompt, its choices, and how it may be answered."""
+    options = [{'label': clean_text(option.get('label'), 200),
+                'value': clean_text(option.get('value'), 1000) or clean_text(option.get('label'), 200)}
+               for option in widget.get('options') or [] if isinstance(option, dict)]
+    return {'prompt': clean_text(widget.get('prompt'), 1000) or 'Question',
+            'options': [option for option in options if option['label']][:12],
+            'multiSelect': widget.get('multiSelect') is True, 'allowCustom': widget.get('allowCustom') is True}
+
+
+def cached_ask(card_type, message):
+    """What an open card asks, and whether Clovy may answer it. Never its script."""
+    message = message if isinstance(message, dict) else {}
+    widget = message.get('widget')
+    if card_type == 'widget' and isinstance(widget, dict):
+        if widget.get('ruleChange'):
+            return {'type': 'owner', 'text': 'It proposes a change to your approval rules'}
+        ask = {'type': 'question', **widget_question(widget)}
+        # A stepped widget asks several questions in turn and takes one answer for all of them.
+        steps = [widget_question(step) for step in widget.get('steps') or [] if isinstance(step, dict)][:8]
+        return {**ask, 'steps': steps} if steps else ask
+    approval = message.get('approval')
+    if card_type == 'auto-review-approval' and isinstance(approval, dict):
+        copy = approval.get('summaryCopy') if isinstance(approval.get('summaryCopy'), dict) else {}
+        if copy.get('kind') == 'phone_call':
+            return {'type': 'owner', 'text': 'Place a phone call'}
+        if approval.get('surface') == 'bot_share':
+            return {'type': 'owner', 'text': 'Share this bot as a template'}
+        title = (clean_text(approval.get('cardDescription'), 300) or clean_text(approval.get('summary'), 300)
+                 or clean_text(approval.get('reason'), 300) or 'Approval needed')
+        return {'type': 'approval', 'title': title, 'target': clean_text(approval.get('cardTarget'), 300)}
+    ask = message.get('ask')
+    if card_type == 'local-tool-permission' and isinstance(ask, dict):
+        return {'type': 'approval', 'title': clean_text(ask.get('action'), 300) or 'Mac permission',
+                'target': clean_text(ask.get('target'), 300)}
+    describe = OWNER_CARDS.get(card_type)
+    return {'type': 'owner', 'text': describe(message) if describe else 'It needs you in its app'}
 
 
 def cached_card(card_type, message):
@@ -96,9 +172,12 @@ def cached_entry(entry, attachment_name=None):
     if kind == 'reply' and reply.get('content', '').strip():
         return {**row, 'reply': {'content': reply['content']}}
     if kind == 'reply' and reply.get('type') == 'attachment' and clean_text(reply.get('fileName'), 255):
-        return {**row, 'reply': {'type': 'attachment', 'fileName': clean_text(reply['fileName'], 255)}}
+        path = bot_file(reply.get('path') or reply.get('url'))
+        return {**row, 'reply': {'type': 'attachment', 'fileName': clean_text(reply['fileName'], 255),
+                                 **({'path': path} if path else {})}}
     if kind == 'card' and entry.get('open'):
-        return {**row, 'open': True}
+        ask = entry['ask'] if isinstance(entry.get('ask'), dict) else cached_ask(entry.get('cardType'), entry.get('message'))
+        return {**row, 'open': True, 'cardType': clean_text(entry.get('cardType'), 60), 'ask': ask}
     card = cached_card(entry.get('cardType'), entry.get('message')) if kind == 'card' else None
     if card:
         return {**row, 'cardType': card['type'], 'message': card}
@@ -132,6 +211,7 @@ class Nuncio:
         self.cache_path = cache_path
         self.transcripts = {}
         self.attachment_sends = {}
+        self.older_rows = {}
 
     def restore_transcripts(self, bots):
         try:
@@ -402,6 +482,99 @@ class Nuncio:
                 self.publish(agent, {'profile': reply['profile']})
         return {'name': reply['name'], 'avatarShape': reply.get('avatarShape'),
                 'avatarColor': reply.get('avatarColor'), 'profile': reply['profile']}
+
+    def read(self, request, *, timeout=60):
+        """Run one read-only Grok read through grok_reader.mjs and return its raw output."""
+        if not self.node:
+            raise GrokError('This needs the signed-in Nuncio CLI and Node.js.')
+        cli = str(Path(self.executable).resolve())
+        try:
+            result = subprocess.run([self.node, str(READER), cli], input=json.dumps(request).encode(),
+                                    capture_output=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise GrokError('Grok did not answer in time. Try again.') from error
+        if result.returncode != 0:
+            raise GrokError(result.stderr.decode(errors='replace')[:300] or 'Grok could not be reached.')
+        return result.stdout
+
+    def known_row(self, agent, entry_id):
+        rows = self.transcripts.get(agent, {}).get('rows', {}).values()
+        return next((row for row in rows if row.get('entryId') == entry_id),
+                    self.older_rows.get(agent, {}).get(entry_id))
+
+    def older(self, route, before):
+        """One page of the conversation before seq `before`, oldest first."""
+        if not (isinstance(before, str) and before.isascii() and before.isdigit()):
+            raise GrokError('Choose a point in the conversation to load before.')
+        with self.lock:
+            agent = self.resolve(route)
+        try:
+            page = json.loads(self.read({'action': 'history', 'agentId': agent, 'beforeSeq': before}))
+            rows = [row for row in map(cached_entry, page['entries']) if row]
+        except (ValueError, TypeError, KeyError) as error:
+            raise GrokError('Grok sent older messages Clovy could not read.') from error
+        with self.lock:
+            kept = self.older_rows.setdefault(agent, {})
+            for row in rows:
+                kept[row['entryId']] = row
+            while len(kept) > 2000:
+                kept.pop(next(iter(kept)))
+        return {'entries': rows, 'more': bool(page.get('more'))}
+
+    def resolve_card(self, route, entry_id, action, value=None):
+        """Answer, dismiss, approve or deny one open card, through the CLI's own checks."""
+        with self.lock:
+            agent = self.resolve(route)
+            row = self.known_row(agent, entry_id)
+        ask = (row or {}).get('ask') if (row or {}).get('open') else None
+        if not ask:
+            raise GrokError('That card is no longer waiting for you.')
+        kind = ask['type']
+        if kind == 'question' and action == 'answer' and isinstance(value, str) and value.strip():
+            if len(value.strip()) > ANSWER_LIMIT:
+                raise GrokError('That answer is too long. Shorten it and send it again.')
+            arguments = ('answer', '--agent', agent, '--card', entry_id, '--', value.strip())
+        elif kind == 'question' and action == 'dismiss':
+            arguments = ('answer', '--agent', agent, '--card', entry_id, '--dismiss')
+        elif kind == 'approval' and action in {'approve', 'always', 'deny'}:
+            arguments = ('deny' if action == 'deny' else 'approve', '--agent', agent, '--card', entry_id, '--yes',
+                         *(('--always',) if action == 'always' else ()))
+        else:
+            raise GrokError('Answer this one in Grok\'s app.')
+        try:
+            subprocess.run([str(self.executable), arguments[0], '--json', *arguments[1:]],
+                           cwd=Path(self.executable).resolve().parent,
+                           capture_output=True, text=True, timeout=30, check=True)
+        except subprocess.CalledProcessError as error:
+            raise GrokError('Grok did not take that answer. The card may have closed; check the chat.') from error
+        except (subprocess.TimeoutExpired, OSError) as error:
+            raise GrokError('Grok did not confirm the answer. Check the chat before trying again.') from error
+        return {'ok': True}
+
+    def open_file(self, route, entry_id, *, opener=subprocess.run):
+        """Download a file the bot posted or received, then open it (or show it in Finder)."""
+        with self.lock:
+            agent = self.resolve(route)
+            row = self.known_row(agent, entry_id) or {}
+        reply, raw = row.get('reply') or {}, row.get('raw') or {}
+        path, name = (reply.get('path'), reply.get('fileName')) if reply.get('path') else (
+            raw.get('file_path'), raw.get('file_name'))
+        match = BOT_FILE.fullmatch(path or '')
+        if not (match and match.group(1) == agent and name):
+            raise GrokError('Clovy cannot open this file. Open it in Grok\'s app.')
+        data = self.read({'action': 'file', 'agentId': agent, 'path': path}, timeout=180)
+        safe = re.sub(r'[\x00-\x1f/\\:]', '_', name).lstrip('.')[:200] or 'file'
+        folder = FILES / hashlib.sha256(f'{agent}/{entry_id}'.encode()).hexdigest()[:24]
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        target = folder / safe
+        target.write_bytes(data)
+        os.chmod(target, 0o600)
+        # Mark it as downloaded so macOS checks it like any other file from the internet.
+        opener(['xattr', '-w', 'com.apple.quarantine', f'0081;{int(time.time()):x};Clovy;', str(target)],
+               capture_output=True, timeout=10)
+        openable = target.suffix.lower().lstrip('.') in OPENABLE
+        opener(['open', *([] if openable else ['-R']), str(target)], capture_output=True, timeout=10)
+        return {'name': safe, 'opened': openable}
 
     def voice_request(self, payload):
         """Call Nuncio's signed-in Grok transport for one voice operation."""
