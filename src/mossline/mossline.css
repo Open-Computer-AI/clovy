@@ -1759,8 +1759,10 @@ span.mossline-transcript-file {
 
 /* The computer view slides in beside the chat while the chat column eases
  * narrower, and back out the same way. Columns animate only while it opens
- * or closes, so dragging its edge stays glued to the pointer. */
-.mossline-agent-layout {
+ * or closes, so dragging its edge stays glued to the pointer. Slack's inbox
+ * shares the layout class but has no computer view and its own rows, so it
+ * keeps its single column; :where keeps this below [data-viewing]. */
+.mossline-agent-layout:where(:not(.mossline-slack)) {
   grid-template-columns: minmax(0, 1fr) 0px 0px;
 }
 
