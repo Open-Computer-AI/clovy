@@ -69,7 +69,7 @@
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
     "@vitest/coverage-v8": "^4.1.10",
-    "agentation": "^3.0.2",
+    "agentation": "^3.1.2",
     "jsdom": "^25.0.1",
     "playwright": "^1.61.1",
     "typescript": "^5.6.3",
