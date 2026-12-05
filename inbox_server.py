@@ -214,6 +214,12 @@ class Inbox:
         self.grok_viewers = {}
         self.grok_voice = None
         self.grok_voice_attempt = 0
+        if dot:
+            dot.on_linked = self.forget_status
+
+    def forget_status(self):
+        with self.lock:
+            self.status_cache = None
 
     def start_grok_voice(self, route):
         if not self.nuncio:

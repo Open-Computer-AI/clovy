@@ -34,6 +34,9 @@ HUMAN_GHOST = re.compile(r'@dots_human=3a[^:]+:' + re.escape(SERVER))
 PROVISION_OWNER = '?' + urlencode({'user_id': OWNER})
 AVATAR_LIMIT = 4 << 20
 ATTACHMENT_LIMIT = 20 << 20  # chatgpt-dots MaxUploadSize
+# How long after a sign-in to look for the new Dot's invite. The bridge sends it
+# about a second after the sign-in finishes.
+INVITE_WATCH = 30
 DOT_ROUTE = re.compile(r'dot(?:-[a-f0-9]{24})?')
 # A custom character Clovy replaced with a preset, kept so it can be put back.
 KEPT_CHARACTERS = 'clovy-kept-characters.json'
@@ -188,14 +191,21 @@ class DotConversation:
         matching = [room for room, events in rooms.items() if self.bridge_channel(events)]
         return matching[0] if len(matching) == 1 else None
 
-    def joined_room_state(self):
+    def accept_invites(self):
+        """Join every room the bridge has invited Clovy to, and say which."""
         scope = {'room': {'timeline': {'limit': 0}, 'state': {'types': ['m.bridge', 'm.room.member']}}}
         rooms = self.matrix('/sync?' + urlencode({'timeout': 0, 'filter': json.dumps(scope)})).get('rooms', {})
+        joined = []
         for room, invite in rooms.get('invite', {}).items():
             events = invite.get('invite_state', {}).get('events', [])
             if any(event.get('type') == 'm.room.member' and event.get('state_key') == OWNER
                    and event.get('sender') == BOT for event in events):
                 self.matrix('/join/' + quote(room, safe=''), body={})
+                joined.append(room)
+        return joined
+
+    def joined_room_state(self):
+        self.accept_invites()
         rooms = {}
         for room in self.matrix('/joined_rooms').get('joined_rooms', []):
             events = self.matrix('/rooms/' + quote(room, safe='') + '/state')
@@ -663,6 +673,9 @@ class DotMatrix(DotConversation):
         self.login = None
         self.login_lock = threading.Lock()
         self.accounts_lock = threading.Lock()
+        # Called when a new sign-in's Dot has been joined, so a cached status
+        # that still says "Waiting for Dot" is not served again.
+        self.on_linked = lambda: None
         self.accounts = {'dot': self}
         # Routes that have a ChatGPT sign-in in the bridge, working or not.
         self.login_routes = set()
@@ -979,6 +992,7 @@ class DotMatrix(DotConversation):
             except DotError as error:
                 failure = error
             else:
+                self.watch_for_invite()
                 return
             # A failed step ends that sign-in on the bridge. Start a fresh one so
             # the same ChatGPT window can try again once the account is fixed.
@@ -987,6 +1001,30 @@ class DotMatrix(DotConversation):
             except DotError:
                 pass
             raise failure
+
+    def watch_for_invite(self):
+        """The bridge invites Clovy to a new Dot's room about a second after the
+        sign-in finishes. Join it here instead of waiting for Clovy to ask for its
+        status, which it does only every few seconds and not while its window is
+        hidden."""
+        threading.Thread(target=self.watch_invites, kwargs={'deadline': time.monotonic() + INVITE_WATCH},
+                         daemon=True).start()
+
+    def watch_invites(self, *, deadline, every=1.0):
+        joined = False
+        while not self.stop_event.is_set() and time.monotonic() < deadline:
+            try:
+                found = self.accept_invites()
+            except (OSError, ValueError, KeyError):
+                found = []
+            if found:
+                joined = True
+                self.on_linked()
+            elif joined:
+                # The bridge sends the Dot's space and room a moment apart; a
+                # look that finds nothing more means both are in.
+                return
+            self.stop_event.wait(every)
 
 
 def login_problem(error):

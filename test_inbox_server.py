@@ -989,6 +989,59 @@ class NewConnectorTests(unittest.TestCase):
             fresh_sync(homeserver)
             self.assertEqual(homeserver.stat().st_mtime_ns, written)
 
+    def test_a_finished_sign_in_joins_the_new_dot_without_waiting_for_clovy(self):
+        connector = DotMatrix()
+        connector.token = 'test-only'
+        connector.login = 'first'
+        with patch.object(connector, 'provision', return_value={'type': 'complete'}):
+            with patch.object(connector, 'watch_for_invite') as watch:
+                connector.finish_login('access', 'session')
+        watch.assert_called_once_with()
+
+        # The bridge creates the Dot's space and room a moment after the sign-in
+        # finishes, so the first look finds nothing and the next finds both.
+        space = '!space:mossline.localhost'
+        chat = '!dot:mossline.localhost'
+        stranger = '!other:mossline.localhost'
+        invited = {'type': 'm.room.member', 'state_key': OWNER, 'sender': BOT}
+        looks = [
+            {},
+            {space: {'invite_state': {'events': [invited]}},
+             chat: {'invite_state': {'events': [invited]}},
+             stranger: {'invite_state': {'events': [{**invited, 'sender': '@someone:else'}]}}},
+            {},
+        ]
+
+        def matrix(endpoint, **kwargs):
+            if endpoint.startswith('/sync?'):
+                return {'rooms': {'invite': looks.pop(0) if looks else {}}}
+            if endpoint.startswith('/join/'):
+                return {}
+            raise AssertionError(endpoint)
+
+        linked = MagicMock()
+        connector.on_linked = linked
+        with patch.object(connector, 'matrix', side_effect=matrix) as api:
+            connector.watch_invites(deadline=time.monotonic() + 5, every=0)
+        joins = [call.args[0] for call in api.call_args_list if call.args[0].startswith('/join/')]
+        self.assertEqual(joins, ['/join/%21space%3Amossline.localhost', '/join/%21dot%3Amossline.localhost'])
+        linked.assert_called_once_with()
+        self.assertEqual(looks, [], 'it stops after a look that finds nothing new')
+
+    def test_the_invite_watch_gives_up_quietly(self):
+        connector = DotMatrix()
+        connector.token = 'test-only'
+        with patch.object(connector, 'matrix', side_effect=OSError('down')) as api:
+            connector.watch_invites(deadline=time.monotonic() + 0.05, every=0.01)
+        self.assertGreater(api.call_count, 1)
+
+    def test_a_linked_dot_drops_the_cached_status(self):
+        dot = DotMatrix()
+        inbox = Inbox('http://127.0.0.1:4391', None, None, dot=dot)
+        inbox.status_cache = {'statuses': {}}
+        dot.on_linked()
+        self.assertIsNone(inbox.status_cache)
+
     def test_failed_dot_sign_in_says_why_and_can_be_tried_again(self):
         from urllib.error import HTTPError
         connector = DotMatrix()
