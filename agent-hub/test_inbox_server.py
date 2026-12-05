@@ -1656,6 +1656,60 @@ class NewConnectorTests(unittest.TestCase):
         self.assertEqual(reply.call_args.args,
                          ({'error': 'ChatGPT did not accept this sign-in. Try Sign in another way.'}, 400))
 
+    def test_signed_out_grok_waits_to_be_asked_before_running_grokbot_again(self):
+        """Each grokbot run while signed out can show a Keychain prompt, so the timer and
+        the app's focus refreshes leave a signed-out Grok alone until someone asks."""
+        connector = Nuncio('/test/grokbot')
+        connector.state = ('Sign in', 'Sign in to Nuncio to reconnect Grok Bot.', False)
+        connector.checked_at = time.monotonic() - 1000
+        with patch('grok_nuncio.threading.Thread') as thread:
+            connector.connection()
+            connector.connection(force=True)
+            thread.assert_not_called()
+            connector.check()
+            thread.assert_called_once()
+        connector.state = ('Connected', 'Using your existing local Nuncio sign-in.', True)
+        connector.checking = False
+        with patch('grok_nuncio.threading.Thread') as thread:
+            connector.connection(force=True)
+            thread.assert_called_once()
+
+    def test_grok_sign_in_routes_need_clovys_session_and_origin(self):
+        routes = {('POST', 'start'): ('start', {'state': 'pending', 'canReopen': False}),
+                  ('GET', 'status'): ('status', {'state': 'linked', 'canReopen': False}),
+                  ('POST', 'open'): ('reopen', {'state': 'pending', 'canReopen': True}),
+                  ('POST', 'cancel'): ('cancel', {'state': 'idle', 'canReopen': False}),
+                  ('POST', 'signout'): ('sign_out', {'state': 'idle', 'canReopen': False, 'removed': True}),
+                  ('GET', 'account'): ('account', {'source': 'app'}),
+                  ('POST', 'check'): ('check', {'ok': True})}
+        for (command, path), (method, answer) in routes.items():
+            signin = unittest.mock.Mock()
+            getattr(signin, method).return_value = answer
+            inbox = Inbox('http://127.0.0.1:4391', None, None, grok_signin=signin)
+            inbox.status_cache = {'cached': True}
+            handler = Handler.__new__(Handler)
+            handler.server = type('Server', (), {'inbox': inbox})()
+            handler.command = command
+            handler.path = '/api/grok/signin/' + path
+            handler.headers = Message()
+            for key, value in {'Host': '127.0.0.1:4391', 'Origin': 'http://evil.example',
+                               'Cookie': f'inbox_session={inbox.session}',
+                               'Content-Type': 'application/json', 'Content-Length': '2'}.items():
+                handler.headers[key] = value
+            handler.rfile = BytesIO(b'{}')
+            with patch.object(handler, 'json') as reply:
+                if command == 'POST':
+                    handler.route()
+                    self.assertEqual(reply.call_args.args[1], 403, path)
+                    getattr(signin, method).assert_not_called()
+                    handler.rfile = BytesIO(b'{}')
+                handler.headers.replace_header('Origin', inbox.origin)
+                handler.route()
+                getattr(signin, method).assert_called_once_with()
+                self.assertEqual(reply.call_args.args, (answer,), path)
+            expected = None if path in ('status', 'signout', 'check') else {'cached': True}
+            self.assertEqual(inbox.status_cache, expected, path)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1895,6 +1895,7 @@ export function Mossline() {
               provider={provider}
               selectProvider={setProvider}
               fo={inbox.fo}
+              avatar={(id) => <Avatar id={id} grok={grok[id]} />}
             />
           </>
         ) : (

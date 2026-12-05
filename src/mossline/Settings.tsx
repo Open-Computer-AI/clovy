@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { StepActions, StepCard } from "../components/onboarding/StepChrome";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import {
@@ -19,6 +19,7 @@ import {
 } from "./model";
 import { DotAccounts } from "./DotAccounts";
 import { FoAccount } from "./FoAccount";
+import { checkGrok, GrokSignIn } from "./GrokSignIn";
 import { GroupSettings } from "./GroupSettings";
 import type { AgentGroup } from "./groups";
 import { inboxRequest } from "./useInbox";
@@ -42,6 +43,8 @@ type Props = {
   provider: Provider | null;
   selectProvider: (value: Provider | null) => void;
   fo?: FoState;
+  /** An agent's avatar as the sidebar draws it. */
+  avatar?: (id: AgentId) => ReactNode;
   groups: AgentGroup[];
   setGroups: (next: AgentGroup[]) => void;
 };
@@ -160,8 +163,10 @@ function LiveSetup({
   recheck,
   back,
   fo,
+  avatar,
 }: {
   fo?: FoState;
+  avatar?: (id: AgentId) => ReactNode;
   id: Provider;
   beeper: string;
   connections: Connections;
@@ -188,7 +193,7 @@ function LiveSetup({
         title={providers[id].label}
         subtitle={
           id === "grok"
-            ? "Use the local Nuncio sign-in on this Mac."
+            ? "Uses the Grok sign-in already on this Mac, or sign in here."
             : id === "imessage"
               ? "Link the chats you already use in Apple Messages on this Mac."
               : id === "fo"
@@ -197,6 +202,9 @@ function LiveSetup({
         }
       >
         {id === "fo" && <FoAccount fo={fo} recheck={recheck} />}
+        {id === "grok" && (
+          <GrokSignIn connections={connections} recheck={recheck} face={avatar?.("grok")} />
+        )}
         {id === "dot" && (
           <DotAccounts ids={targets} connections={connections} open={open} recheck={recheck} />
         )}
@@ -272,7 +280,7 @@ function LiveSetup({
         {notice && <p role="status">{notice}</p>}
         <StepActions
           continueLabel="Check again"
-          onContinue={recheck}
+          onContinue={id === "grok" ? () => void checkGrok(recheck) : recheck}
           onSkip={back}
           skipLabel="Back to connections"
         />
@@ -307,6 +315,7 @@ export function Settings(props: Props) {
         recheck={props.recheck}
         back={back}
         fo={props.fo}
+        avatar={props.avatar}
       />
     );
   }

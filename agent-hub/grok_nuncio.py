@@ -312,7 +312,19 @@ class Nuncio:
 
     def connection(self, force=False):
         with self.lock:
-            if not self.checking and (force or not self.checked_at or time.monotonic() - self.checked_at > 90):
+            # Signed out, every grokbot run falls back to the Grok Bot app's Keychain key and
+            # can show a macOS prompt, so only check() (someone asking) runs it again.
+            signed_out = self.checked_at and self.state[0] == 'Sign in'
+            if not self.checking and not signed_out and (
+                    force or not self.checked_at or time.monotonic() - self.checked_at > 90):
+                self.checking = True
+                threading.Thread(target=self.probe, daemon=True).start()
+            return self.state
+
+    def check(self):
+        """Check the sign-in now, signed out or not: someone asked, or it just changed."""
+        with self.lock:
+            if not self.checking:
                 self.checking = True
                 threading.Thread(target=self.probe, daemon=True).start()
             return self.state

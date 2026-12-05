@@ -2602,6 +2602,16 @@ button.mossline-reply-quote:focus-visible {
   height: var(--control-lg);
   object-fit: contain;
 }
+/* An agent's sidebar avatar, drawn at the row's face size. */
+.mossline-account-face > .mossline-avatar {
+  width: 100%;
+  height: 100%;
+}
+/* The Grok engine draws inside its own padding; enlarge it so the face fills the slot,
+   as the sidebar does at its smaller size. */
+.mossline-account-face > .mossline-grok-svg svg {
+  transform: scale(1.45);
+}
 /* A route with no face of its own (Fo through iMessage) gets a quiet tile the
  * size of an agent's picture. */
 .mossline-account-glyph {

@@ -27,6 +27,7 @@ from dot_characters import CHARACTERS
 from dot_matrix import ATTACHMENT_LIMIT, DOT_ROUTE, DotError, DotMatrix, NoRedirect
 from dot_signin import DotSignIn, SignInError
 from grok_nuncio import GrokError, INSTALLED, Nuncio, VOICE_TOOLS, cached_entry
+from grok_signin import GrokSignIn
 from messages_mac import MacMessages, MessagesError
 from slack_direct import MANIFEST as SLACK_MANIFEST, TIMESTAMP as SLACK_TIMESTAMP, SlackDirect, SlackError
 from wajo_fo import CHAT_ROUTE as FO_CHAT, FoError, WajoFo
@@ -49,6 +50,13 @@ NAMES = {
     'boardy': {'boardy', 'boardy boardman'},
 }
 AGENTS = (*NAMES, 'dot', 'grok')
+GROK_SIGN_IN_ROUTES = {('POST', '/api/grok/signin/start'): 'start',
+                       ('GET', '/api/grok/signin/status'): 'status',
+                       ('POST', '/api/grok/signin/open'): 'reopen',
+                       ('POST', '/api/grok/signin/cancel'): 'cancel',
+                       ('POST', '/api/grok/signin/signout'): 'sign_out',
+                       ('GET', '/api/grok/signin/account'): 'account',
+                       ('POST', '/api/grok/signin/check'): 'check'}
 GROK_ROUTE = re.compile(r'grok-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}')
 GROK_VIEWER_ROUTE = re.compile(r'/grok-viewer/([A-Za-z0-9_-]{32})/(index\.html|(?:core|vendor)/(?:[\w-]+/)*[\w.-]+\.(?:js|wasm))')
 NUNCIO_HEADER = re.compile(
@@ -206,7 +214,8 @@ def grok_messages(entries, route=None):
 
 class Inbox:
     def __init__(self, origin, grokbot, grok_agent, frontend_origin=None, mac_messages=None,
-                 dot=None, nuncio=None, dot_native_key=None, slack=None, fo=None, dot_signin=None):
+                 dot=None, nuncio=None, dot_native_key=None, slack=None, fo=None, dot_signin=None,
+                 grok_signin=None):
         self.origin = origin
         self.write_origins = {origin, frontend_origin} - {None}
         self.grokbot = grokbot
@@ -214,6 +223,7 @@ class Inbox:
         self.mac_messages = mac_messages
         self.dot = dot
         self.nuncio = nuncio
+        self.grok_signin = grok_signin
         self.dot_native_key = dot_native_key
         self.dot_signin = dot_signin
         self.slack = slack
@@ -848,6 +858,16 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         self.json(slack.send(root, self.read_body().get('text')))
                     return
+            grok_signin = self.inbox.grok_signin
+            grok_action = GROK_SIGN_IN_ROUTES.get((self.command, url.path))
+            if grok_signin and grok_action:
+                if self.command == 'POST':
+                    self.read_body()
+                state = getattr(grok_signin, grok_action)()
+                if state.get('state') == 'linked' or grok_action in ('sign_out', 'check'):
+                    self.inbox.status_cache = None
+                self.json(state)
+                return
             fo = self.inbox.fo
             if fo and self.command == 'POST' and url.path == '/api/fo/route':
                 fo.choose(self.read_body().get('route'))
@@ -1140,6 +1160,7 @@ def main():
     if native_key and not grokbot:
         grokbot = shutil.which(INSTALLED)
     nuncio = Nuncio(grokbot, args.grok_agent) if native_key and grokbot else None
+    grok_signin = GrokSignIn(grokbot, on_change=lambda: nuncio.check()) if nuncio else None
     slack = SlackDirect() if native_key else None
     fo = WajoFo() if native_key else None
     signin = DotSignIn(dot) if dot else None
@@ -1153,6 +1174,7 @@ def main():
         inbox = Inbox(
             f'http://127.0.0.1:{server.server_port}', grokbot, args.grok_agent, args.frontend_origin,
             MacMessages() if args.mac_messages else None, dot, nuncio, native_key, slack, fo, signin,
+            grok_signin,
         )
         server.inbox = inbox
         if dot:
@@ -1170,6 +1192,8 @@ def main():
         finally:
             if slack:
                 slack.stop()
+            if grok_signin:
+                grok_signin.cancel()
             if nuncio:
                 nuncio.stop()
             if dot:
