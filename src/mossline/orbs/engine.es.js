@@ -9,5 +9,5 @@ export {
   p as paintFrame,
   k as paintLines,
   i as radiusScale,
-  r as resolvePreset
+  r as resolvePreset,
 };

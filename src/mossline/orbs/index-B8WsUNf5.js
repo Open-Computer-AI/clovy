@@ -23,7 +23,7 @@ function hashD(a, b) {
 }
 function fibDir(i, n) {
   const golden = Math.PI * (3 - Math.sqrt(5));
-  const y = 1 - 2 * (i + 0.5) / n;
+  const y = 1 - (2 * (i + 0.5)) / n;
   const rad = Math.sqrt(1 - y * y);
   const a = i * golden;
   return [rad * Math.cos(a), y, rad * Math.sin(a)];
@@ -94,7 +94,7 @@ function radiusScale(size, pow) {
 const COUNT_PAIRS = [
   ["latRings", "lonDensity"],
   ["rings", "lonDensity"],
-  ["lanes", "segs"]
+  ["lanes", "segs"],
 ];
 const COUNT_KEYS = ["orbitN", "ghostN", "nodeN", "strandN", "signals"];
 const ICON_DENSITY_KEYS = ["iconD"];
@@ -107,7 +107,7 @@ const RADIUS_KEYS = [
   "partR",
   "partRDepth",
   "nodeR",
-  "nodeRDepth"
+  "nodeRDepth",
 ];
 function scaleCounts(opts, scale) {
   const out = { ...opts };
@@ -170,7 +170,7 @@ const BASE_PROFILES = {
     inkFar: 0.62,
     inkSpan: 0.54,
     rsPow: 0.6,
-    rMin: 0.3
+    rMin: 0.3,
   },
   orbits: {
     orbitN: 12,
@@ -181,7 +181,7 @@ const BASE_PROFILES = {
     partR: 1.2,
     partRDepth: 1.6,
     rsPow: 0.6,
-    rMin: 0.3
+    rMin: 0.3,
   },
   rubik: {
     latRings: 15,
@@ -193,7 +193,7 @@ const BASE_PROFILES = {
     inkFar: 0.62,
     inkSpan: 0.54,
     rsPow: 0.6,
-    rMin: 0.3
+    rMin: 0.3,
   },
   wave: {
     rings: 15,
@@ -201,7 +201,7 @@ const BASE_PROFILES = {
     rBase: 0.6,
     rDepth: 1.7,
     rsPow: 0.6,
-    rMin: 0.3
+    rMin: 0.3,
   },
   web: {
     nodeN: 30,
@@ -211,7 +211,7 @@ const BASE_PROFILES = {
     nodeRDepth: 1.8,
     lineW: 0.8,
     rsPow: 0.6,
-    rMin: 0.3
+    rMin: 0.3,
   },
   braid: {
     strandN: 52,
@@ -220,7 +220,7 @@ const BASE_PROFILES = {
     rBase: 1.2,
     rDepth: 1.8,
     rsPow: 0.6,
-    rMin: 0.3
+    rMin: 0.3,
   },
   ribbon: {
     lanes: 5,
@@ -229,7 +229,7 @@ const BASE_PROFILES = {
     rBase: 1.1,
     rDepth: 1.7,
     rsPow: 0.6,
-    rMin: 0.3
+    rMin: 0.3,
   },
   // ring shares ribbon's painter; faceOn cancels the camera tilt and moves
   // the undulation onto the radius, and there is no ghost sphere behind it
@@ -241,18 +241,18 @@ const BASE_PROFILES = {
     rBase: 1.1,
     rDepth: 1.7,
     rsPow: 0.6,
-    rMin: 0.3
+    rMin: 0.3,
   },
   morph: {
     rDot: 0.021,
     iconD: 1,
-    rMin: 0.25
-  }
+    rMin: 0.25,
+  },
 };
 const frameBraid = (size, t, o) => {
   const cx = size / 2;
   const cy = size / 2;
-  const R = size / 2 * 0.76;
+  const R = (size / 2) * 0.76;
   const pt = makeProj(t * 0.4, 0.3, cx, cy, 1);
   const rs = radiusScale(size, o.rsPow ?? 0.6);
   const dots = [];
@@ -266,7 +266,7 @@ const frameBraid = (size, t, o) => {
   const strandN = o.strandN ?? 52;
   const turns = o.turns ?? 3;
   for (let s = 0; s < 3; s++) {
-    const phase = s / 3 * 2 * Math.PI;
+    const phase = (s / 3) * 2 * Math.PI;
     for (let i = 0; i < strandN; i++) {
       const u = (frac(i / strandN + t * 0.045) * 2 - 1) * 0.96;
       const surf = Math.sqrt(Math.max(0, 1 - u * u));
@@ -282,7 +282,7 @@ const frameBraid = (size, t, o) => {
         z: zr,
         r: ((o.rBase ?? 1.2) + (o.rDepth ?? 1.8) * depth) * rs,
         white: 0.55 - 0.45 * depth,
-        a: endFade * (0.45 + 0.55 * depth)
+        a: endFade * (0.45 + 0.55 * depth),
       });
     }
   }
@@ -345,7 +345,7 @@ function makeMoves(count) {
     const axis = Math.min(2, Math.floor(hashD(i, 2.3) * 3));
     const lo = -1 + 0.5 * Math.min(3, Math.floor(hashD(i, 5.9) * 4));
     const dir = hashD(i, 7.7) < 0.5 ? 1 : -1;
-    moves.push({ axis, lo, hi: lo + 0.5, ang: dir * Math.PI / 2 });
+    moves.push({ axis, lo, hi: lo + 0.5, ang: (dir * Math.PI) / 2 });
   }
   return moves;
 }
@@ -353,7 +353,7 @@ const frameGlobe = (size, t, o) => {
   const spin = 0.5;
   const cx = size / 2;
   const cy = size / 2;
-  const radius = size / 2 * 0.82;
+  const radius = (size / 2) * 0.82;
   const tilt = 0.4 + 0.06 * Math.sin(t * 0.35);
   const pt = makeProj(t * spin, tilt, cx, cy, radius);
   const scan = t * (spin + (1.7 - spin) * (o.scanMul ?? 1));
@@ -363,12 +363,12 @@ const frameGlobe = (size, t, o) => {
   const latRings = o.latRings ?? 17;
   const lonDensity = o.lonDensity ?? 44;
   for (let li = 0; li <= latRings; li++) {
-    const lat = -Math.PI / 2 + li / latRings * Math.PI;
+    const lat = -Math.PI / 2 + (li / latRings) * Math.PI;
     const cosLat = Math.cos(lat);
     const sinLat = Math.sin(lat);
     const lonCount = Math.max(1, Math.round(Math.abs(cosLat) * lonDensity));
     for (let lj = 0; lj < lonCount; lj++) {
-      const lon = lj / lonCount * 2 * Math.PI;
+      const lon = (lj / lonCount) * 2 * Math.PI;
       const [px, py, z] = pt(cosLat * Math.cos(lon), sinLat, cosLat * Math.sin(lon));
       const depth = (z + 1) / 2;
       const d = angleDelta(lon + t * spin, scan);
@@ -380,7 +380,7 @@ const frameGlobe = (size, t, o) => {
         r: ((o.rBase ?? 0.6) + (o.rDepth ?? 1.7) * depth + (o.rBoost ?? 1) * boost) * rs,
         white: (o.inkFar ?? 0.62) - (o.inkSpan ?? 0.54) * depth,
         // dimBase < 1 fades un-scanned dots so the meridian reads clearly
-        a: dimBase + (1 - dimBase) * Math.min(1, boost)
+        a: dimBase + (1 - dimBase) * Math.min(1, boost),
       });
     }
   }
@@ -389,7 +389,7 @@ const frameGlobe = (size, t, o) => {
 const frameRubik = (size, t, o) => {
   const cx = size / 2;
   const cy = size / 2;
-  const R = size / 2 * 0.82;
+  const R = (size / 2) * 0.82;
   const pt = makeProj(t * 0.55, 0.35 + 0.1 * Math.sin(t * 0.9), cx, cy, R);
   const rs = radiusScale(size, o.rsPow ?? 0.6);
   const moveCount = o.moveCount ?? 14;
@@ -399,21 +399,26 @@ const frameRubik = (size, t, o) => {
   const latRings = o.latRings ?? 15;
   const lonDensity = o.lonDensity ?? 40;
   for (let li = 0; li <= latRings; li++) {
-    const lat = -Math.PI / 2 + li / latRings * Math.PI;
+    const lat = -Math.PI / 2 + (li / latRings) * Math.PI;
     const cosLat = Math.cos(lat);
     const sinLat = Math.sin(lat);
     const lonCount = Math.max(1, Math.round(Math.abs(cosLat) * lonDensity));
     for (let lj = 0; lj < lonCount; lj++) {
-      const lon = lj / lonCount * 2 * Math.PI;
-      const [x, y, z, inActive] = applyMoves([cosLat * Math.cos(lon), sinLat, cosLat * Math.sin(lon)], moves, sc);
+      const lon = (lj / lonCount) * 2 * Math.PI;
+      const [x, y, z, inActive] = applyMoves(
+        [cosLat * Math.cos(lon), sinLat, cosLat * Math.sin(lon)],
+        moves,
+        sc,
+      );
       const [px, py, zr] = pt(x, y, z);
       const depth = (zr + 1) / 2;
       dots.push({
         x: px,
         y: py,
         z: zr,
-        r: ((o.rBase ?? 0.6) + (o.rDepth ?? 1.7) * depth + (inActive ? o.rActive ?? 0.3 : 0)) * rs,
-        white: (o.inkFar ?? 0.62) - (o.inkSpan ?? 0.54) * depth - (inActive ? 0.14 : 0)
+        r:
+          ((o.rBase ?? 0.6) + (o.rDepth ?? 1.7) * depth + (inActive ? (o.rActive ?? 0.3) : 0)) * rs,
+        white: (o.inkFar ?? 0.62) - (o.inkSpan ?? 0.54) * depth - (inActive ? 0.14 : 0),
       });
     }
   }
@@ -422,21 +427,21 @@ const frameRubik = (size, t, o) => {
 const frameWave = (size, t, o) => {
   const cx = size / 2;
   const cy = size / 2;
-  const R = size / 2 * 0.874;
+  const R = (size / 2) * 0.874;
   const pt = makeProj(t * 0.18, 0.38, cx, cy, 1);
   const rs = radiusScale(size, o.rsPow ?? 0.6);
   const dots = [];
   const rings = o.rings ?? 15;
   const lonDensity = o.lonDensity ?? 40;
   for (let ri = 0; ri <= rings; ri++) {
-    const lat = -Math.PI / 2 + ri / rings * Math.PI;
+    const lat = -Math.PI / 2 + (ri / rings) * Math.PI;
     const cosLat = Math.cos(lat);
     const sinLat = Math.sin(lat);
     const w = 0.62 * Math.sin(t * 2.1 - ri * 0.52) + 0.38 * Math.sin(t * 1.27 + ri * 0.83);
     const rr = R * (0.88 + 0.105 * w);
     const lonCount = Math.max(1, Math.round(Math.abs(cosLat) * lonDensity));
     for (let lj = 0; lj < lonCount; lj++) {
-      const lon = lj / lonCount * 2 * Math.PI;
+      const lon = (lj / lonCount) * 2 * Math.PI;
       const [px, py, z] = pt(cosLat * Math.cos(lon) * rr, sinLat * rr, cosLat * Math.sin(lon) * rr);
       const depth = (z / R + 1) / 2;
       const crest = Math.max(0, w);
@@ -445,7 +450,7 @@ const frameWave = (size, t, o) => {
         y: py,
         z,
         r: ((o.rBase ?? 0.6) + (o.rDepth ?? 1.7) * depth) * (1 + 0.4 * crest) * rs,
-        white: 0.66 - 0.56 * depth - 0.1 * crest
+        white: 0.66 - 0.56 * depth - 0.1 * crest,
       });
     }
   }
@@ -485,14 +490,14 @@ const CIRCLE = (f) => {
 const TRIANGLE = polyPath([
   [0, -0.26],
   [0.24, 0.16],
-  [-0.24, 0.16]
+  [-0.24, 0.16],
 ]);
 const SQUARE = polyPath([
   [0, -0.2],
   [0.2, -0.2],
   [0.2, 0.2],
   [-0.2, 0.2],
-  [-0.2, -0.2]
+  [-0.2, -0.2],
 ]);
 const CYCLE = [CIRCLE, TRIANGLE, SQUARE];
 function morphN(d) {
@@ -536,7 +541,7 @@ const frameMorph = (size, t, o) => {
   let seg = 0;
   let acc = 0;
   for (let k2 = 0; k2 < n; k2++) {
-    const target = k2 / n * total;
+    const target = (k2 / n) * total;
     while (acc + L[seg] < target && seg < M - 1) {
       acc += L[seg];
       seg++;
@@ -551,7 +556,7 @@ const frameMorph = (size, t, o) => {
       y: c2 + y * size,
       z: 0,
       r: Math.max(0.35, re * size),
-      white: 0.1
+      white: 0.1,
     });
   }
   return finalizeFrame(dots, [], o.rMin);
@@ -559,7 +564,7 @@ const frameMorph = (size, t, o) => {
 const frameOrbits = (size, t, o) => {
   const cx = size / 2;
   const cy = size / 2;
-  const R = size / 2 * 0.82;
+  const R = (size / 2) * 0.82;
   const pt = makeProj(t * 0.12, 0.3, cx, cy, 1);
   const rs = radiusScale(size, o.rsPow ?? 0.6);
   const dots = [];
@@ -587,11 +592,11 @@ const frameOrbits = (size, t, o) => {
     const vz = nx * uy - ny * ux;
     const speed = (0.25 + 0.55 * h3) * (h3 > 0.5 ? 1 : -1);
     for (let k = 0; k < ghostN; k++) {
-      const a = k / ghostN * 2 * Math.PI;
+      const a = (k / ghostN) * 2 * Math.PI;
       const [px, py, z] = pt(
         (ux * Math.cos(a) + vx * Math.sin(a)) * ro,
         (uy * Math.cos(a) + vy * Math.sin(a)) * ro,
-        (uz * Math.cos(a) + vz * Math.sin(a)) * ro
+        (uz * Math.cos(a) + vz * Math.sin(a)) * ro,
       );
       const depth = (z / ro + 1) / 2;
       dots.push({
@@ -600,15 +605,15 @@ const frameOrbits = (size, t, o) => {
         z,
         r: (o.ghostR ?? 0.9) * rs,
         white: 0.72,
-        a: (o.ghostA ?? 0.5) * (0.4 + 0.6 * depth)
+        a: (o.ghostA ?? 0.5) * (0.4 + 0.6 * depth),
       });
     }
     for (let m = 0; m < particles; m++) {
-      const a = t * speed + m / particles * 2 * Math.PI + h2 * 6;
+      const a = t * speed + (m / particles) * 2 * Math.PI + h2 * 6;
       const [px, py, z] = pt(
         (ux * Math.cos(a) + vx * Math.sin(a)) * ro,
         (uy * Math.cos(a) + vy * Math.sin(a)) * ro,
-        (uz * Math.cos(a) + vz * Math.sin(a)) * ro
+        (uz * Math.cos(a) + vz * Math.sin(a)) * ro,
       );
       const depth = (z / ro + 1) / 2;
       dots.push({
@@ -616,7 +621,7 @@ const frameOrbits = (size, t, o) => {
         y: py,
         z,
         r: ((o.partR ?? 1.2) + (o.partRDepth ?? 1.6) * depth) * rs,
-        white: 0.3 - 0.22 * depth
+        white: 0.3 - 0.22 * depth,
       });
     }
   }
@@ -625,7 +630,7 @@ const frameOrbits = (size, t, o) => {
 const frameRibbon = (size, t, o) => {
   const cx = size / 2;
   const cy = size / 2;
-  const R = size / 2 * 0.78;
+  const R = (size / 2) * 0.78;
   const spin = o.spin ?? 1;
   const camTilt = 0.3;
   const pt = makeProj(t * 0.1 * spin, camTilt, cx, cy, 1);
@@ -658,8 +663,10 @@ const frameRibbon = (size, t, o) => {
     const laneOff = (w - (lanes - 1) / 2) * 0.075;
     const edge = Math.abs(w - (lanes - 1) / 2) / Math.max(1, (lanes - 1) / 2);
     for (let k = 0; k < segs; k++) {
-      const a = k / segs * 2 * Math.PI;
-      const wob = (0.16 * Math.sin(a * 3 - t * 1.7 + w * 0.22) + 0.07 * Math.sin(a * 5 + t * 1.1)) * (o.wobMul ?? 1);
+      const a = (k / segs) * 2 * Math.PI;
+      const wob =
+        (0.16 * Math.sin(a * 3 - t * 1.7 + w * 0.22) + 0.07 * Math.sin(a * 5 + t * 1.1)) *
+        (o.wobMul ?? 1);
       const radial = o.faceOn ? 1 + wob : 1;
       const off = o.faceOn ? laneOff : laneOff + wob;
       const x = ux * Math.cos(a) + vx * Math.sin(a) + nx * off;
@@ -667,7 +674,7 @@ const frameRibbon = (size, t, o) => {
       const z = uz * Math.cos(a) + vz * Math.sin(a) + nz * off;
       const l = Math.sqrt(x * x + y * y + z * z);
       const rr = baseR * radial;
-      const [px, py, zr] = pt(x / l * rr, y / l * rr, z / l * rr);
+      const [px, py, zr] = pt((x / l) * rr, (y / l) * rr, (z / l) * rr);
       const depth = (zr / R + 1) / 2;
       dots.push({
         x: px,
@@ -675,7 +682,7 @@ const frameRibbon = (size, t, o) => {
         z: zr,
         r: ((o.rBase ?? 1.1) + (o.rDepth ?? 1.7) * depth) * (1 - 0.25 * edge) * rs,
         white: 0.52 - 0.44 * depth + 0.18 * edge,
-        a: 0.4 + 0.6 * depth
+        a: 0.4 + 0.6 * depth,
       });
     }
   }
@@ -684,7 +691,7 @@ const frameRibbon = (size, t, o) => {
 const frameWeb = (size, t, o) => {
   const cx = size / 2;
   const cy = size / 2;
-  const R = size / 2 * 0.8 * (o.spread ?? 1);
+  const R = (size / 2) * 0.8 * (o.spread ?? 1);
   const pt = makeProj(t * 0.12, 0.32, cx, cy, R);
   const rs = radiusScale(size, o.rsPow ?? 0.6);
   const nodeN = o.nodeN ?? 30;
@@ -719,7 +726,7 @@ const frameWeb = (size, t, o) => {
         y2,
         white: 0.42,
         a: (1 - dist / thr) * (0.3 + 0.55 * depth),
-        w: Math.max(0.6, (o.lineW ?? 0.8) * rs)
+        w: Math.max(0.6, (o.lineW ?? 0.8) * rs),
       });
     }
   }
@@ -732,7 +739,7 @@ const frameWeb = (size, t, o) => {
       y: py,
       z,
       r: (nodeR + nodeRDepth * depth) * pulse * rs,
-      white: 0.55 - 0.45 * depth
+      white: 0.55 - 0.45 * depth,
     });
   }
   const signals = o.signals ?? 5;
@@ -754,7 +761,7 @@ const frameWeb = (size, t, o) => {
       z: zr,
       r: (nodeR * 1.5 + nodeRDepth * depth) * rs,
       white: 0.05,
-      a: 0.5 + 0.5 * depth
+      a: 0.5 + 0.5 * depth,
     });
   }
   return finalizeFrame(dots, lines, o.rMin);
@@ -769,13 +776,13 @@ const MODE_FRAMES = {
   ribbon: frameRibbon,
   // ring shares ribbon's geometry — the `faceOn` profile flag switches it
   ring: frameRibbon,
-  morph: frameMorph
+  morph: frameMorph,
 };
 const MODE_DRAWS = Object.fromEntries(
   Object.entries(MODE_FRAMES).map(([key, frame]) => [
     key,
-    (ctx, size, t, dark, opts) => paintFrame(ctx, frame(size, t, opts), dark)
-  ])
+    (ctx, size, t, dark, opts) => paintFrame(ctx, frame(size, t, opts), dark),
+  ]),
 );
 const STATE_TO_MODE = {
   working: "orbits",
@@ -786,54 +793,74 @@ const STATE_TO_MODE = {
   weaving: "braid",
   composing: "ribbon",
   breathing: "ring",
-  shaping: "morph"
+  shaping: "morph",
 };
 const PRESETS = {
   orbits: {
     64: { speed: 1.885, count: 1, size: 1 },
     32: { speed: 2.9072, count: 0.4251, size: 1.6849 },
-    20: { speed: 3.9, count: 0.238, size: 2.4 }
+    20: { speed: 3.9, count: 0.238, size: 2.4 },
   },
   globe: {
     64: { speed: 2.015, count: 0.42, size: 1.15, extra: { scanMul: 4.08, dimBase: 0.45 } },
     32: { speed: 2.3803, count: 0.1839, size: 1.4769, extra: { scanMul: 4.2301, dimBase: 0.45 } },
-    20: { speed: 2.665, count: 0.105, size: 1.75, extra: { scanMul: 4.335, dimBase: 0.45 } }
+    20: { speed: 2.665, count: 0.105, size: 1.75, extra: { scanMul: 4.335, dimBase: 0.45 } },
   },
   rubik: {
     64: { speed: 1.82, count: 0.35, size: 1.05 },
     32: { speed: 1.8964, count: 0.1537, size: 1.4951 },
-    20: { speed: 1.95, count: 0.088, size: 1.9 }
+    20: { speed: 1.95, count: 0.088, size: 1.9 },
   },
   wave: {
     64: { speed: 4.388, count: 0.341, size: 1 },
     32: { speed: 4.1512, count: 0.169, size: 1.3232 },
-    20: { speed: 3.998, count: 0.105, size: 1.6 }
+    20: { speed: 3.998, count: 0.105, size: 1.6 },
   },
   web: {
     64: { speed: 3.315, count: 1.35, size: 0.95 },
     32: { speed: 5.0104, count: 0.4942, size: 1.2571 },
-    20: { speed: 6.63, count: 0.25, size: 1.52 }
+    20: { speed: 6.63, count: 0.25, size: 1.52 },
   },
   braid: {
     64: { speed: 1.625, count: 0.5, size: 1 },
     32: { speed: 2.2234, count: 0.2056, size: 1.2011 },
-    20: { speed: 2.75, count: 0.1125, size: 1.36 }
+    20: { speed: 2.75, count: 0.1125, size: 1.36 },
   },
   ribbon: {
     64: { speed: 2.34, count: 0.25, size: 0.85, extra: { spin: 0, bandMul: 3.9, wobMul: 1 } },
-    32: { speed: 2.7776, count: 0.0969, size: 0.9766, extra: { spin: 0, bandMul: 4.49, wobMul: 1 } },
-    20: { speed: 3.12, count: 0.051, size: 1.073, extra: { spin: 0, bandMul: 4.94, wobMul: 1 } }
+    32: {
+      speed: 2.7776,
+      count: 0.0969,
+      size: 0.9766,
+      extra: { spin: 0, bandMul: 4.49, wobMul: 1 },
+    },
+    20: { speed: 3.12, count: 0.051, size: 1.073, extra: { spin: 0, bandMul: 4.94, wobMul: 1 } },
   },
   ring: {
-    64: { speed: 3.24, count: 0.25, size: 0.956, extra: { spin: 0, bandMul: 3.627, wobMul: 0.368 } },
-    32: { speed: 3.5517, count: 0.0678, size: 1.31, extra: { spin: 0, bandMul: 3.8265, wobMul: 0.4751 } },
-    20: { speed: 3.78, count: 0.028, size: 1.622, extra: { spin: 0, bandMul: 3.968, wobMul: 0.565 } }
+    64: {
+      speed: 3.24,
+      count: 0.25,
+      size: 0.956,
+      extra: { spin: 0, bandMul: 3.627, wobMul: 0.368 },
+    },
+    32: {
+      speed: 3.5517,
+      count: 0.0678,
+      size: 1.31,
+      extra: { spin: 0, bandMul: 3.8265, wobMul: 0.4751 },
+    },
+    20: {
+      speed: 3.78,
+      count: 0.028,
+      size: 1.622,
+      extra: { spin: 0, bandMul: 3.968, wobMul: 0.565 },
+    },
   },
   morph: {
     64: { speed: 2.405, count: 0.702, size: 0.395, extra: { spread: 1.45 } },
     32: { speed: 2.2057, count: 0.5937, size: 0.6916, extra: { spread: 1.45 } },
-    20: { speed: 2.08, count: 0.53, size: 1.011, extra: { spread: 1.45 } }
-  }
+    20: { speed: 2.08, count: 0.53, size: 1.011, extra: { spread: 1.45 } },
+  },
 };
 const cache = /* @__PURE__ */ new Map();
 function resolvePreset(state, size) {
@@ -869,5 +896,5 @@ export {
   paintFrame as p,
   resolvePreset as r,
   scaleCounts as s,
-  vnoise as v
+  vnoise as v,
 };
