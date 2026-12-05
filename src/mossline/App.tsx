@@ -1,5 +1,7 @@
 import { isTauri } from "@tauri-apps/api/core";
+import { IconArrowCornerDownRight } from "central-icons/IconArrowCornerDownRight";
 import { IconArrowDown } from "central-icons/IconArrowDown";
+import { IconArrowUndoUp } from "central-icons/IconArrowUndoUp";
 import { IconArrowUp } from "central-icons/IconArrowUp";
 import { IconCall } from "central-icons/IconCall";
 import { IconCallCancel } from "central-icons/IconCallCancel";
@@ -7,8 +9,11 @@ import { IconChevronDownSmall } from "central-icons/IconChevronDownSmall";
 import { IconChevronLeftSmall } from "central-icons/IconChevronLeftSmall";
 import { IconCrossSmall } from "central-icons/IconCrossSmall";
 import { IconGlobe } from "central-icons/IconGlobe";
+import { IconPencil } from "central-icons/IconPencil";
+import { IconPlusSmall } from "central-icons/IconPlusSmall";
 import { IconSettingsGear4 } from "central-icons/IconSettingsGear4";
 import { IconStudioDisplay } from "central-icons/IconStudioDisplay";
+import { IconTrashCan } from "central-icons/IconTrashCan";
 import {
   type CSSProperties,
   Fragment,
@@ -37,6 +42,7 @@ import {
   AgentComposerAttachFiles,
 } from "../components/agent/composer/AgentComposerAttachmentControls";
 import { ClovyWordmark } from "../components/brand/ClovyLogo";
+import { SidebarContextMenu } from "../components/sidebar/Sidebar";
 import { CommandPrompt, SidebarSearch } from "../components/sidebar/SidebarSearch";
 import { HoverTip } from "../components/ui/HoverTip";
 import { Spinner } from "../components/ui/Spinner";
@@ -45,11 +51,32 @@ import { clovyHomeDayKey, clovyHomeDayLabel } from "../lib/clovy-home";
 import { isMacLikePlatform, isPrimaryShortcut } from "../lib/platform";
 import { useDismiss } from "../lib/use-dismiss";
 import { useScrollFade } from "../lib/use-scroll-fade";
-import { AgentEditor, type EditorTarget } from "./AgentEditor";
+import { AgentEditor, type AvatarPreview, type EditorTarget } from "./AgentEditor";
 import { BrowserResizeHandle } from "./BrowserResizeHandle";
 import { CallPanel } from "./CallPanel";
+import { DotCharacter } from "./DotCharacter";
+import { GrokAvatar } from "./GrokAvatar";
 import { MessageMedia, ReplyQuoteRow } from "./MessageMedia";
+import {
+  type DotWorkingStatus,
+  mapDotActivityKind,
+  OrbitActivityKind,
+  type OrbitActivityKindValue,
+} from "./orbitState";
 import { FACES, flyFamily } from "./familyMotion";
+import { type AgentActivity, GroupPeek } from "./GroupPeek";
+import {
+  type AgentGroup,
+  createGroup,
+  deleteGroup,
+  groupFoldKey,
+  groupOf,
+  moveToGroup,
+  NEW_GROUP_NAME,
+  renameGroup,
+  savedGroups,
+  ungroup,
+} from "./groups";
 import { prefersReducedMotion, usePresence, VIEWER_MS } from "./motion";
 import { DotComputer } from "./DotComputer";
 import { GrokComputer } from "./GrokComputer";
@@ -63,6 +90,7 @@ import {
 import {
   type AgentId,
   agentIds,
+  agentFamily,
   agentInfo,
   type Appearance,
   type Connection,
@@ -71,10 +99,12 @@ import {
   type DotProfile,
   type Entry,
   familyLabels,
+  type FoChat,
   foldFrom,
   type GrokPresentation,
   isBuiltinAgent,
   isDot,
+  isFoChat,
   isGrok,
   localValue,
   matchesAgent,
@@ -88,6 +118,7 @@ import {
   syncLabels,
   type SyncPhase,
   unreadCount,
+  usingFoAccount,
 } from "./model";
 import { Settings } from "./Settings";
 import { SlackInbox } from "./SlackInbox";
@@ -102,70 +133,90 @@ import {
   Tapbacks,
   VoiceRun,
 } from "./TranscriptRows";
-import { useInbox } from "./useInbox";
+import { type DropTarget, useAgentDrag } from "./useAgentDrag";
+import { inboxRequest, useInbox } from "./useInbox";
 import { UnreadCount, unreadLabel } from "./UnreadCount";
 import { useSlackInbox } from "./useSlackInbox";
 
 type View = "settings" | "instinctSlack" | AgentId;
 
 const grokActivityLabels = { idle: "Idle", working: "Working", waiting: "Waiting for input" };
-const grokShapes = new Set([
-  "blob",
-  "sphere",
-  "pebble",
-  "squircle",
-  "tablet",
-  "wedge",
-  "hex",
-  "cloud",
-  "teardrop",
-]);
 
 /** In sample mode, how many replies each unread sample chat shows. */
 const sampleUnreadCounts: Partial<Record<AgentId, number>> = { fo: 3, dot: 1 };
+
+function dotActivityKind(
+  entries: Entry[],
+  typing?: boolean,
+  status?: DotWorkingStatus | null,
+): OrbitActivityKindValue {
+  const hasOpenAsk = entries.some(
+    (entry) => "self" in entry && !entry.self && entry.event?.type === "ask",
+  );
+  return mapDotActivityKind({ status, typing, hasOpenAsk });
+}
 
 function Avatar({
   id,
   dot,
   dotTyping,
+  dotActivity,
+  dotPreview,
   grok,
   animate = false,
+  live3d = false,
+  interactive = false,
+  presentation = "avatar",
 }: {
   id: AgentId;
   dot?: DotProfile;
   dotTyping?: boolean;
+  dotActivity?: OrbitActivityKindValue;
+  dotPreview?: Extract<AvatarPreview, { kind: "dot" }>;
   grok?: GrokPresentation;
   animate?: boolean;
+  live3d?: boolean;
+  interactive?: boolean;
+  presentation?: "avatar" | "editor";
 }) {
   const profile = grok?.profile;
-  if (isGrok(id) && profile?.shape && grokShapes.has(profile.shape) && profile.color) {
+  if (isGrok(id) && profile?.shape && profile.color) {
     return (
-      <span
-        className="mossline-avatar mossline-grok-avatar"
-        data-shape={profile.shape}
-        data-activity={grok?.activity ?? undefined}
-        data-animate={animate || undefined}
-        style={{ color: profile.color }}
-        aria-hidden="true"
-      >
-        <i />
-      </span>
+      <GrokAvatar
+        shape={profile.shape}
+        color={profile.color}
+        activity={grok?.activity}
+        animate={animate}
+        interactive={interactive}
+      />
     );
   }
-  const fallback = `/agent-icons/${isGrok(id) ? "grok" : isDot(id) ? "dot" : id}.png`;
-  const avatar = isDot(id) ? dot?.avatar : undefined;
+  const fallback = `/agent-icons/${isGrok(id) ? "grok" : isDot(id) ? "dot" : isFoChat(id) ? "fo" : id}.png`;
+  if (isDot(id)) {
+    const appearance = dotPreview !== undefined ? dotPreview.appearance : dot?.appearance;
+    const avatarSrc = dotPreview?.avatar ?? dot?.avatar;
+    const activityKind =
+      dotActivity ?? (dotTyping ? OrbitActivityKind.Working : OrbitActivityKind.None);
+    return (
+      <DotCharacter
+        appearance={appearance}
+        avatarSrc={avatarSrc}
+        fallbackSrc={fallback}
+        activityKind={activityKind}
+        presentation={presentation}
+        live={
+          live3d ||
+          presentation === "editor" ||
+          (animate && activityKind !== OrbitActivityKind.None)
+        }
+        interactive={live3d && presentation === "avatar"}
+        dataAgent={id}
+        dataResponding={Boolean(dotTyping && animate)}
+      />
+    );
+  }
   return (
-    <img
-      className={isDot(id) ? "mossline-avatar mossline-dot-avatar" : "mossline-avatar"}
-      data-agent={id}
-      src={avatar || fallback}
-      data-responding={isDot(id) && dotTyping && animate ? true : undefined}
-      onError={(event) => {
-        if (event.currentTarget.getAttribute("src") === avatar) event.currentTarget.src = fallback;
-      }}
-      alt=""
-      draggable={false}
-    />
+    <img className="mossline-avatar" data-agent={id} src={fallback} alt="" draggable={false} />
   );
 }
 
@@ -445,10 +496,13 @@ function Thread({
   retry,
   bots,
   actions,
+  working,
 }: {
   id: AgentId;
   name: string;
   entries: Entry[];
+  /** A Dot that is replying right now, and what it says it is doing, if anything. */
+  working?: { status: string };
   bots?: Partial<Record<AgentId, GrokPresentation>>;
   /** A live Grok bot's cards and files, when Clovy may act on them. */
   actions?: GrokActions;
@@ -587,6 +641,21 @@ function Thread({
                       : syncLabels[phase]}
                 </h2>
                 {phase === "syncing" && <p>Loading recent messages from {name}.</p>}
+                {(phase === "syncing" || phase === "checking") && (
+                  <div className="mossline-thread-skeleton" aria-hidden="true">
+                    <div className="mossline-skeleton-row mossline-skeleton-row-self">
+                      <span className="mossline-skeleton mossline-skeleton-bubble" />
+                    </div>
+                    <div className="mossline-skeleton-row">
+                      <span className="mossline-skeleton mossline-skeleton-line" />
+                      <span className="mossline-skeleton mossline-skeleton-line mossline-skeleton-line-md" />
+                      <span className="mossline-skeleton mossline-skeleton-line mossline-skeleton-line-sm" />
+                    </div>
+                    <div className="mossline-skeleton-row mossline-skeleton-row-self">
+                      <span className="mossline-skeleton mossline-skeleton-bubble mossline-skeleton-bubble-sm" />
+                    </div>
+                  </div>
+                )}
                 {phase === "setup" && (
                   <>
                     <p>{connection?.detail}</p>
@@ -724,14 +793,15 @@ function Thread({
             })}
             <AgentThinking
               variant="typing-bubble"
-              visible={Boolean(pending)}
+              visible={Boolean(pending || working)}
               animate={animate}
+              status={pending?.state === "queued" ? undefined : working?.status || undefined}
               label={
                 pending?.state === "queued"
                   ? "Queued"
                   : pending?.state === "sending"
                     ? "Sending…"
-                    : "Waiting for reply"
+                    : working?.status || "Waiting for reply"
               }
             />
           </div>
@@ -775,14 +845,33 @@ export function Mossline() {
     localValue("appearance", "system"),
   );
   const [showOrb, setShowOrb] = useState(() => localValue("showOrb", true));
-  const [folds, setFolds] = useState<Partial<Record<SidebarFamily, boolean>>>(() =>
+  // Service families fold under their own name; your groups under groupFoldKey().
+  const [folds, setFolds] = useState<Partial<Record<SidebarFamily | string, boolean>>>(() =>
     localValue("sidebarFolds", {}),
   );
+  const [groups, setGroups] = useState<AgentGroup[]>(() =>
+    savedGroups(localValue<unknown>("agentGroups", null)),
+  );
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [rowMenu, setRowMenu] = useState<
+    | { kind: "agent"; id: AgentId; anchor: HTMLElement }
+    | { kind: "group"; id: string; anchor: HTMLElement }
+    | null
+  >(null);
+  const [peek, setPeek] = useState<{ key: string; anchor: HTMLElement } | null>(null);
+  const peekTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const agentList = useRef<HTMLElement>(null);
+  // Only the agent list scrolls; it fades at an edge with more beyond it.
+  const agentFade = useScrollFade(agentList);
+  const renameCancelled = useRef(false);
+  const closeRowMenu = useCallback(() => setRowMenu(null), []);
+  useDismiss(null, rowMenu !== null, closeRowMenu, { pointerEvent: "click" });
   const [drafts, setDrafts] = useState(() => localValue<Record<string, string>>("drafts", {}));
   const [attachments, setAttachments] = useState<Partial<Record<string, File>>>({});
   const [linked, setLinked] = useState<AgentId[]>(() => localValue("sampleLinked", []));
   const [sampleUnread, setSampleUnread] = useState<AgentId[]>(["fo", "dot"]);
   const [provider, setProvider] = useState<Provider | null>(null);
+  const [foNotice, setFoNotice] = useState("");
   const search = useRef<HTMLInputElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const browserButton = useRef<HTMLButtonElement>(null);
@@ -874,6 +963,17 @@ export function Mossline() {
     setSampleUnread((current) => current.filter((value) => value !== id));
   }
 
+  async function newFoChat() {
+    setFoNotice("");
+    try {
+      const chat = await inboxRequest<FoChat>("/api/fo/chats", {});
+      inbox.recheck();
+      open(chat.id);
+    } catch (error) {
+      setFoNotice(error instanceof Error ? error.message : "Fo did not start a new chat.");
+    }
+  }
+
   function settings() {
     setAgentPanel(null);
     setProvider(null);
@@ -883,7 +983,9 @@ export function Mossline() {
 
   function connect(id: AgentId) {
     settings();
-    setProvider(isDot(id) ? "dot" : isGrok(id) ? "grok" : "imessage");
+    setProvider(
+      isDot(id) ? "dot" : isGrok(id) ? "grok" : id === "fo" || isFoChat(id) ? "fo" : "imessage",
+    );
   }
 
   function resizeSidebar(event: PointerEvent<HTMLDivElement>, distanceToBrowserLimit?: number) {
@@ -940,15 +1042,28 @@ export function Mossline() {
   const dot = usingLive ? connection?.dotProfile : undefined;
   const grok = usingLive ? inbox.grok : {};
   const activity = grok[active]?.activity;
-  const info = agentInfo(active, bots, dot);
+  // With your Fo account, Fo is a group of your Fo chats instead of one
+  // iMessage row.
+  const foAccount = usingLive && usingFoAccount(inbox.fo);
+  const foChats: FoChat[] = foAccount ? (inbox.fo?.chats ?? []) : [];
+  const named = [...bots, ...foChats];
+  const info = agentInfo(active, named, dot);
   const name = aliases[active] || info.name;
   const responding = isDot(active) && inbox.dotTyping[active];
+  /** What a replying Dot says it is doing ("🔍 Searching the web"), as ChatGPT shows it. */
+  const workingText = (id: AgentId) => {
+    if (!isDot(id) || !inbox.dotTyping[id]) return "";
+    const status = inbox.dotWorkingStatus[id];
+    return (status?.text || status?.shortText || "").trim();
+  };
+  const activeWorking = workingText(active);
   const canWatchDot =
     usingLive && view === active && isDot(active) && Boolean(connection?.dotComputer);
   const canWatchGrok =
     usingLive && view === active && isGrok(active) && Boolean(connection?.ready && connection.feed);
   const allIds: AgentId[] = [
-    ...agentIds.filter((id) => !isDot(id) && !isGrok(id)),
+    ...agentIds.filter((id) => !isDot(id) && !isGrok(id) && !(foAccount && id === "fo")),
+    ...foChats.map((chat) => chat.id),
     ...(usingLive ? dotIds(inbox.connections) : ["dot" as const]),
     ...(bots.length ? bots.map((bot) => bot.id) : ["grok" as const]),
   ];
@@ -961,6 +1076,106 @@ export function Mossline() {
     setLastAgent(goneDot);
     setView((current) => (isDot(current as AgentId) ? goneDot : current));
   }, [goneDot]);
+  // Switching Fo's route, or signing out, takes its chats away; land on Fo.
+  const foShown = allIds.filter((id) => id === "fo" || isFoChat(id));
+  const goneFo =
+    (lastAgent === "fo" || isFoChat(lastAgent)) && !foShown.includes(lastAgent)
+      ? foShown[0]
+      : undefined;
+  useEffect(() => {
+    if (!goneFo) return;
+    setLastAgent(goneFo);
+    setView((current) => (current === "fo" || isFoChat(current as AgentId) ? goneFo : current));
+  }, [goneFo]);
+
+  // Groups, folds and agents arriving change the list's height without a
+  // scroll, so the edge fades are measured again.
+  const agentCount = allIds.length;
+  const updateAgentFade = agentFade.update;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: these change the list's height, which is the point.
+  useEffect(() => updateAgentFade(), [updateAgentFade, groups, folds, agentCount]);
+
+  // Your groups. Every change is saved at once, like fold choices.
+  function updateGroups(next: AgentGroup[]) {
+    setGroups(next);
+    saveValue("agentGroups", next);
+  }
+  function unfold(key: string) {
+    setFolds((current) => {
+      if (current[key] === false) return current;
+      const next = { ...current, [key]: false };
+      saveValue("sidebarFolds", next);
+      return next;
+    });
+  }
+  /** Start a group around one agent and put its name up for editing. */
+  function startGroup(id: AgentId) {
+    const group = crypto.randomUUID().slice(0, 8);
+    updateGroups(createGroup(groups, group, NEW_GROUP_NAME, [id]));
+    unfold(groupFoldKey(group));
+    setRenaming(group);
+  }
+  /** An empty group at the end of yours, with its name up for editing. */
+  function newGroup() {
+    const group = crypto.randomUUID().slice(0, 8);
+    updateGroups(createGroup(groups, group, NEW_GROUP_NAME, []));
+    unfold(groupFoldKey(group));
+    setRenaming(group);
+  }
+  function dropAgent(id: AgentId, target: DropTarget) {
+    if (target.kind === "new") startGroup(id);
+    else if (target.kind === "out") updateGroups(ungroup(groups, id));
+    else {
+      const members = groups.find((group) => group.id === target.group)?.members ?? [];
+      const at = target.before ? members.indexOf(target.before) : -1;
+      updateGroups(moveToGroup(groups, id, target.group, at < 0 ? undefined : at));
+    }
+  }
+  const {
+    dragging,
+    target: dropTarget,
+    rowProps,
+    rearrange,
+  } = useAgentDrag({
+    list: agentList,
+    // A Fo chat is a conversation, not an agent: it stays in Fo's group.
+    canDrag: (id) => !isFoChat(id),
+    groupOf: (id) => groupOf(groups, id)?.id,
+    drop: dropAgent,
+  });
+
+  // MOCK GROUPS, for review only: the first time your Dots are here, split
+  // them into two sample groups (Grok bots join the first). Remove this block
+  // when the review is over; the groups it saved can be deleted from the
+  // sidebar.
+  const mockDots = usingLive ? dotIds(inbox.connections) : [];
+  const mockKey = mockDots.join(",");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: seeds once, keyed on which Dots are here.
+  useEffect(() => {
+    if (mockDots.length < 2 || localValue<unknown>("agentGroups", null) !== null) return;
+    const split = Math.min(2, mockDots.length - 1);
+    const seeded: AgentGroup[] = [
+      {
+        id: "mock-technical",
+        name: "Technical",
+        members: [...mockDots.slice(0, split), ...bots.map((bot) => bot.id)],
+      },
+      { id: "mock-content", name: "Content", members: mockDots.slice(split) },
+    ];
+    updateGroups(seeded);
+  }, [mockKey]);
+
+  /** What an agent is doing now, from the signals each service gives. */
+  const activityOf = (id: AgentId): AgentActivity => {
+    if (!usingLive) return "idle";
+    if (isGrok(id)) {
+      const state = grok[id]?.activity;
+      return state === "working" || state === "waiting" ? state : "idle";
+    }
+    if (isDot(id) && inbox.dotTyping[id]) return "working";
+    return inbox.connections[id]?.responding ? "working" : "idle";
+  };
+  const activityRank: Record<AgentActivity, number> = { waiting: 0, working: 1, idle: 2 };
   const viewerLabel = canWatchDot
     ? "Your Dot’s browser"
     : canWatchGrok
@@ -997,7 +1212,7 @@ export function Mossline() {
     return () => window.removeEventListener("keydown", dismiss);
   }, [viewing, searchOpen, closeViewer]);
   const identity = (id: AgentId) =>
-    agentInfo(id, bots, usingLive ? inbox.connections[id]?.dotProfile : undefined);
+    agentInfo(id, named, usingLive ? inbox.connections[id]?.dotProfile : undefined);
   const searchItems = searchOpen
     ? allIds
         .filter((id) => {
@@ -1008,7 +1223,7 @@ export function Mossline() {
               id,
               query,
               inbox.messages(id),
-              bots,
+              named,
               usingLive ? inbox.connections[id]?.dotProfile : undefined,
             )
           );
@@ -1037,19 +1252,25 @@ export function Mossline() {
         : { kind: "local" };
   const profileSaved = () => {
     inbox.recheck();
-    // The Dots bridge copies ChatGPT's new name into Matrix on its next poll.
+    // Agent Hub reads Dot's new name and picture from ChatGPT again in the background.
     if (isDot(active)) window.setTimeout(inbox.recheck, 4000);
   };
   const phase = usingLive ? conversationPhase(connection, sync, inbox.serviceNotice) : "ready";
   const ready = !usingLive || Boolean(connection?.ready && sync?.messages && !inbox.serviceNotice);
   const syncError = inbox.serviceNotice || sync?.error;
+  // A Fo chat is named for its topic; the one you write to is still Fo.
+  const recipient = isFoChat(active) ? "Fo" : name;
   const placeholder = ready
-    ? `Message ${name}…`
+    ? `Message ${recipient}…`
     : phase === "setup"
-      ? `Connect ${name} to send…`
+      ? `Connect ${recipient} to send…`
       : syncLabels[phase];
   const currentPending = inbox.pending[active];
-  const canVoice = usingLive && isGrok(active) && ready && voiceSupported();
+  const canVoice =
+    usingLive &&
+    ready &&
+    voiceSupported() &&
+    (isGrok(active) || (isDot(active) && Boolean(connection?.dotComputer)));
   const voiceStatus: VoiceStatus = voice.agentId === active ? voice.status : "idle";
   const blocked =
     !ready ||
@@ -1075,19 +1296,47 @@ export function Mossline() {
       <button
         className="sidebar-nav-item"
         data-active={view === id || undefined}
+        data-agent-row={id}
+        // Rows in a group glide with their wrapper, which the fold clips.
+        data-flip={inFamily ? undefined : `row:${id}`}
+        data-drag-source={dragging === id || undefined}
         type="button"
         aria-current={view === id ? "page" : undefined}
         aria-label={account ? aliases[id] || identity(id).name : undefined}
         aria-describedby={hasUnread ? unreadId : undefined}
         onClick={() => open(id)}
+        {...rowProps(id)}
+        onContextMenu={
+          isFoChat(id)
+            ? undefined
+            : (event) => {
+                event.preventDefault();
+                setRowMenu({ kind: "agent", id, anchor: event.currentTarget });
+              }
+        }
       >
-        <Avatar
-          id={id}
-          dot={profile}
-          dotTyping={isDot(id) ? inbox.dotTyping[id] : undefined}
-          grok={grok[id]}
-          animate={isDot(id) && showOrb}
-        />
+        {/* Every Fo chat is Fo, so its row keeps the face's column empty and
+            the titles line up under "New chat". */}
+        {isFoChat(id) ? (
+          <span className="mossline-avatar-space" aria-hidden="true" />
+        ) : (
+          <Avatar
+            id={id}
+            dot={profile}
+            dotTyping={isDot(id) ? inbox.dotTyping[id] : undefined}
+            dotActivity={
+              isDot(id)
+                ? dotActivityKind(
+                    inbox.messages(id),
+                    inbox.dotTyping[id],
+                    inbox.dotWorkingStatus[id],
+                  )
+                : undefined
+            }
+            grok={grok[id]}
+            animate={isDot(id) && showOrb}
+          />
+        )}
         <span className="sidebar-nav-label">
           {label}
           {account && <span className="mossline-nav-detail"> {account}</span>}
@@ -1101,6 +1350,8 @@ export function Mossline() {
           </>
         ) : (
           usingLive &&
+          // Only the open Fo chat syncs, so the others are not "syncing".
+          (!isFoChat(id) || view === id) &&
           conversationPhase(inbox.connections[id], inbox.sync[id]) === "syncing" && (
             <Spinner className="mossline-nav-status" aria-hidden />
           )
@@ -1165,8 +1416,35 @@ export function Mossline() {
           onOpen={openSearch}
           inputRef={search}
         />
-        <nav className="sidebar-nav mossline-agents" aria-label="Inbox">
-          {sidebarLayout(allIds).map((item) => {
+        {/* Starting a group sits with search, above the list, and stays put
+            while the list scrolls. While you drag an agent it is the drop slot. */}
+        {dragging ? (
+          <div
+            className="mossline-new-group"
+            data-drop="new"
+            data-drop-into={dropTarget?.kind === "new" || undefined}
+          >
+            <IconPlusSmall size={16} aria-hidden />
+            <span>New group</span>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="sidebar-nav-item mossline-new-chat mossline-add-group"
+            onClick={() => rearrange(() => newGroup())}
+          >
+            <IconPlusSmall size={16} aria-hidden />
+            <span className="sidebar-nav-label">New group</span>
+          </button>
+        )}
+        <nav
+          ref={agentList}
+          className="sidebar-nav mossline-agents scroll-fade-mask"
+          aria-label="Inbox"
+          data-dragging={dragging ? "" : undefined}
+          {...agentFade.props}
+        >
+          {sidebarLayout(allIds, foAccount ? ["fo"] : [], groups).map((item) => {
             if (item.kind === "agent")
               return (
                 <Fragment key={item.id}>
@@ -1196,55 +1474,207 @@ export function Mossline() {
                   )}
                 </Fragment>
               );
-            const { family, ids } = item;
-            const isFolded = folds[family] ?? ids.length >= foldFrom;
-            const label = familyLabels[family];
+            const { ids } = item;
+            const custom = item.kind === "group" ? item.group : undefined;
+            const family = item.kind === "family" ? item.family : undefined;
+            const key = custom ? groupFoldKey(custom.id) : (family as SidebarFamily);
+            const label = custom ? custom.name : familyLabels[family as SidebarFamily];
+            const isFolded = folds[key] ?? ids.length >= foldFrom;
             const shows = (id: AgentId) => !isFolded || id === view;
+            // Whoever is busy or needs you goes to the front of the folded stack.
+            const faceIds =
+              family === "fo"
+                ? ids
+                : [...ids].sort(
+                    (a, b) => activityRank[activityOf(a)] - activityRank[activityOf(b)],
+                  );
             // A folded family adds up what its hidden members are holding.
             const unread = isFolded
               ? ids.reduce((sum, id) => sum + (id === view ? 0 : unreadCountFor(id)), 0)
               : 0;
+            const aimed = custom && dropTarget?.kind === "group" && dropTarget.group === custom.id;
+            // Dragged out of your group, an agent heads home to its service's family.
+            const homeward =
+              family && dragging && dropTarget?.kind === "out" && agentFamily(dragging) === family;
+            const closePeek = () => {
+              clearTimeout(peekTimer.current);
+              setPeek(null);
+            };
+            const faces = (
+              <span className="mossline-family-faces" aria-hidden="true">
+                {faceIds.slice(0, family === "fo" ? 1 : FACES).map((id) => (
+                  <span key={id} data-face={id}>
+                    <Avatar
+                      id={id}
+                      dot={usingLive ? inbox.connections[id]?.dotProfile : undefined}
+                      dotTyping={isDot(id) ? inbox.dotTyping[id] : undefined}
+                      grok={grok[id]}
+                      animate={showOrb}
+                    />
+                  </span>
+                ))}
+              </span>
+            );
             return (
-              <section key={family} className="mossline-family" data-folded={isFolded || undefined}>
-                <button
-                  type="button"
-                  className="mossline-family-header"
-                  aria-expanded={!isFolded}
-                  aria-controls={`mossline-family-${family}`}
-                  onClick={(event) => {
-                    const next = { ...folds, [family]: !isFolded };
-                    flyFamily(event.currentTarget.closest("section"), ids, !isFolded, () => {
-                      setFolds(next);
-                      saveValue("sidebarFolds", next);
-                    });
-                  }}
-                >
-                  <span className="mossline-family-name">{label}</span>
-                  <span className="mossline-family-count">{ids.length}</span>
-                  <IconChevronDownSmall size={14} className="mossline-family-chevron" aria-hidden />
-                  {isFolded && (
-                    <span className="mossline-family-faces" aria-hidden="true">
-                      {ids.slice(0, FACES).map((id) => (
-                        <span key={id} data-face={id}>
-                          <Avatar
-                            id={id}
-                            dot={usingLive ? inbox.connections[id]?.dotProfile : undefined}
-                            grok={grok[id]}
-                          />
+              <section
+                key={key}
+                className="mossline-family"
+                data-folded={isFolded || undefined}
+                data-group={custom?.id}
+                data-drop-into={aimed || homeward || undefined}
+                data-drop-end={
+                  (aimed && !isFolded && ids.length > 0 && !dropTarget.before) || undefined
+                }
+              >
+                {custom && renaming === custom.id ? (
+                  <div
+                    className="mossline-family-header"
+                    data-flip={`head:${key}`}
+                    data-renaming=""
+                  >
+                    <input
+                      className="mossline-group-name"
+                      aria-label="Group name"
+                      defaultValue={custom.name}
+                      maxLength={40}
+                      spellCheck={false}
+                      // biome-ignore lint/a11y/noAutofocus: naming a group you just made is the next step.
+                      autoFocus
+                      onFocus={(event) => event.currentTarget.select()}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") event.currentTarget.blur();
+                        if (event.key === "Escape") {
+                          renameCancelled.current = true;
+                          event.currentTarget.blur();
+                        }
+                      }}
+                      onBlur={(event) => {
+                        if (!renameCancelled.current)
+                          updateGroups(renameGroup(groups, custom.id, event.currentTarget.value));
+                        renameCancelled.current = false;
+                        setRenaming(null);
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="mossline-family-header"
+                    data-flip={`head:${key}`}
+                    aria-expanded={!isFolded}
+                    aria-controls={`mossline-family-${key}`}
+                    onPointerEnter={(event) => {
+                      if (!isFolded || dragging) return;
+                      const anchor = event.currentTarget;
+                      clearTimeout(peekTimer.current);
+                      peekTimer.current = setTimeout(() => setPeek({ key, anchor }), 220);
+                    }}
+                    onPointerLeave={closePeek}
+                    onContextMenu={
+                      custom
+                        ? (event) => {
+                            event.preventDefault();
+                            closePeek();
+                            setRowMenu({
+                              kind: "group",
+                              id: custom.id,
+                              anchor: event.currentTarget,
+                            });
+                          }
+                        : undefined
+                    }
+                    onClick={(event) => {
+                      closePeek();
+                      const next = { ...folds, [key]: !isFolded };
+                      const commit = () => {
+                        setFolds(next);
+                        saveValue("sidebarFolds", next);
+                      };
+                      // Fo's chats have no faces of their own to fly.
+                      if (family === "fo") commit();
+                      else
+                        flyFamily(
+                          event.currentTarget.closest("section"),
+                          faceIds,
+                          !isFolded,
+                          commit,
+                        );
+                    }}
+                  >
+                    <span className="mossline-family-name">{label}</span>
+                    {ids.length > 0 && <span className="mossline-family-count">{ids.length}</span>}
+                    <IconChevronDownSmall
+                      size={14}
+                      className="mossline-family-chevron"
+                      aria-hidden
+                    />
+                    {isFolded && faces}
+                    {unread > 0 && (
+                      <>
+                        <UnreadCount count={unread} />
+                        <span className="mossline-sr">
+                          {unreadLabel(unread)} in {label}
                         </span>
-                      ))}
-                    </span>
+                      </>
+                    )}
+                  </button>
+                )}
+                {peek?.key === key && isFolded && !dragging && (
+                  <GroupPeek
+                    anchor={peek.anchor}
+                    title={label}
+                    members={faceIds.map((id) => ({
+                      id,
+                      name: aliases[id] || identity(id).name,
+                      activity: activityOf(id),
+                      face: (
+                        <Avatar
+                          id={id}
+                          dot={usingLive ? inbox.connections[id]?.dotProfile : undefined}
+                          dotTyping={isDot(id) ? inbox.dotTyping[id] : undefined}
+                          grok={grok[id]}
+                          animate={showOrb}
+                        />
+                      ),
+                    }))}
+                  />
+                )}
+                <div id={`mossline-family-${key}`} className="mossline-family-members">
+                  {family === "fo" && (
+                    <div
+                      className="mossline-family-row"
+                      data-hidden={isFolded ? "" : undefined}
+                      {...({ inert: isFolded ? "" : undefined } as Record<
+                        string,
+                        string | undefined
+                      >)}
+                    >
+                      <div>
+                        <button
+                          type="button"
+                          className="sidebar-nav-item mossline-new-chat"
+                          onClick={() => void newFoChat()}
+                        >
+                          <IconPlusSmall size={16} aria-hidden />
+                          <span className="sidebar-nav-label">New chat</span>
+                        </button>
+                        {foNotice && (
+                          <p className="mossline-new-chat-note" role="status">
+                            {foNotice}
+                          </p>
+                        )}
+                      </div>
+                    </div>
                   )}
-                  {unread > 0 && (
-                    <>
-                      <UnreadCount count={unread} />
-                      <span className="mossline-sr">
-                        {unreadLabel(unread)} in {label}
-                      </span>
-                    </>
+                  {custom && ids.length === 0 && (
+                    <div
+                      className="mossline-group-empty"
+                      data-flip={`empty:${custom.id}`}
+                      data-drop-into={aimed || undefined}
+                    >
+                      Drag agents here
+                    </div>
                   )}
-                </button>
-                <div id={`mossline-family-${family}`} className="mossline-family-members">
                   {ids.map((id) => (
                     // Folded rows stay rendered so they close up smoothly;
                     // inert keeps them out of the tab order meanwhile.
@@ -1252,6 +1682,10 @@ export function Mossline() {
                       key={id}
                       className="mossline-family-row"
                       data-row={id}
+                      data-flip={`row:${id}`}
+                      data-drop-before={
+                        (aimed && dropTarget.before === id && !isFolded) || undefined
+                      }
                       data-hidden={shows(id) ? undefined : ""}
                       {...({ inert: shows(id) ? undefined : "" } as Record<
                         string,
@@ -1266,6 +1700,86 @@ export function Mossline() {
             );
           })}
         </nav>
+        {rowMenu?.kind === "agent" &&
+          (() => {
+            const id = rowMenu.id;
+            const current = groupOf(groups, id);
+            const others = groups.filter((group) => group.id !== current?.id);
+            return (
+              <SidebarContextMenu anchor={rowMenu.anchor} onClose={closeRowMenu}>
+                {others.map((group) => (
+                  <button
+                    key={group.id}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      closeRowMenu();
+                      rearrange(() => updateGroups(moveToGroup(groups, id, group.id)));
+                    }}
+                  >
+                    <IconArrowCornerDownRight size={14} />
+                    Move to {group.name}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    closeRowMenu();
+                    rearrange(() => startGroup(id));
+                  }}
+                >
+                  <IconPlusSmall size={14} />
+                  New group
+                </button>
+                {current && (
+                  <>
+                    <div className="context-menu-separator" role="separator" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        closeRowMenu();
+                        rearrange(() => updateGroups(ungroup(groups, id)));
+                      }}
+                    >
+                      <IconArrowUndoUp size={14} />
+                      Remove from {current.name}
+                    </button>
+                  </>
+                )}
+              </SidebarContextMenu>
+            );
+          })()}
+        {rowMenu?.kind === "group" && (
+          <SidebarContextMenu anchor={rowMenu.anchor} onClose={closeRowMenu}>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeRowMenu();
+                unfold(groupFoldKey(rowMenu.id));
+                setRenaming(rowMenu.id);
+              }}
+            >
+              <IconPencil size={14} />
+              Rename
+            </button>
+            <div className="context-menu-separator" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              className="destructive"
+              onClick={() => {
+                closeRowMenu();
+                rearrange(() => updateGroups(deleteGroup(groups, rowMenu.id)));
+              }}
+            >
+              <IconTrashCan size={14} />
+              Delete group
+            </button>
+          </SidebarContextMenu>
+        )}
         <div className="mossline-sidebar-bottom">
           <button
             className="mossline-nav"
@@ -1348,6 +1862,8 @@ export function Mossline() {
               <IconChevronLeftSmall size={16} />
             </button>
             <Settings
+              groups={groups}
+              setGroups={updateGroups}
               appearance={appearance}
               setAppearance={(value) => {
                 setAppearance(value);
@@ -1378,6 +1894,7 @@ export function Mossline() {
               checking={inbox.checking}
               provider={provider}
               selectProvider={setProvider}
+              fo={inbox.fo}
             />
           </>
         ) : (
@@ -1476,8 +1993,19 @@ export function Mossline() {
                     id={active}
                     dot={dot}
                     dotTyping={responding}
+                    dotActivity={
+                      isDot(active)
+                        ? dotActivityKind(
+                            inbox.messages(active),
+                            responding,
+                            inbox.dotWorkingStatus[active],
+                          )
+                        : undefined
+                    }
                     grok={grok[active]}
                     animate={showOrb}
+                    live3d={isDot(active)}
+                    interactive={isGrok(active) && showOrb}
                   />
                   <span className="mossline-agent-name">
                     <span>{name}</span>
@@ -1492,10 +2020,15 @@ export function Mossline() {
                       />
                     </svg>
                   </span>
+                  {activeWorking && (
+                    <span className="mossline-agent-status text-shimmer shimmer" aria-hidden="true">
+                      {activeWorking}
+                    </span>
+                  )}
                 </button>
                 <span className="mossline-sr" aria-live="polite">
                   {responding
-                    ? "Responding…"
+                    ? activeWorking || "Responding…"
                     : activity && activity !== "idle"
                       ? grokActivityLabels[activity]
                       : ""}
@@ -1512,11 +2045,24 @@ export function Mossline() {
                     }
                     channel={info.channel}
                     alias={aliases[active] || ""}
+                    grokHint={isGrok(active) ? grok[active]?.profile : undefined}
+                    dotHint={isDot(active) ? dot : undefined}
                     renderAvatar={(preview) => (
                       <Avatar
                         id={active}
                         dot={dot}
-                        grok={preview ? { profile: preview } : grok[active]}
+                        dotPreview={preview?.kind === "dot" ? preview : undefined}
+                        grok={
+                          preview?.kind === "grok" ? { profile: preview.profile } : grok[active]
+                        }
+                        animate={
+                          isGrok(active) && !(preview?.kind === "grok" && preview.static) && showOrb
+                        }
+                        interactive={
+                          isGrok(active) && !(preview?.kind === "grok" && preview.static) && showOrb
+                        }
+                        live3d={isDot(active)}
+                        presentation={isDot(active) ? "editor" : "avatar"}
                       />
                     )}
                     onRename={rename}
@@ -1539,6 +2085,9 @@ export function Mossline() {
                 olderDot={isDot(view) ? inbox.olderDot : inbox.olderGrok(view)}
                 syncError={syncError}
                 retry={inbox.recheck}
+                working={
+                  isDot(view) && inbox.dotTyping[view] ? { status: workingText(view) } : undefined
+                }
                 bots={grok}
                 actions={
                   usingLive && (isGrok(view) || isDot(view))

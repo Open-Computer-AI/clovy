@@ -13,6 +13,9 @@ import {
   quotedReplies,
   dotIds,
   linkingDot,
+  agentInfo,
+  foReplying,
+  usingFoAccount,
 } from "../mossline/model";
 
 beforeEach(() => {
@@ -605,7 +608,7 @@ describe("Mossline", () => {
     expect(composer).toHaveValue("Keep my draft\nSecond line");
   });
 
-  it("renames a live Dot in ChatGPT and shows its character avatar as read-only", async () => {
+  it("renames a live Dot and lets you pick a ChatGPT preset character", async () => {
     localStorage.removeItem("mossline:mode");
     localStorage.setItem("mossline:agentAliases", JSON.stringify({ dot: "Old alias" }));
     const transport = vi.fn(async (path: string, options?: RequestInit) => {
@@ -618,7 +621,17 @@ describe("Mossline", () => {
       if (path === "/api/messages/dot") return Response.json([]);
       if (path === "/api/dot/profile") {
         const body = options?.body ? JSON.parse(String(options.body)) : {};
-        return Response.json({ name: body.name ?? "dot", rendered: true });
+        return Response.json({
+          name: body.name ?? "dot",
+          rendered: true,
+          character: body.character ?? "kept",
+          characters: [
+            { id: "alfred", title: "Alfred" },
+            { id: "blossie", title: "Blossie" },
+          ],
+          kept: true,
+          locked: false,
+        });
       }
       return Response.json({ service: "agent-hub" });
     });
@@ -629,18 +642,18 @@ describe("Mossline", () => {
     const editor = screen.getByRole("dialog", { name: "Edit Old alias" });
     const field = within(editor).getByRole("textbox", { name: "Name" });
     expect(field).toHaveValue("dot");
-    expect(editor).toHaveTextContent("Renames your Dot in ChatGPT too.");
-    expect(editor).toHaveTextContent("This Dot is a ChatGPT character.");
-    expect(within(editor).queryByRole("radio")).toBeNull();
+    expect(editor).toHaveTextContent("Changes your Dot in ChatGPT too.");
+    const alfred = within(editor).getByRole("radio", { name: "Alfred" });
     const save = within(editor).getByRole("button", { name: "Save" });
     expect(save).toBeDisabled();
     fireEvent.change(field, { target: { value: "Moss" } });
+    fireEvent.click(alfred);
     await act(async () => fireEvent.click(save));
     const writes = transport.mock.calls.filter(
       ([path, options]) => path === "/api/dot/profile" && options?.body,
     );
     expect(writes.map(([, options]) => JSON.parse(String(options?.body)))).toEqual([
-      { name: "Moss" },
+      { name: "Moss", character: "alfred" },
     ]);
     // It leaves with a short exit animation first.
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -1002,6 +1015,35 @@ describe("Mossline", () => {
       { kind: "family", family: "dot", ids: ["dot", "dot-2"] },
       { kind: "family", family: "grok", ids: ["grok-a", "grok-b", "grok-c"] },
     ]);
+  });
+
+  it("keeps Fo's account chats as a group, first among groups, even before a chat", () => {
+    expect(sidebarLayout(["instinct", "boardy", "dot", "dot-2"], ["fo"])).toEqual([
+      { kind: "agent", id: "instinct" },
+      { kind: "agent", id: "boardy" },
+      { kind: "family", family: "fo", ids: [] },
+      { kind: "family", family: "dot", ids: ["dot", "dot-2"] },
+    ]);
+    expect(sidebarLayout(["instinct", "fo-a1", "grok"], ["fo"])).toEqual([
+      { kind: "agent", id: "instinct" },
+      { kind: "agent", id: "grok" },
+      { kind: "family", family: "fo", ids: ["fo-a1"] },
+    ]);
+  });
+
+  it("names a Fo chat after the chat and switches Fo over only once signed in", () => {
+    const chats = [{ id: "fo-a1" as const, name: "Trip to Lisbon", pinned: true }];
+    expect(agentInfo("fo-a1", chats)).toMatchObject({ name: "Trip to Lisbon", channel: "Fo" });
+    expect(agentInfo("fo-zz", chats).name).toBe("Fo chat");
+    expect(usingFoAccount({ route: "account", signedIn: true, account: "", chats })).toBe(true);
+    expect(usingFoAccount({ route: "account", signedIn: false, account: "", chats: [] })).toBe(
+      false,
+    );
+    expect(usingFoAccount({ route: "imessage", signedIn: true, account: "", chats })).toBe(false);
+    expect(foReplying({ "fo-a1": { label: "Connected", ready: true, responding: true } })).toBe(
+      true,
+    );
+    expect(foReplying({ "fo-a1": { label: "Connected", ready: true } })).toBe(false);
   });
 
   it("counts the replies that came in after the last one you saw", () => {

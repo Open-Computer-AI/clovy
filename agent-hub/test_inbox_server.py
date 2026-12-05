@@ -11,10 +11,12 @@ import time
 import unittest
 import unittest.mock
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from grok_nuncio import cached_entry
 from inbox_server import Handler, Inbox, InboxError, grok_messages
+from dot_chatgpt import Refusal
 from dot_matrix import BOT, OWNER, DotConversation, DotError, DotMatrix, fresh_sync, message_from_event, route_of
 from grok_nuncio import GrokError, Nuncio
 from messages_mac import URL_BALLOON, MacMessages, MessagesError, attributed_text, rich_link
@@ -860,7 +862,8 @@ class NewConnectorTests(unittest.TestCase):
         )
         url = inbox.open_grok_computer()
         parsed = urlsplit(url)
-        self.assertEqual(parsed.netloc, 'localhost:4391')
+        self.assertEqual(parsed.netloc, '')
+        self.assertTrue(parsed.path.startswith('/grok-viewer/'))
         self.assertFalse(parsed.query)
         self.assertNotIn('test-only', url)
         key = parsed.path.split('/')[-2]
@@ -889,8 +892,9 @@ class NewConnectorTests(unittest.TestCase):
         with patch.object(inbox, 'grok_computer_asset', return_value=('text/html', b'viewer')):
             with patch.object(handler, 'respond') as response:
                 handler.route()
-                self.assertIn('frame-ancestors http://127.0.0.1:1421 http://127.0.0.1:4391;',
+                self.assertIn("frame-ancestors 'self' http://127.0.0.1:1421 http://127.0.0.1:4391;",
                               response.call_args.kwargs['csp'])
+                self.assertEqual(response.call_args.kwargs['Cross_Origin_Embedder_Policy'], 'require-corp')
 
     def test_dot_selects_the_conversation_and_ignores_the_bridge_space(self):
         connector = DotMatrix()
@@ -1150,14 +1154,44 @@ class NewConnectorTests(unittest.TestCase):
         connector.room = '!dot:mossline.localhost'
         connector.computer_available = True
         offer = 'v=0\r\n'
-        with patch.object(connector, 'provision', return_value={'answer': offer}) as provision:
+        with patch.object(connector.chatgpt, 'computer', return_value={'answer': offer}) as provision:
             self.assertEqual(connector.computer(offer), {'answer': offer})
-            provision.assert_called_once_with('/clovy/computer/%21dot%3Amossline.localhost',
-                                              body={'offer': offer}, timeout=50)
+            provision.assert_called_once_with('!dot:mossline.localhost', offer)
             connector.select_account('other')
             with self.assertRaises(DotError):
                 connector.computer(offer)
             provision.assert_called_once()
+
+    def test_dot_voice_calls_only_the_linked_room(self):
+        connector = DotMatrix()
+        connector.select_account('linked')
+        connector.room = '!dot:mossline.localhost'
+        connector.computer_available = True
+        offer = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n'
+        call = {'answer': 'v=0\r\n', 'callId': 'rtc_abcdefgh12', 'attachmentOwner': 'client'}
+        with patch.object(connector.chatgpt, 'voice', return_value=call) as provision:
+            self.assertEqual(connector.voice('start', {'offer': offer}), call)
+            provision.assert_called_with('!dot:mossline.localhost', 'start', {'offer': offer})
+            connector.voice('stop', {'callId': 'rtc_abcdefgh12', 'durationMs': 1500})
+            provision.assert_called_with('!dot:mossline.localhost', 'stop', {'callId': 'rtc_abcdefgh12', 'durationMs': 1500})
+            for action, body in (('start', {'offer': 'nope'}), ('attach', {'callId': '../x'}),
+                                 ('dial', {'offer': offer}), ('stop', {'callId': 'rtc_abcdefgh12', 'durationMs': -1})):
+                with self.assertRaises(DotError):
+                    connector.voice(action, body)
+            connector.select_account('other')
+            with self.assertRaises(DotError):
+                connector.voice('start', {'offer': offer})
+            self.assertEqual(provision.call_count, 2)
+        connector.select_account('linked')
+        connector.room = '!dot:mossline.localhost'
+        connector.computer_available = True
+        rejected = Refusal(502, 'ChatGPT rejected the Dot voice start request (HTTP 403: Not allowed)')
+        with patch.object(connector.chatgpt, 'voice', side_effect=rejected):
+            with self.assertRaisesRegex(DotError, r'ChatGPT could not connect the call \(HTTP 403: Not allowed\)'):
+                connector.voice('start', {'offer': offer})
+        with patch.object(connector.chatgpt, 'voice', side_effect=Refusal(404, 'Dot room not found')):
+            with self.assertRaisesRegex(DotError, 'Could not connect the call to Dot'):
+                connector.voice('start', {'offer': offer})
 
     def test_dot_profile_reads_and_patches_through_the_linked_room(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1166,21 +1200,20 @@ class NewConnectorTests(unittest.TestCase):
             connector.room = '!dot:mossline.localhost'
             connector.computer_available = True
             reply = {'name': 'Moss', 'avatar': 'pirate', 'avatars': ['pirate', 'cowboy'], 'rendered': False}
-            with patch.object(connector, 'provision', return_value=reply) as provision, \
+            with patch.object(connector.chatgpt, 'profile', return_value=reply) as provision, \
                     patch('dot_matrix.CHARACTERS.list', return_value=[]), \
                     patch('dot_matrix.CHARACTERS.appearances', return_value={}):
                 self.assertEqual(connector.editable_profile(), {**reply, 'character': None, 'characters': [],
-                                                                'kept': False, 'locked': False})
-                provision.assert_called_with('/clovy/profile/%21dot%3Amossline.localhost',
-                                             body=None, method=None, timeout=75)
+                                                                'kept': False, 'appearance': None,
+                                                                'keptAppearance': None, 'locked': False})
+                provision.assert_called_with('!dot:mossline.localhost', None)
                 connector.editable_profile({'name': 'Moss', 'extra': 'ignored'})
-                provision.assert_called_with('/clovy/profile/%21dot%3Amossline.localhost',
-                                             body={'name': 'Moss'}, method='PATCH', timeout=75)
+                provision.assert_called_with('!dot:mossline.localhost', {'name': 'Moss'})
                 for bad in ({}, {'name': 7}, {'avatar': 'pirate'}, {'character': ['alfred']}, {'character': 'kept'}):
                     with self.assertRaises(DotError):
                         connector.editable_profile(bad)
                 self.assertEqual(provision.call_count, 2)
-            with patch.object(connector, 'provision', return_value={**reply, 'avatar': 'unknown'}):
+            with patch.object(connector.chatgpt, 'profile', return_value={**reply, 'avatar': 'unknown'}):
                 self.assertIsNone(connector.editable_profile()['avatar'])
             connector.computer_available = False
             with self.assertRaises(DotError):
@@ -1203,8 +1236,8 @@ class NewConnectorTests(unittest.TestCase):
             connector.select_account('linked')
             connector.room = '!dot:mossline.localhost'
             connector.computer_available = True
-            connector.profile_media = ('key', 'media')
-            with patch.object(connector, 'provision', return_value=wearing_own) as provision, \
+            connector.profile_media = ('key', ('matrix', 'media'))
+            with patch.object(connector.chatgpt, 'profile', return_value=wearing_own) as provision, \
                     patch.object(connector, 'avatar', return_value=('image/png', b'own-picture')), \
                     patch('dot_matrix.CHARACTERS.list', return_value=catalog), \
                     patch('dot_matrix.CHARACTERS.appearances', return_value={'alfred': alfred}), \
@@ -1217,7 +1250,7 @@ class NewConnectorTests(unittest.TestCase):
 
                 provision.side_effect = [wearing_own, wearing_alfred]
                 profile = connector.editable_profile({'character': 'alfred'})
-                body = provision.call_args.kwargs['body']
+                body = provision.call_args.args[1]
                 self.assertEqual(body['character'], {'appearance': alfred, 'picture': 'cG9ydHJhaXQ=', 'bundle': 'c' * 64})
                 self.assertEqual((profile['character'], profile['kept'], profile['locked']), ('alfred', True, False))
 
@@ -1229,10 +1262,10 @@ class NewConnectorTests(unittest.TestCase):
 
                 provision.return_value = wearing_own
                 self.assertEqual(connector.editable_profile({'character': 'kept'})['character'], 'kept')
-                self.assertEqual(provision.call_args.kwargs['body'], {'character': {
+                self.assertEqual(provision.call_args.args[1], {'character': {
                     'appearance': own, 'picture': base64.b64encode(b'own-picture').decode(), 'bundle': 'b' * 64}})
             with patch('dot_matrix.CHARACTERS.get', return_value=(None, None)), \
-                    patch.object(connector, 'provision') as provision:
+                    patch.object(connector.chatgpt, 'profile') as provision:
                 with self.assertRaises(DotError):
                     connector.editable_profile({'character': 'stranger'})
                 provision.assert_not_called()
@@ -1244,7 +1277,7 @@ class NewConnectorTests(unittest.TestCase):
             connector.select_account('linked')
             connector.room = '!dot:mossline.localhost'
             connector.computer_available = True
-            with patch.object(connector, 'provision', return_value=unsaveable) as provision, \
+            with patch.object(connector.chatgpt, 'profile', return_value=unsaveable) as provision, \
                     patch('dot_matrix.CHARACTERS.list', return_value=[{'id': 'alfred', 'title': 'Alfred'}]), \
                     patch('dot_matrix.CHARACTERS.appearances', return_value={'alfred': {}}), \
                     patch('dot_matrix.CHARACTERS.bundle', return_value=None), \
@@ -1252,7 +1285,7 @@ class NewConnectorTests(unittest.TestCase):
                 self.assertTrue(connector.editable_profile()['locked'])
                 with self.assertRaises(DotError):
                     connector.editable_profile({'character': 'alfred'})
-                self.assertEqual([call.kwargs['body'] for call in provision.call_args_list], [None, None])
+                self.assertEqual([call.args[1] for call in provision.call_args_list], [None, None])
 
     def test_dot_sync_uses_cursor_and_filters_unrelated_rooms(self):
         connector = DotMatrix()
@@ -1388,6 +1421,124 @@ class NewConnectorTests(unittest.TestCase):
                 with self.assertRaises(DotError):
                     connector.remove_account('dot-' + '0' * 24)
 
+    def test_sign_in_runs_its_own_bridge_steps(self):
+        from test_dot_chatgpt import token
+        from dot_signin import login_id
+        connector = DotMatrix()
+        connector.token = 'test-only'
+        connector.login = 'window-login'
+        access = token(account='acct', user='usr')
+        calls = []
+
+        def provision(endpoint, **kwargs):
+            calls.append((endpoint, kwargs.get('body')))
+            if endpoint == '/whoami':
+                return {'logins': [{'id': 'someone-else'}]}
+            if endpoint == '/login/start/cookies':
+                return {'step_id': 'chatgpt-dots.cookies', 'login_id': 'own-login'}
+            return {'type': 'complete'}
+
+        with patch.object(connector, 'provision', side_effect=provision), \
+                patch.object(connector, 'watch_for_invite') as watch:
+            self.assertEqual(connector.sign_in(access, 'session-token'), {'loginId': login_id(access), 'added': True})
+        self.assertEqual([endpoint for endpoint, _ in calls],
+                         ['/whoami', '/login/start/cookies', '/login/step/own-login/chatgpt-dots.cookies/cookies'])
+        self.assertEqual(calls[-1][1], {'access_token': access, 'session_token': 'session-token'})
+        self.assertEqual(connector.login, 'window-login')
+        watch.assert_called_once_with()
+
+        def again(endpoint, **kwargs):
+            if endpoint == '/whoami':
+                return {'logins': [{'id': login_id(access)}]}
+            return provision(endpoint, **kwargs)
+
+        with patch.object(connector, 'provision', side_effect=again), patch.object(connector, 'watch_for_invite'):
+            self.assertFalse(connector.sign_in(access, 'session-token')['added'])
+
+    def test_sign_in_reports_the_bridges_reason(self):
+        from test_dot_chatgpt import token
+        connector = DotMatrix()
+        connector.token = 'test-only'
+
+        def provision(endpoint, **kwargs):
+            if endpoint == '/whoami':
+                return {'logins': []}
+            if endpoint == '/login/start/cookies':
+                return {'step_id': 'chatgpt-dots.cookies', 'login_id': 'own-login'}
+            raise HTTPError('http://bridge', 400, 'no', Message(),
+                            BytesIO(json.dumps({'error': 'No Dot is chosen for this account.'}).encode()))
+
+        with patch.object(connector, 'provision', side_effect=provision):
+            with self.assertRaisesRegex(DotError, 'No Dot is chosen for this account.'):
+                connector.sign_in(token(), 'session-token')
+        self.assertIsNone(connector.login)
+
+    def test_sign_in_refuses_while_the_window_is_open(self):
+        from test_dot_chatgpt import token
+        connector = DotMatrix()
+        connector.token = 'test-only'
+        now = [1000.0]
+        connector.clock = lambda: now[0]
+
+        def provision(endpoint, **kwargs):
+            if endpoint == '/whoami':
+                return {'logins': []}
+            if endpoint == '/login/start/cookies':
+                return {'step_id': 'chatgpt-dots.cookies', 'login_id': 'login-' + str(len(kwargs))}
+            return {'type': 'complete'}
+
+        with patch.object(connector, 'provision', side_effect=provision), patch.object(connector, 'watch_for_invite'):
+            connector.begin_login()
+            self.assertTrue(connector.window_open())
+            with self.assertRaisesRegex(DotError, 'Finish or close the ChatGPT sign-in window first.'):
+                connector.sign_in(token(), 'session-token')
+            now[0] += 16 * 60
+            self.assertFalse(connector.window_open())
+            self.assertIn('loginId', connector.sign_in(token(), 'session-token'))
+            now[0] = 1000.0
+            connector.begin_login()
+            connector.finish_login('access', 'session')
+            self.assertFalse(connector.window_open())
+
+    def test_closing_the_window_ends_its_hold(self):
+        connector = DotMatrix()
+        connector.token = 'test-only'
+        with patch.object(connector, 'provision',
+                          return_value={'step_id': 'chatgpt-dots.cookies', 'login_id': 'window-login'}):
+            connector.begin_login()
+        self.assertTrue(connector.window_open())
+        connector.end_window()
+        self.assertFalse(connector.window_open())
+        self.assertIsNone(connector.login)
+
+    def test_remove_account_calls_on_removed(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            connector = DotMatrix(data=Path(scratch))
+            connector.token = 'test-only'
+            connector.primary_path.write_text(json.dumps({'id': 'first'}))
+            removed = []
+            connector.on_removed = removed.append
+
+            def provision(endpoint, **kwargs):
+                return {'logins': [{'id': 'first'}, {'id': 'second'}]} if endpoint == '/whoami' else {}
+
+            with patch.object(connector, 'provision', side_effect=provision):
+                connector.remove_account(route_of('second', 'first'))
+            self.assertEqual(removed, ['second'])
+
+    def test_attention_detail_is_shown_on_a_connected_account(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            connector = DotMatrix(data=Path(scratch))
+            connector.token = 'test-only'
+            connector.primary_path.write_text(json.dumps({'id': 'first'}))
+            detail = 'Sign in again soon. Clovy could not renew this ChatGPT sign-in.'
+            connector.attention['first'] = detail
+            with patch.object(connector, 'provision', return_value={'logins': [{'id': 'first'}]}), \
+                    patch.object(DotConversation, 'find_room', return_value='!dot:mossline.localhost'), \
+                    patch.object(connector, 'joined_room_state', return_value={}):
+                status, shown, ready = connector.refresh_accounts()['dot'][1]
+            self.assertEqual((status, shown, ready), ('Connected', detail, True))
+
     def test_dot_messages_typed_in_chatgpt_are_the_users_own(self):
         def sent_by(sender):
             event = {'type': 'm.room.message', 'event_id': '$one', 'sender': sender,
@@ -1407,11 +1558,11 @@ class NewConnectorTests(unittest.TestCase):
             connector.room = '!dot:mossline.localhost'
             connector.older_available = True
             expected = {'messages': [], 'before': ''}
-            with patch('dot_matrix.request', side_effect=[{'messages': [], 'before': 'page/one'}, expected]) as request:
+            with patch.object(connector.chatgpt, 'history',
+                              side_effect=[{'messages': [], 'before': 'page/one'}, expected]) as request:
                 connector.older('')
                 self.assertEqual(connector.older('page/one'), expected)
-            self.assertEqual(parse_qs(urlsplit(request.call_args.args[0]).query),
-                             {'before': ['page/one'], 'user_id': [OWNER]})
+            request.assert_called_with('!dot:mossline.localhost', 'page/one')
 
     def test_dot_archive_survives_restart_and_is_scoped_to_the_linked_account(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -1422,7 +1573,7 @@ class NewConnectorTests(unittest.TestCase):
             connector.older_available = True
             partial = {'messages': [{'id': 'newer', 'text': 'Recent archive'}], 'before': 'next'}
             older = {'messages': [{'id': 'earlier', 'text': 'Earlier archive'}], 'before': ''}
-            with patch.object(connector, 'provision', return_value=partial):
+            with patch.object(connector.chatgpt, 'history', return_value=partial):
                 self.assertEqual(connector.older(''), partial)
 
             restored = DotMatrix(data=data)
@@ -1430,7 +1581,7 @@ class NewConnectorTests(unittest.TestCase):
             restored.room = connector.room
             restored.older_available = True
             self.assertEqual(restored.cached_history(), partial)
-            with patch.object(restored, 'provision', return_value=older) as request:
+            with patch.object(restored.chatgpt, 'history', return_value=older) as request:
                 restored.older('next')
                 self.assertEqual(restored.older('')['messages'], older['messages'] + partial['messages'])
                 request.assert_called_once()
@@ -1455,6 +1606,55 @@ class NewConnectorTests(unittest.TestCase):
             handler.route()
             dot.begin_login.assert_called_once_with()
             self.assertEqual(reply.call_args.args, ({'ok': True},))
+
+
+    def test_dot_sign_in_native_routes_require_the_process_secret(self):
+        routes = {'local': ('local', {'email': 'me@example.com', 'linked': False}),
+                  'import': ('import_local', {'loginId': 'l', 'added': True}),
+                  'device/start': ('device_start', {'code': 'ABCD-1234', 'url': 'https://auth.openai.com/codex/device'}),
+                  'device/status': ('device_status', {'state': 'linked', 'added': False}),
+                  'device/cancel': ('device_cancel', {'state': 'idle'}),
+                  'device/open': ('device_open', {'state': 'pending', 'code': 'ABCD-1234'}),
+                  'window/closed': ('window_closed', {'ok': True})}
+        for path, (method, answer) in routes.items():
+            signin = unittest.mock.Mock()
+            getattr(signin, method).return_value = answer
+            inbox = Inbox('http://127.0.0.1:4391', None, None, dot=unittest.mock.Mock(), dot_native_key='native',
+                          dot_signin=signin)
+            inbox.status_cache = {'cached': True}
+            handler = Handler.__new__(Handler)
+            handler.server = type('Server', (), {'inbox': inbox})()
+            handler.command = 'POST'
+            handler.path = '/api/dot/native/' + path
+            handler.headers = {'Host': '127.0.0.1:4391', 'X-Mossline-Native': 'wrong'}
+            with patch.object(handler, 'json') as reply:
+                handler.route()
+                self.assertEqual(reply.call_args.args[1], 403, path)
+                getattr(signin, method).assert_not_called()
+                handler.headers['X-Mossline-Native'] = 'native'
+                handler.route()
+                getattr(signin, method).assert_called_once_with()
+                self.assertEqual(reply.call_args.args, (answer,), path)
+            if path in ('import', 'device/status'):
+                self.assertIsNone(inbox.status_cache, path)
+            else:
+                self.assertEqual(inbox.status_cache, {'cached': True}, path)
+
+    def test_dot_sign_in_errors_are_shown(self):
+        from dot_signin import SignInError
+        signin = unittest.mock.Mock()
+        signin.import_local.side_effect = SignInError('ChatGPT did not accept this sign-in. Try Sign in another way.')
+        inbox = Inbox('http://127.0.0.1:4391', None, None, dot=unittest.mock.Mock(), dot_native_key='native',
+                      dot_signin=signin)
+        handler = Handler.__new__(Handler)
+        handler.server = type('Server', (), {'inbox': inbox})()
+        handler.command = 'POST'
+        handler.path = '/api/dot/native/import'
+        handler.headers = {'Host': '127.0.0.1:4391', 'X-Mossline-Native': 'native'}
+        with patch.object(handler, 'json') as reply:
+            handler.route()
+        self.assertEqual(reply.call_args.args,
+                         ({'error': 'ChatGPT did not accept this sign-in. Try Sign in another way.'}, 400))
 
 
 if __name__ == '__main__':

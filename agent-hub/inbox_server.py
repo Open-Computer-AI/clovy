@@ -25,9 +25,11 @@ from urllib.request import Request, build_opener, urlopen
 
 from dot_characters import CHARACTERS
 from dot_matrix import ATTACHMENT_LIMIT, DOT_ROUTE, DotError, DotMatrix, NoRedirect
+from dot_signin import DotSignIn, SignInError
 from grok_nuncio import GrokError, INSTALLED, Nuncio, VOICE_TOOLS, cached_entry
 from messages_mac import MacMessages, MessagesError
 from slack_direct import MANIFEST as SLACK_MANIFEST, TIMESTAMP as SLACK_TIMESTAMP, SlackDirect, SlackError
+from wajo_fo import CHAT_ROUTE as FO_CHAT, FoError, WajoFo
 
 
 ROOT = Path(__file__).resolve().parent
@@ -53,6 +55,18 @@ NUNCIO_HEADER = re.compile(
     r'^\[(?:Project: [^\]\r\n]+? · )?Runtime: [^·\]\r\n]+'
     r'(?: · Session: [\w-]+:[^·\]\r\n]+)? · Job: [0-9a-fA-F]{8}\][ \t]'
 )
+
+
+# Dot sign-in with ChatGPT or the account on this Mac: native route -> DotSignIn method.
+DOT_SIGN_IN_ROUTES = {
+    '/api/dot/native/local': 'local',
+    '/api/dot/native/import': 'import_local',
+    '/api/dot/native/device/start': 'device_start',
+    '/api/dot/native/device/status': 'device_status',
+    '/api/dot/native/device/cancel': 'device_cancel',
+    '/api/dot/native/device/open': 'device_open',
+    '/api/dot/native/window/closed': 'window_closed',
+}
 
 
 class InboxError(Exception):
@@ -192,7 +206,7 @@ def grok_messages(entries, route=None):
 
 class Inbox:
     def __init__(self, origin, grokbot, grok_agent, frontend_origin=None, mac_messages=None,
-                 dot=None, nuncio=None, dot_native_key=None, slack=None):
+                 dot=None, nuncio=None, dot_native_key=None, slack=None, fo=None, dot_signin=None):
         self.origin = origin
         self.write_origins = {origin, frontend_origin} - {None}
         self.grokbot = grokbot
@@ -201,7 +215,9 @@ class Inbox:
         self.dot = dot
         self.nuncio = nuncio
         self.dot_native_key = dot_native_key
+        self.dot_signin = dot_signin
         self.slack = slack
+        self.fo = fo
         self.session = secrets.token_urlsafe(32)
         self.token = None
         self.client_id = None
@@ -216,6 +232,8 @@ class Inbox:
         self.grok_voice_attempt = 0
         if dot:
             dot.on_linked = self.forget_status
+        if fo:
+            fo.on_change = self.forget_status
 
     def forget_status(self):
         with self.lock:
@@ -318,8 +336,7 @@ class Inbox:
             self.grok_viewers = {item: entry for item, entry in list(self.grok_viewers.items())[-7:]
                                  if now < entry[0]}
             self.grok_viewers[key] = (now + 300, viewer)
-        port = urlsplit(self.origin).port
-        return f'http://localhost:{port}/grok-viewer/{key}/index.html'
+        return f'/grok-viewer/{key}/index.html'
 
     def grok_computer_asset(self, key, path):
         with self.lock:
@@ -439,6 +456,18 @@ try {
         return matches.pop() if len(matches) == 1 else None
 
     def connections(self, force=False):
+        found = self.local_connections(force)
+        if not self.fo:
+            return found
+        # Fo's account chats are checked apart from the cache: a run that
+        # starts or ends shows on the next check, not twelve seconds later.
+        state, chats = self.fo.state()
+        statuses = {**found['statuses'], **chats}
+        if state['route'] == 'account' and not state['signedIn']:
+            statuses['fo'] = status('Sign in to Fo', 'Open Connections and sign in with your Fo account.')
+        return {**found, 'statuses': statuses, 'fo': state}
+
+    def local_connections(self, force=False):
         with self.lock:
             now = time.monotonic()
             if not force and self.status_cache is not None:
@@ -556,6 +585,9 @@ try {
             raise InboxError('Nuncio returned an error. Check its sign-in and Grok usage.', 502) from error
 
     def conversation(self, agent):
+        fo_chat = self.fo and FO_CHAT.fullmatch(agent)
+        if fo_chat:
+            return self.fo.history(fo_chat[1])
         if self.mac_messages and agent in NAMES:
             return self.mac_messages.history(agent)
         if self.dot and DOT_ROUTE.fullmatch(agent):
@@ -593,6 +625,10 @@ try {
             raise InboxError('This connection does not support sending attachments.', 415)
         if not isinstance(text, str) or len(text.strip()) > 10000 or (not text.strip() and not attachment):
             raise InboxError('Enter a message between 1 and 10,000 characters.', 400)
+        fo_chat = self.fo and FO_CHAT.fullmatch(agent)
+        if fo_chat:
+            self.fo.send(fo_chat[1], text.strip())
+            return {'queued': False}
         if self.mac_messages and agent in NAMES:
             self.mac_messages.send(agent, text.strip())
             return {'queued': False}
@@ -627,11 +663,11 @@ class Handler(BaseHTTPRequestHandler):
     def inbox(self):
         return self.server.inbox
 
-    def respond(self, code, kind, body, *, csp=None, **headers):
+    def respond(self, code, kind, body, *, csp=None, cache_control='no-store', **headers):
         self.send_response(code)
         self.send_header('Content-Type', kind)
         self.send_header('Content-Length', str(len(body)))
-        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Cache-Control', cache_control)
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Content-Security-Policy', csp or "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
@@ -652,7 +688,8 @@ class Handler(BaseHTTPRequestHandler):
     def route(self):
         url = urlsplit(self.path)
         expected = urlsplit(self.inbox.origin).netloc
-        if self.headers.get('Host') == f'localhost:{urlsplit(self.inbox.origin).port}':
+        host = self.headers.get('Host')
+        if host == f'localhost:{urlsplit(self.inbox.origin).port}' or (host == expected and url.path.startswith('/grok-viewer/')):
             asset = GROK_VIEWER_ROUTE.fullmatch(url.path)
             if self.command != 'GET' or not asset or not self.inbox.nuncio:
                 self.json({'error': 'Open the Grok viewer from Clovy.'}, 404)
@@ -666,12 +703,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({'error': 'Grok viewer asset unavailable.'}, 502)
                 return
             allowed = ' '.join(sorted(self.inbox.write_origins))
-            self.respond(200, kind, data, csp=(
-                "default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
-                "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
-                "connect-src 'self' wss://*.cursorvm.com; worker-src 'self' blob:; "
-                f"frame-ancestors {allowed}; base-uri 'none'; form-action 'none'"
-            ))
+            self.respond(
+                200, kind, data,
+                csp=(
+                    "default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
+                    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+                    "connect-src 'self' wss://*.cursorvm.com; worker-src 'self' blob:; "
+                    f"frame-ancestors 'self' {allowed}; base-uri 'none'; form-action 'none'"
+                ),
+                Cross_Origin_Opener_Policy='same-origin',
+                Cross_Origin_Embedder_Policy='require-corp',
+                Cross_Origin_Resource_Policy='same-origin',
+            )
             return
         if self.headers.get('Host') != expected:
             self.json({'error': 'Open the inbox using its loopback URL.'}, 403)
@@ -709,6 +752,58 @@ class Handler(BaseHTTPRequestHandler):
                     with self.inbox.lock:
                         self.inbox.status_cache = None
                 self.json({'ok': True})
+                return
+            if self.command == 'POST' and url.path in DOT_SIGN_IN_ROUTES:
+                native_key = self.headers.get('X-Mossline-Native', '')
+                if not self.inbox.dot_native_key or not self.inbox.dot_signin or not secrets.compare_digest(
+                    native_key, self.inbox.dot_native_key,
+                ):
+                    raise InboxError('Start Dot sign-in from the desktop app.', 403)
+                result = getattr(self.inbox.dot_signin, DOT_SIGN_IN_ROUTES[url.path])()
+                if url.path.endswith('/import') or result.get('state') == 'linked':
+                    with self.inbox.lock:
+                        self.inbox.status_cache = None
+                self.json(result)
+                return
+            if self.command == 'POST' and url.path in ('/api/fo/native/start', '/api/fo/native/finish'):
+                native_key = self.headers.get('X-Mossline-Native', '')
+                if not self.inbox.dot_native_key or not self.inbox.fo or not secrets.compare_digest(
+                    native_key, self.inbox.dot_native_key,
+                ):
+                    raise InboxError('Start Fo sign-in from the desktop app.', 403)
+                if url.path.endswith('/start'):
+                    self.json({'url': self.inbox.fo.begin_login()})
+                else:
+                    self.inbox.fo.finish_login(self.read_body().get('callback'))
+                    self.json({'ok': True})
+                return
+            if self.command == 'GET' and url.path == '/api/dot-character/entry':
+                entry = CHARACTERS.engine_entry()
+                self.json({
+                    'available': bool(entry),
+                    'frameUrl': f'/api/dot-character/{entry}' if entry else None,
+                    'characters': CHARACTERS.list(),
+                    'appearances': CHARACTERS.appearances(),
+                })
+                return
+            if self.command == 'GET' and url.path.startswith('/api/dot-character/'):
+                rel = url.path[len('/api/dot-character/'):]
+                asset = CHARACTERS.engine_file(rel)
+                if asset:
+                    self.respond(
+                        200, asset[0], asset[1],
+                        cache_control='private, max-age=300',
+                        csp=(
+                            "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; "
+                            "style-src 'self'; connect-src 'self'; worker-src 'self'; "
+                            "img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'self'"
+                        ),
+                        Cross_Origin_Opener_Policy='same-origin',
+                        Cross_Origin_Embedder_Policy='require-corp',
+                        Cross_Origin_Resource_Policy='same-origin',
+                    )
+                else:
+                    self.json({'error': 'Character engine asset is not available.'}, 404)
                 return
             cookies = SimpleCookie(self.headers.get('Cookie', ''))
             session = cookies.get('inbox_session')
@@ -753,6 +848,20 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         self.json(slack.send(root, self.read_body().get('text')))
                     return
+            fo = self.inbox.fo
+            if fo and self.command == 'POST' and url.path == '/api/fo/route':
+                fo.choose(self.read_body().get('route'))
+                self.json({'route': fo.route})
+                return
+            if fo and self.command == 'POST' and url.path == '/api/fo/signout':
+                self.read_body()
+                fo.sign_out()
+                self.json({'signedIn': False})
+                return
+            if fo and self.command == 'POST' and url.path == '/api/fo/chats':
+                self.read_body()
+                self.json(fo.new_chat())
+                return
             if self.command == 'GET' and url.path == '/connect/beeper':
                 self.respond(302, 'text/plain', b'', Location=self.inbox.connect_url())
                 return
@@ -780,11 +889,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'GET' and portrait:
                 image = CHARACTERS.portrait(portrait[1])
                 if image:
-                    self.respond(200, 'image/png', image)
+                    self.respond(200, 'image/png', image, cache_control='private, max-age=300')
                 else:
                     self.json({'error': 'That character is not available.'}, 404)
                 return
-            dot_path = re.fullmatch(r'/api/(dot(?:-[a-f0-9]{24})?)/(older|archive|computer|profile|card|file|kept-character|avatar/[a-f0-9]{64})', url.path)
+            dot_path = re.fullmatch(r'/api/(dot(?:-[a-f0-9]{24})?)/(older|archive|computer|profile|card|file|kept-character|working-status|voice/(?:start|attach|stop)|avatar/[a-f0-9]{64})', url.path)
             if dot_path and self.inbox.dot:
                 target = self.inbox.dot.conversation(dot_path[1])
                 action = dot_path[2]
@@ -797,6 +906,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if self.command == 'POST' and action == 'computer':
                     self.json(target.computer(self.read_body().get('offer')))
+                    return
+                if self.command == 'POST' and action.startswith('voice/'):
+                    self.json(target.voice(action.split('/')[1], self.read_body()))
                     return
                 if self.command == 'POST' and action == 'card':
                     body = self.read_body()
@@ -813,7 +925,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.json(target.open_file(body['entryId']))
                     return
                 if action == 'profile':
-                    self.json(target.editable_profile(self.read_body() if self.command == 'POST' else None))
+                    change = self.read_body() if self.command == 'POST' else None
+                    self.json(target.editable_profile(change, cached=change is None))
+                    return
+                if self.command == 'GET' and action == 'working-status':
+                    self.json(target.working_status())
                     return
                 if self.command == 'GET' and action == 'kept-character':
                     picture = target.kept_picture()
@@ -869,7 +985,7 @@ class Handler(BaseHTTPRequestHandler):
             grok_profile = re.fullmatch(r'/api/(grok(?:-[0-9a-f-]{36})?)/profile', url.path)
             if grok_profile and self.inbox.nuncio and (grok_profile[1] == 'grok' or GROK_ROUTE.fullmatch(grok_profile[1])):
                 change = self.read_body() if self.command == 'POST' else None
-                self.json(self.inbox.nuncio.profile(grok_profile[1], change))
+                self.json(self.inbox.nuncio.profile(grok_profile[1], change, cached=change is None))
                 return
             grok_read = re.fullmatch(r'/api/(grok(?:-[0-9a-f-]{36})?)/(history|card|file)', url.path)
             if grok_read and self.inbox.nuncio and (grok_read[1] == 'grok' or GROK_ROUTE.fullmatch(grok_read[1])):
@@ -908,9 +1024,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.read_body()
                     self.json(self.inbox.mac_messages.open_attachment(shared[1], shared[2]))
                     return
-            found = re.fullmatch(r'/api/messages/([a-z0-9-]+)', url.path)
+            found = re.fullmatch(r'/api/messages/([A-Za-z0-9_-]+)', url.path)
             if found and (found[1] in AGENTS or (self.inbox.dot and DOT_ROUTE.fullmatch(found[1]))
-                          or (self.inbox.nuncio and GROK_ROUTE.fullmatch(found[1]))):
+                          or (self.inbox.nuncio and GROK_ROUTE.fullmatch(found[1]))
+                          or (self.inbox.fo and FO_CHAT.fullmatch(found[1]))):
                 if self.command == 'GET':
                     self.json(self.inbox.conversation(found[1]))
                 elif self.headers.get('Content-Type', '').lower().startswith('multipart/form-data'):
@@ -943,8 +1060,10 @@ class Handler(BaseHTTPRequestHandler):
             self.json({'error': 'This inbox route does not exist.'}, 404)
         except (BrokenPipeError, ConnectionResetError):
             pass
-        except (InboxError, SlackError) as error:
+        except (InboxError, SlackError, FoError) as error:
             self.json({'error': str(error)}, error.status)
+        except SignInError as error:
+            self.json({'error': str(error)}, 400)
         except MessagesError as error:
             self.json({'error': str(error)}, 409)
         except (DotError, GrokError) as error:
@@ -1022,6 +1141,10 @@ def main():
         grokbot = shutil.which(INSTALLED)
     nuncio = Nuncio(grokbot, args.grok_agent) if native_key and grokbot else None
     slack = SlackDirect() if native_key else None
+    fo = WajoFo() if native_key else None
+    signin = DotSignIn(dot) if dot else None
+    if signin:
+        dot.on_removed = signin.forget
     def stop_service(*_):
         raise KeyboardInterrupt
 
@@ -1029,11 +1152,12 @@ def main():
     with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as server:
         inbox = Inbox(
             f'http://127.0.0.1:{server.server_port}', grokbot, args.grok_agent, args.frontend_origin,
-            MacMessages() if args.mac_messages else None, dot, nuncio, native_key, slack,
+            MacMessages() if args.mac_messages else None, dot, nuncio, native_key, slack, fo, signin,
         )
         server.inbox = inbox
         if dot:
             dot.start()
+            threading.Thread(target=signin.run, args=(dot.stop_event,), daemon=True).start()
         if nuncio:
             nuncio.connection()
         if slack:

@@ -4,6 +4,13 @@
   "windows": ["main"],
   "permissions": [
     "allow-open-dot-login",
+    "allow-dot-local-account",
+    "allow-dot-import",
+    "allow-dot-device-start",
+    "allow-dot-device-status",
+    "allow-dot-device-open",
+    "allow-dot-device-cancel",
+    "allow-open-fo-login",
     "allow-open-slack-composer",
     "allow-close-slack-composer",
     "core:window:allow-start-dragging",

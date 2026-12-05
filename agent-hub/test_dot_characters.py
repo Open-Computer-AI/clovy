@@ -1,10 +1,12 @@
 import json
+import os
 from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from dot_characters import Characters, read_catalog
+from dot_characters import Characters, read_catalog, resolve_asar
 
 
 def asar(path, files):
@@ -67,12 +69,44 @@ class CharacterCatalogTest(unittest.TestCase):
             self.assertEqual(cache.appearances()['blossie']['shape'], 'blossie')
             self.assertIsNone(cache.portrait('../alfred'))
 
+    def test_indexes_and_reads_orbit_character_engine_files_on_demand(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'webview.asar'
+            asar(path, {
+                'webview/assets/orbit-character-deadbeef/42e522c5060a7341/frame.html': b'<!doctype html>',
+                'webview/assets/orbit-character-deadbeef/runtime/orbit-characters.wasm': b'\x00asm',
+                'webview/assets/orbit-character-deadbeef/runtime/orbit-characters.mjs': b'export default 1;',
+            })
+            cache = Characters(path)
+            self.assertEqual(cache.engine_entry(), '42e522c5060a7341/frame.html')
+            self.assertEqual(cache.engine_file('42e522c5060a7341/frame.html'), ('text/html; charset=utf-8', b'<!doctype html>'))
+            self.assertEqual(cache.engine_file('runtime/orbit-characters.wasm'), ('application/wasm', b'\x00asm'))
+            self.assertEqual(cache.engine_file('runtime/orbit-characters.mjs'), ('text/javascript; charset=utf-8', b'export default 1;'))
+            self.assertIsNone(cache.engine_file('../secret.txt'))
+            self.assertIsNone(cache.engine_file('/etc/passwd'))
+            self.assertIsNone(cache.engine_file('missing.js'))
+
     def test_missing_or_broken_app_offers_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(Characters(Path(directory) / 'missing.asar').list(), [])
             broken = Path(directory) / 'broken.asar'
             broken.write_bytes(b'not an archive')
             self.assertEqual(Characters(broken).list(), [])
+
+    def test_resolves_linux_or_env_override_asar_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            linux_asar = Path(directory) / 'webview.asar'
+            asar(linux_asar, {
+                'webview/assets/orbit-character-abc/42e522c5060a7341/frame.html': b'<!doctype html>',
+            })
+            with patch.dict(os.environ, {'CHATGPT_WEBVIEW_ASAR': str(linux_asar)}):
+                self.assertEqual(resolve_asar(), linux_asar)
+                self.assertEqual(Characters().engine_entry(), '42e522c5060a7341/frame.html')
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('CHATGPT_WEBVIEW_ASAR', None)
+                with patch('dot_characters.ASAR_CANDIDATES', (Path(directory) / 'nope.asar', linux_asar)):
+                    self.assertEqual(resolve_asar(), linux_asar)
+                    self.assertEqual(Characters().engine_entry(), '42e522c5060a7341/frame.html')
 
 
 if __name__ == '__main__':

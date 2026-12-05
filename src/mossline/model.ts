@@ -1,4 +1,5 @@
 import type { AgentChatToolPart } from "../lib/agent-chat-runtime";
+import type { AgentGroup } from "./groups";
 
 export const agents = {
   instinct: { name: "Instinct", channel: "iMessage", delay: 3600 },
@@ -9,14 +10,27 @@ export const agents = {
 } as const;
 export type BuiltinAgentId = keyof typeof agents;
 export type DotAgentId = "dot" | `dot-${string}`;
-export type AgentId = BuiltinAgentId | DotAgentId | `grok-${string}`;
+export type FoChatId = `fo-${string}`;
+export type AgentId = BuiltinAgentId | DotAgentId | `grok-${string}` | FoChatId;
 export const agentIds = Object.keys(agents) as BuiltinAgentId[];
 export type GrokBot = { id: "grok" | `grok-${string}`; name: string };
+/** One chat in your Fo account. Pinned chats come first. */
+export type FoChat = { id: FoChatId; name: string; pinned: boolean };
+/** How Fo reaches Clovy: your iMessage chat with Fo, or your Fo account. */
+export type FoRoute = "imessage" | "account";
+export type FoState = {
+  route: FoRoute;
+  signedIn: boolean;
+  account: string;
+  chats: FoChat[];
+  error?: string;
+};
 export type DotProfile = {
   name?: string;
   avatar?: string;
   activityKey?: string;
   accountLabel?: string;
+  appearance?: Record<string, unknown>;
 };
 
 export function isBuiltinAgent(id: AgentId): id is BuiltinAgentId {
@@ -31,7 +45,24 @@ export function isDot(id: AgentId): id is DotAgentId {
   return id === "dot" || id.startsWith("dot-");
 }
 
-export function agentInfo(id: AgentId, bots: GrokBot[], dot?: DotProfile) {
+export function isFoChat(id: AgentId): id is FoChatId {
+  return id.startsWith("fo-");
+}
+
+/** Fo shows as a group of your Fo chats once you use your Fo account. */
+export function usingFoAccount(fo?: FoState) {
+  return fo?.route === "account" && fo.signedIn;
+}
+
+export function agentInfo(
+  id: AgentId,
+  bots: readonly { id: AgentId; name: string }[],
+  dot?: DotProfile,
+) {
+  if (isFoChat(id)) {
+    const chat = bots.find((candidate) => candidate.id === id);
+    return { ...agents.fo, channel: "Fo", name: chat?.name || "Fo chat" };
+  }
   if (isDot(id)) {
     const name = dot?.name || "Dot";
     return { ...agents.dot, name: dot?.accountLabel ? `${name} · ${dot.accountLabel}` : name };
@@ -47,28 +78,58 @@ export function agentInfo(id: AgentId, bots: GrokBot[], dot?: DotProfile) {
  * a plain row. Solo agents come first, then groups, each in a fixed order so
  * nothing moves when a message arrives.
  */
-export type SidebarFamily = "dot" | "grok";
-export const familyLabels: Record<SidebarFamily, string> = { dot: "Dot", grok: "Grok" };
+export type SidebarFamily = "fo" | "dot" | "grok";
+export const familyLabels: Record<SidebarFamily, string> = { fo: "Fo", dot: "Dot", grok: "Grok" };
 export type SidebarItem =
   | { kind: "agent"; id: AgentId }
-  | { kind: "family"; family: SidebarFamily; ids: AgentId[] };
+  | { kind: "family"; family: SidebarFamily; ids: AgentId[] }
+  | { kind: "group"; group: AgentGroup; ids: AgentId[] };
 
 export function agentFamily(id: AgentId): SidebarFamily | undefined {
-  return isDot(id) ? "dot" : isGrok(id) ? "grok" : undefined;
+  return isFoChat(id) ? "fo" : isDot(id) ? "dot" : isGrok(id) ? "grok" : undefined;
 }
 
-export function sidebarLayout(ids: AgentId[]): SidebarItem[] {
-  const families = new Map<SidebarFamily, AgentId[]>();
-  for (const id of ids) {
+/**
+ * `always` names families that stay a group whatever their size, first among
+ * the groups: Fo's group holds "New chat" even before your first chat.
+ *
+ * Groups you made come before the service families, in your order, holding
+ * the members that are here now; an agent in none of them falls through to
+ * its service's family. A group whose members are all gone stays saved but
+ * is not shown, so it returns with them.
+ */
+export function sidebarLayout(
+  ids: AgentId[],
+  always: SidebarFamily[] = [],
+  groups: readonly AgentGroup[] = [],
+): SidebarItem[] {
+  const present = new Set(ids);
+  const placed = new Set<AgentId>();
+  const yours = groups.flatMap((group) => {
+    const members = group.members.filter((id) => present.has(id) && !placed.has(id));
+    for (const id of members) placed.add(id);
+    // A group you just made is empty until you drag agents in; one whose
+    // agents are all gone (signed out, removed) stays out of the way.
+    const show = members.length > 0 || group.members.length === 0;
+    return show ? [{ kind: "group" as const, group, ids: members }] : [];
+  });
+  const loose = ids.filter((id) => !placed.has(id));
+  const families = new Map<SidebarFamily, AgentId[]>(always.map((family) => [family, []]));
+  for (const id of loose) {
     const family = agentFamily(id);
     if (family) families.set(family, [...(families.get(family) ?? []), id]);
   }
-  const grouped = (id: AgentId) =>
-    (families.get(agentFamily(id) as SidebarFamily)?.length ?? 0) > 1;
+  const isGroup = (family: SidebarFamily, members: AgentId[]) =>
+    always.includes(family) || members.length > 1;
+  const grouped = (id: AgentId) => {
+    const family = agentFamily(id);
+    return Boolean(family && isGroup(family, families.get(family) ?? []));
+  };
   return [
-    ...ids.filter((id) => !grouped(id)).map((id) => ({ kind: "agent" as const, id })),
+    ...loose.filter((id) => !grouped(id)).map((id) => ({ kind: "agent" as const, id })),
+    ...yours,
     ...[...families]
-      .filter(([, members]) => members.length > 1)
+      .filter(([family, members]) => isGroup(family, members))
       .map(([family, members]) => ({ kind: "family" as const, family, ids: members })),
   ];
 }
@@ -91,6 +152,11 @@ export const providers = {
     label: "Grok Bot",
     agents: ["grok"],
     hint: "Reuse your existing Nuncio sign-in on this Mac.",
+  },
+  fo: {
+    label: "Fo",
+    agents: ["fo"],
+    hint: "Sign in with your Fo account, or use your iMessage chat with Fo.",
   },
 } as const;
 export type Provider = keyof typeof providers;
@@ -259,6 +325,8 @@ export type Connection = {
   /** A Dot account with a ChatGPT sign-in in the bridge, working or not. */
   canRemove?: boolean;
   attachmentLimit?: number;
+  /** A Fo chat whose reply is still streaming in. */
+  responding?: boolean;
 };
 export type Connections = Partial<Record<AgentId, Connection>>;
 export function dotIds(connections: Connections) {
@@ -279,6 +347,11 @@ export function linkingDot(connections: Connections) {
   return Object.entries(connections).some(
     ([id, connection]) => isDot(id as AgentId) && connection?.label === "Waiting for Dot",
   );
+}
+
+/** A Fo reply is streaming in: worth checking every second, like a Dot linking. */
+export function foReplying(connections: Connections) {
+  return Object.values(connections).some((connection) => connection?.responding);
 }
 export type GrokProfile = { shape?: string; color?: string };
 /** The shapes and colors Grok's sidebar draws (same values as Agent Hub's grok_avatar.mjs). */
@@ -306,12 +379,19 @@ export const grokAvatarColors = {
   magenta: "#ff309b",
 } as const;
 export type GrokAvatarColor = keyof typeof grokAvatarColors;
+export type DotPresetCharacter = { id: string; title: string };
 /** What the profile editor reads and writes for a Grok bot or a Dot. */
 export type EditableProfile = {
   name: string;
   avatarShape?: string | null;
   avatarColor?: string | null;
   rendered?: boolean;
+  character?: string | null;
+  characters?: DotPresetCharacter[];
+  kept?: boolean;
+  locked?: boolean;
+  appearance?: Record<string, unknown> | null;
+  keptAppearance?: Record<string, unknown> | null;
 };
 export type GrokActivity = "idle" | "working" | "waiting";
 export type GrokPresentation = { profile?: GrokProfile; activity?: GrokActivity | null };
@@ -461,7 +541,7 @@ export function matchesAgent(
   id: AgentId,
   query: string,
   thread: Entry[],
-  bots: GrokBot[] = [],
+  bots: readonly { id: AgentId; name: string }[] = [],
   dot?: DotProfile,
 ) {
   const needle = query.trim().toLowerCase();

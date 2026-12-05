@@ -1,4 +1,8 @@
-"""Run the local Dot bridge and read its Matrix portal."""
+"""Run the local Dot bridge and read its Matrix portal.
+
+The bridge is Beeper's chatgpt-dots as published. Clovy's own Dot features (older
+history, the cloud browser, name and character, voice calls, working status, and
+Dot's current name and picture) talk to ChatGPT from Agent Hub; see dot_chatgpt.py."""
 
 import base64
 from datetime import datetime, timezone
@@ -17,6 +21,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from dot_characters import CHARACTERS
+from dot_chatgpt import DotChatGPT, Failure as ChatGPTFailure, Refusal, login_id
 from local_files import open_private_file
 
 
@@ -37,6 +42,11 @@ ATTACHMENT_LIMIT = 20 << 20  # chatgpt-dots MaxUploadSize
 # How long after a sign-in to look for the new Dot's invite. The bridge sends it
 # about a second after the sign-in finishes.
 INVITE_WATCH = 30
+# How long a sign-in started in Clovy's ChatGPT window holds off other sign-ins.
+WINDOW_HOLD = 15 * 60
+# How often Clovy re-reads Dot's name and picture from ChatGPT, so a change made in
+# a ChatGPT app shows within seconds.
+LOOK_REFRESH = 20
 DOT_ROUTE = re.compile(r'dot(?:-[a-f0-9]{24})?')
 # A custom character Clovy replaced with a preset, kept so it can be put back.
 KEPT_CHARACTERS = 'clovy-kept-characters.json'
@@ -149,6 +159,18 @@ class DotConversation:
         self.archive_path = data / archive_file
         self.profile_media = None
         self.typing_source = None
+        self.appearance_cache = None
+        self.appearance_fetching = False
+        self.profile_cache = None
+        # Dot's name and picture as ChatGPT has them: (account, room, read at, look).
+        self.look_cache = None
+        self.look_fetching = False
+        # The last picture downloaded from ChatGPT: (picture identity, type, bytes).
+        self.picture_cache = None
+        # Bumped when the account changes or Dot is edited, so a read of Dot that
+        # started earlier never replaces what a later one found.
+        self.generation = 0
+        self.chatgpt = DotChatGPT(data / 'bridge.db', OWNER)
 
     def matrix(self, endpoint, **kwargs):
         return request(MATRIX + '/_matrix/client/v3' + endpoint, token=self.token, **kwargs)
@@ -164,6 +186,13 @@ class DotConversation:
                 self.room = self.cursor = None
                 self.profile_media = None
                 self.typing_source = None
+                self.appearance_cache = None
+                self.appearance_fetching = False
+                self.profile_cache = None
+                self.look_cache = None
+                self.look_fetching = False
+                self.picture_cache = None
+                self.generation += 1
                 self.timeline.clear()
                 self.sources.clear()
                 self.ended.clear()
@@ -242,9 +271,74 @@ class DotConversation:
                                  image if isinstance(image, str) else '')
             if local:
                 key = hashlib.sha256(f'{self.room}\0{image}'.encode()).hexdigest()
-                self.profile_media = (key, local[1])
+                self.profile_media = (key, ('matrix', local[1]))
                 profile['avatar'] = f'/api/{self.route}/avatar/{key}'
+            look = self.look_cache if self.look_cache and self.look_cache[:2] == (self.account, self.room) else None
+            if look:
+                found = look[3]
+                if found.get('name'):
+                    profile['name'] = found['name']
+                if found.get('avatarUrl'):
+                    key = hashlib.sha256(f'{self.room}\0{found["avatarId"]}'.encode()).hexdigest()
+                    self.profile_media = (key, ('chatgpt', found['avatarUrl'], found['avatarId']))
+                    profile['avatar'] = f'/api/{self.route}/avatar/{key}'
+            if (self.computer_available and not self.look_fetching
+                    and (not look or time.monotonic() - look[2] >= LOOK_REFRESH)):
+                self.look_fetching = True
+                threading.Thread(target=self._fetch_look, args=(self.account, self.room, look, self.generation),
+                                 daemon=True).start()
+            if self.appearance_cache and self.appearance_cache[:2] == (self.account, self.room):
+                if isinstance(self.appearance_cache[2], dict):
+                    profile['appearance'] = self.appearance_cache[2]
+            elif self.computer_available and not self.appearance_fetching:
+                account, room = self.account, self.room
+                self.appearance_fetching = True
+                threading.Thread(target=self._fetch_appearance, args=(account, room, self.generation),
+                                 daemon=True).start()
             return profile
+
+    def _fetch_appearance(self, account, room, generation):
+        appearance = None
+        raw = None
+        try:
+            result = self.provision_profile(room, None)
+            if isinstance(result, dict):
+                raw = result
+                if isinstance(result.get('appearance'), dict):
+                    appearance = result['appearance']
+        except DotError:
+            pass
+        finally:
+            with self.lock:
+                if self.generation == generation:
+                    if self.account == account and self.room == room:
+                        self.appearance_cache = (account, room, appearance)
+                        if raw is not None:
+                            self.profile_cache = (account, room, time.monotonic(), raw)
+                    self.appearance_fetching = False
+
+    def _fetch_look(self, account, room, previous, generation):
+        """Read Dot's name and picture from ChatGPT; keep the last ones if that fails."""
+        found = previous[3] if previous else {}
+        try:
+            found = self.chatgpt.look(room)
+        except (Refusal, ChatGPTFailure, OSError, ValueError):
+            pass
+        finally:
+            with self.lock:
+                if self.generation == generation:
+                    if self.account == account and self.room == room:
+                        self.look_cache = (account, room, time.monotonic(), found)
+                    self.look_fetching = False
+
+    def stale_look(self):
+        """Read Dot's name and picture again on the next profile read, ignoring reads
+        that started before Dot was changed."""
+        with self.lock:
+            self.generation += 1
+            self.look_fetching = self.appearance_fetching = False
+            if self.look_cache:
+                self.look_cache = (*self.look_cache[:2], float('-inf'), self.look_cache[3])
 
     def avatar(self, key):
         with self.lock:
@@ -252,7 +346,23 @@ class DotConversation:
             if not self.token or not media or media[0] != key:
                 return None
             token = self.token
-        url = f'{MATRIX}/_matrix/client/v1/media/download/{SERVER}/{media[1]}'
+            cached = self.picture_cache
+        if media[1][0] == 'chatgpt':
+            _, url, identity = media[1]
+            if cached and cached[0] == identity:
+                return cached[1:]
+            try:
+                kind, image = self.chatgpt.picture(url)
+            except (ChatGPTFailure, OSError, ValueError):
+                return None
+            if kind not in ('image/png', 'image/jpeg', 'image/gif'):
+                return None
+            with self.lock:
+                if self.profile_media != media:
+                    return None
+                self.picture_cache = (identity, kind, image)
+            return kind, image
+        url = f'{MATRIX}/_matrix/client/v1/media/download/{SERVER}/{media[1][1]}'
         source = Request(url, headers={'Authorization': 'Bearer ' + token})
         try:
             with build_opener(NoRedirect()).open(source, timeout=5) as response:
@@ -303,10 +413,9 @@ class DotConversation:
         if not isinstance(offer, str) or not offer.startswith('v=0\r\n') or len(offer) > 65536:
             raise DotError('A browser video offer is required.')
         try:
-            result = self.provision('/clovy/computer/' + quote(room, safe=''), body={'offer': offer}, timeout=50)
-            answer = result['answer']
-        except HTTPError as error:
-            detail = error.read(180).decode(errors='replace').strip()
+            answer = self.chatgpt.computer(room, offer)['answer']
+        except Refusal as error:
+            detail = error.detail[:180].strip()
             if re.fullmatch(r'ChatGPT rejected the Dot viewer request \(HTTP [1-5][0-9]{2}\)', detail):
                 raise DotError(detail + '.') from error
             raise DotError('Could not connect to Dot’s cloud browser.') from error
@@ -319,11 +428,58 @@ class DotConversation:
             raise DotError('Dot returned an invalid video answer.')
         return {'answer': answer}
 
-    def editable_profile(self, change=None):
+    def voice(self, action, body):
+        """One step of a voice call with the linked Dot: start (an audio offer), attach, or stop.
+        Agent Hub allocates the call with ChatGPT; the audio then flows straight to ChatGPT."""
+        with self.lock:
+            if not self.room or not self.computer_available:
+                raise DotError('Connect your Dot to call it.')
+            room, account = self.room, self.account
+        body = body if isinstance(body, dict) else {}
+        if action == 'start':
+            offer = body.get('offer')
+            if not isinstance(offer, str) or not offer.startswith('v=0\r\n') or len(offer) > 65536:
+                raise DotError('A microphone offer is required to call Dot.')
+            payload = {'offer': offer}
+        elif action in ('attach', 'stop'):
+            call_id = body.get('callId')
+            if not isinstance(call_id, str) or not re.fullmatch(r'rtc_[A-Za-z0-9_-]{8,180}', call_id):
+                raise DotError('That Dot call is not valid.')
+            payload = {'callId': call_id}
+            duration = body.get('durationMs')
+            if action == 'stop' and duration is not None:
+                if not isinstance(duration, int) or isinstance(duration, bool) or not 0 <= duration < 86_400_000:
+                    raise DotError('That Dot call is not valid.')
+                payload['durationMs'] = duration
+        else:
+            raise DotError('That Dot call action is not supported.')
+        try:
+            result = self.chatgpt.voice(room, action, payload)
+        except Refusal as error:
+            detail = error.detail[:240].strip()
+            match = re.fullmatch(r'ChatGPT (?:rejected|could not complete) the Dot voice \w+ request \(([^)]{1,160})\)', detail)
+            if match:
+                raise DotError(f'ChatGPT could not connect the call ({match[1]}).') from error
+            raise DotError('Could not connect the call to Dot.') from error
+        except (OSError, ValueError) as error:
+            raise DotError('Could not connect the call to Dot.') from error
+        with self.lock:
+            if self.room != room or self.account != account:
+                raise DotError('The linked Dot changed.')
+        if action != 'start':
+            return {'ok': True}
+        if (not isinstance(result, dict) or not isinstance(result.get('answer'), str)
+                or not result['answer'].startswith('v=0')
+                or not isinstance(result.get('callId'), str) or not result['callId'].startswith('rtc_')):
+            raise DotError('Dot returned an invalid call answer.')
+        return {'answer': result['answer'], 'callId': result['callId'],
+                'attachmentOwner': result.get('attachmentOwner') or 'client'}
+
+    def editable_profile(self, change=None, *, cached=False):
         """Read Dot's name and character from ChatGPT, or change them first.
 
-        The patched bridge PATCHes ChatGPT's /tbo/{id}, the same call ChatGPT's own
-        Dot editor makes, then re-syncs the room's name and avatar into Matrix. A
+        Agent Hub PATCHes ChatGPT's /tbo/{id}, the same call ChatGPT's own Dot editor
+        makes, then reads Dot's name and picture again. A
         character is one of ChatGPT's presets, whose portrait is uploaded as its saved
         picture the way ChatGPT's editor uploads its render, or the user's own design,
         which Clovy keeps with its picture before replacing it so it can be saved back."""
@@ -360,10 +516,19 @@ class DotConversation:
             if self.own_character(current, presets) and not self.keep_character(kept_key, current):
                 raise DotError('Clovy can\'t keep a copy of this character to switch back to, '
                                'so change it in the ChatGPT app.')
-        result = self.provision_profile(room, body)
+        result = None
+        if cached and body is None:
+            with self.lock:
+                entry = self.profile_cache
+                if entry and entry[:2] == (account, room) and time.monotonic() - entry[2] < 120:
+                    result = entry[3]
+        if result is None:
+            result = self.provision_profile(room, body)
         with self.lock:
             if self.room != room or self.account != account:
                 raise DotError('The linked Dot changed.')
+            if isinstance(result, dict):
+                self.profile_cache = (account, room, time.monotonic(), result)
         avatars = result.get('avatars') if isinstance(result, dict) else None
         if not isinstance(avatars, list) or not all(isinstance(item, str) for item in avatars):
             raise DotError('ChatGPT returned an unexpected Dot profile.')
@@ -379,9 +544,15 @@ class DotConversation:
         if own and restorable and kept['appearance'] == result.get('appearance'):
             current = 'kept'
         avatar = result.get('avatar')
+        appearance = result.get('appearance') if isinstance(result.get('appearance'), dict) else None
+        with self.lock:
+            if self.account == account and self.room == room:
+                self.appearance_cache = (account, room, appearance)
         return {'name': str(result.get('name') or ''), 'avatar': avatar if avatar in avatars else None,
                 'avatars': avatars, 'rendered': result.get('rendered') is True,
                 'character': current, 'characters': characters, 'kept': restorable,
+                'appearance': appearance,
+                'keptAppearance': kept['appearance'] if restorable else None,
                 # A design Clovy cannot save back is left alone.
                 'locked': own and current != 'kept'}
 
@@ -396,10 +567,12 @@ class DotConversation:
 
     def provision_profile(self, room, body):
         try:
-            return self.provision('/clovy/profile/' + quote(room, safe=''), body=body,
-                                  method='PATCH' if body else None, timeout=75)
-        except HTTPError as error:
-            detail = error.read(180).decode(errors='replace').strip()
+            result = self.chatgpt.profile(room, body or None)
+            if body:
+                self.stale_look()
+            return result
+        except Refusal as error:
+            detail = error.detail[:180].strip()
             if error.code == 400 and detail and len(detail) < 120:
                 raise DotError(detail.rstrip('.') + '.') from error
             if re.fullmatch(r'ChatGPT rejected the Dot profile request \(HTTP [1-5][0-9]{2}\)', detail):
@@ -407,6 +580,31 @@ class DotConversation:
             raise DotError('Could not reach ChatGPT to update Dot.') from error
         except (OSError, ValueError) as error:
             raise DotError('Could not reach ChatGPT to update Dot.') from error
+
+    def working_status(self):
+        """Read Dot's live header working status from ChatGPT."""
+        with self.lock:
+            if not self.room or not self.computer_available:
+                return {}
+            room = self.room
+        try:
+            result = self.chatgpt.activity(room)
+        except (Refusal, OSError, ValueError):
+            return {}
+        if not isinstance(result, dict):
+            return {}
+        out = {}
+        text = result.get('text')
+        if isinstance(text, str) and text.strip():
+            out['text'] = text.strip()
+        short_text = result.get('shortText') or result.get('short_text')
+        if isinstance(short_text, str) and short_text.strip():
+            out['shortText'] = short_text.strip()
+        if result.get('shimmer') is True or result.get('should_shimmer_dot_name') is True:
+            out['shimmer'] = True
+        if isinstance(result.get('revision'), int):
+            out['revision'] = result['revision']
+        return out
 
     def kept_characters(self):
         try:
@@ -645,9 +843,8 @@ class DotConversation:
                 return {'messages': cache['messages'], 'before': cursor}
             if cursor is None and before:
                 raise DotError('The message history cursor is invalid. Reload the Dot chat.')
-            endpoint = '/clovy/history/' + quote(room, safe='')
             try:
-                page = self.provision(endpoint, query={'before': before} if before else None, timeout=14)
+                page = self.chatgpt.history(room, before)
                 if key != self.archive_key():
                     raise DotError('The linked Dot changed. Reload the chat.')
                 following = page['before']
@@ -659,7 +856,7 @@ class DotConversation:
                 write_private(self.archive_path, updated, compact=True)
                 self.archive_state = updated
                 return {'messages': page['messages'], 'before': following}
-            except (OSError, ValueError, KeyError, TypeError) as error:
+            except (Refusal, OSError, ValueError, KeyError, TypeError) as error:
                 raise DotError('Could not load and cache older Dot messages. Try again.') from error
 
 
@@ -671,8 +868,15 @@ class DotMatrix(DotConversation):
         self.stop_event = threading.Event()
         self.failure = ''
         self.login = None
+        self.login_started = None
         self.login_lock = threading.Lock()
         self.accounts_lock = threading.Lock()
+        self.clock = time.time
+        # Bridge login id -> a note shown on that account while it still works,
+        # such as a sign-in Clovy could not renew.
+        self.attention = {}
+        # Called with the bridge login id of an account removed in Settings.
+        self.on_removed = lambda login: None
         # Called when a new sign-in's Dot has been joined, so a cached status
         # that still says "Waiting for Dot" is not served again.
         self.on_linked = lambda: None
@@ -708,7 +912,8 @@ class DotMatrix(DotConversation):
         result = {'dot': (self, sign_in)}
         next_accounts = {'dot': self}
         pending = []
-        self.login_routes = {route_of(login['id'], primary) for login in logins}
+        route_account = {route_of(login['id'], primary): login['id'] for login in logins}
+        self.login_routes = set(route_account)
         for login in logins:
             account = login['id']
             route = route_of(account, primary)
@@ -735,7 +940,8 @@ class DotMatrix(DotConversation):
             with target.lock:
                 if not target.room:
                     target.room = target.find_room(rooms)
-                label = ('Connected', 'Syncing through the local Dots bridge.', True) if target.room else (
+                synced = self.attention.get(route_account[route]) or 'Syncing through the local Dots bridge.'
+                label = ('Connected', synced, True) if target.room else (
                     'Waiting for Dot', 'The bridge is creating your Dot conversation.', False,
                 )
                 result[route] = (target, label)
@@ -747,7 +953,7 @@ class DotMatrix(DotConversation):
         number stays reserved, so signing in to it again brings it back as it was."""
         if not self.token:
             raise DotError('The local Dots bridge is still starting.')
-        with self.accounts_lock:
+        with self.login_lock, self.accounts_lock:
             try:
                 logins = self.provision('/whoami')['logins']
                 primary = json.loads(self.primary_path.read_text())['id'] if self.primary_path.exists() else None
@@ -764,6 +970,8 @@ class DotMatrix(DotConversation):
             if target is not None:
                 target.select_account(None)
             self.login_routes.discard(route)
+            self.attention.pop(account, None)
+            self.on_removed(account)
         return {'removed': True}
 
     def account_numbers(self, routes):
@@ -846,12 +1054,6 @@ class DotMatrix(DotConversation):
     def prepare(self):
         python = self.runtime / 'synapse/bin/python'
         binary = self.runtime / 'chatgpt-dots'
-        history_binary = self.runtime / 'chatgpt-dots-history'
-        computer_binary = self.runtime / 'chatgpt-dots-clovy'
-        if computer_binary.is_file():
-            binary = computer_binary
-        elif history_binary.is_file():
-            binary = history_binary
         if not python.is_file() or not binary.is_file():
             raise DotError('Install the local Synapse and Dots bridge runtimes.')
         self.data.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -904,8 +1106,8 @@ class DotMatrix(DotConversation):
             write_private(owner, {**credentials, 'token': token})
         self.launch([binary, '-c', config, '-n'], 'bridge')
         self.wait_for(BRIDGE + '/login/flows' + PROVISION_OWNER, token=token)
-        self.older_available = binary in (history_binary, computer_binary)
-        self.computer_available = binary == computer_binary
+        self.older_available = True
+        self.computer_available = True
         self.token = token
 
     def launch(self, argv, label):
@@ -962,6 +1164,47 @@ class DotMatrix(DotConversation):
             raise DotError('The local Dots bridge is still starting.')
         with self.login_lock:
             self.start_login()
+            self.login_started = self.clock()
+
+    def window_open(self):
+        """Whether Clovy's ChatGPT window has a sign-in open. One left open longer
+        than WINDOW_HOLD is taken as abandoned, so it cannot block re-linking forever."""
+        started = self.login_started
+        return bool(self.login) and started is not None and self.clock() - started < WINDOW_HOLD
+
+    def end_window(self):
+        """Clovy's ChatGPT window closed. A sign-in it left open is dropped."""
+        with self.login_lock:
+            self.login = None
+            self.login_started = None
+
+    def sign_in(self, access, session, still_wanted=None):
+        """Sign the bridge in with a website session made from an OAuth token, in a
+        bridge sign-in of its own. A repeat sign-in of the same account keeps its
+        rooms; another account is added as a new one."""
+        if not all(isinstance(value, str) and 0 < len(value) < 24000 for value in (access, session)):
+            raise DotError('ChatGPT did not return a renewable sign-in.')
+        if not self.token:
+            raise DotError('The local Dots bridge is still starting.')
+        account = login_id(access)
+        if not account:
+            raise DotError('ChatGPT did not return a renewable sign-in.')
+        with self.login_lock:
+            if self.window_open():
+                raise DotError('Finish or close the ChatGPT sign-in window first.')
+            if still_wanted is not None and not still_wanted():
+                raise DotError('That ChatGPT account was removed from Clovy.')
+            try:
+                before = {login['id'] for login in self.provision('/whoami')['logins']}
+                step = self.provision('/login/start/cookies', body={})
+                if step.get('step_id') != 'chatgpt-dots.cookies':
+                    raise DotError('The Dots bridge returned an unexpected sign-in step.')
+                login = step['login_id']
+            except (OSError, KeyError, ValueError, TypeError) as error:
+                raise DotError('Could not start ChatGPT sign-in.') from error
+            self._complete(login, access, session)
+        self.watch_for_invite()
+        return {'loginId': account, 'added': account not in before}
 
     def start_login(self):
         self.login = None
@@ -979,28 +1222,31 @@ class DotMatrix(DotConversation):
         with self.login_lock:
             if not self.login:
                 raise DotError('Start ChatGPT sign-in again in Clovy.')
-            login, self.login = self.login, None
-            endpoint = f'/login/step/{quote(login, safe="")}/chatgpt-dots.cookies/cookies'
+            login, self.login, self.login_started = self.login, None, None
             try:
-                result = self.provision(endpoint, body={'access_token': access, 'session_token': session}, timeout=55)
-                if result.get('type') != 'complete':
-                    raise DotError('The bridge could not finish ChatGPT sign-in.')
-            except HTTPError as error:
-                failure = DotError(login_problem(error))
-            except (OSError, ValueError, KeyError) as error:
-                failure = DotError('The bridge could not link your Dot. Check the ChatGPT account and try again.')
-            except DotError as error:
-                failure = error
-            else:
-                self.watch_for_invite()
-                return
-            # A failed step ends that sign-in on the bridge. Start a fresh one so
-            # the same ChatGPT window can try again once the account is fixed.
-            try:
-                self.start_login()
+                self._complete(login, access, session)
             except DotError:
-                pass
-            raise failure
+                # A failed step ends that sign-in on the bridge. Start a fresh one so
+                # the same ChatGPT window can try again once the account is fixed.
+                try:
+                    self.start_login()
+                    self.login_started = self.clock()
+                except DotError:
+                    pass
+                raise
+        self.watch_for_invite()
+
+    def _complete(self, login, access, session):
+        """The bridge's cookie step for one sign-in, raising DotError with its reason."""
+        endpoint = f'/login/step/{quote(login, safe="")}/chatgpt-dots.cookies/cookies'
+        try:
+            result = self.provision(endpoint, body={'access_token': access, 'session_token': session}, timeout=55)
+        except HTTPError as error:
+            raise DotError(login_problem(error)) from None
+        except (OSError, ValueError, KeyError):
+            raise DotError('The bridge could not link your Dot. Check the ChatGPT account and try again.') from None
+        if not isinstance(result, dict) or result.get('type') != 'complete':
+            raise DotError('The bridge could not finish ChatGPT sign-in.')
 
     def watch_for_invite(self):
         """The bridge invites Clovy to a new Dot's room about a second after the

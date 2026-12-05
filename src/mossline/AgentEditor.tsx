@@ -1,8 +1,10 @@
 import { IconCheckmark1Small } from "central-icons/IconCheckmark1Small";
-import { type FormEvent, type ReactNode, useEffect, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { Dialog } from "../components/ui/Dialog";
 import { Spinner } from "../components/ui/Spinner";
+import { useOrbitCharacterEntry } from "./DotCharacter";
 import {
+  type DotProfile,
   type EditableProfile,
   type GrokAvatarColor,
   type GrokProfile,
@@ -17,8 +19,24 @@ export type EditorTarget =
   | { kind: "grok"; route: string }
   | { kind: "local" };
 
+export type AvatarPreview =
+  | { kind: "grok"; profile: GrokProfile; static?: boolean }
+  | { kind: "dot"; appearance?: Record<string, unknown> | null; avatar?: string };
+
 const nameLimit = 40;
 const clean = (value: string) => value.trim().replace(/\s+/gu, " ");
+const editorProfileCache = new Map<string, EditableProfile>();
+const useEditorCache = import.meta.env.MODE !== "test";
+const skeletonTileKeys = ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"];
+
+function grokColorName(hex?: string): string | null {
+  if (!hex) return null;
+  const normalized = hex.toLowerCase();
+  for (const [name, value] of Object.entries(grokAvatarColors)) {
+    if (value.toLowerCase() === normalized) return name;
+  }
+  return null;
+}
 
 export function AgentEditor({
   target,
@@ -26,6 +44,8 @@ export function AgentEditor({
   providerName,
   channel,
   alias,
+  grokHint,
+  dotHint,
   renderAvatar,
   onRename,
   onSaved,
@@ -39,7 +59,11 @@ export function AgentEditor({
   providerName: string;
   channel: string;
   alias: string;
-  renderAvatar: (preview?: GrokProfile) => ReactNode;
+  /** Known live Grok shape/color so Grok's picker renders immediately with no skeleton. */
+  grokHint?: GrokProfile;
+  /** Known live Dot profile/appearance so Dot's picker renders immediately with no skeleton. */
+  dotHint?: DotProfile;
+  renderAvatar: (preview?: AvatarPreview) => ReactNode;
   onRename: (label: string) => void;
   onSaved: () => void;
   onClose: () => void;
@@ -47,48 +71,106 @@ export function AgentEditor({
   closing?: boolean;
 }) {
   const remote = target.kind !== "local";
+  // Keyed on the path, not the target object, which the parent rebuilds each render.
+  const source = target.kind === "local" ? "" : `/api/${target.route}/profile`;
+  const cached = useEditorCache && source ? (editorProfileCache.get(source) ?? null) : null;
+  const orbitEntry = useOrbitCharacterEntry();
+  const hintedShape = target.kind === "grok" ? (grokHint?.shape ?? null) : null;
+  const hintedColor = target.kind === "grok" ? grokColorName(grokHint?.color) : null;
+  const hintedDotCharacter = (() => {
+    if (target.kind !== "dot" || !dotHint?.appearance) return null;
+    const raw = JSON.stringify(dotHint.appearance);
+    for (const [id, preset] of Object.entries(orbitEntry.appearances)) {
+      if (JSON.stringify(preset) === raw) return id;
+    }
+    return null;
+  })();
   const [initial, setInitial] = useState<EditableProfile | null>(
-    remote ? null : { name: alias || providerName },
+    remote ? cached : { name: alias || providerName },
   );
-  const [draft, setDraft] = useState(alias || providerName);
-  const [shape, setShape] = useState<string | null>(null);
-  const [color, setColor] = useState<string | null>(null);
+  const [draft, setDraft] = useState(cached ? cached.name : alias || providerName);
+  const [shape, setShape] = useState<string | null>(cached?.avatarShape ?? hintedShape);
+  const [color, setColor] = useState<string | null>(cached?.avatarColor ?? hintedColor);
+  const [character, setCharacter] = useState<string | null>(
+    cached?.character ?? hintedDotCharacter,
+  );
+  const touchedRef = useRef(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
-  // Keyed on the path, not the target object, which the parent rebuilds each render.
-  const source = target.kind === "local" ? "" : `/api/${target.route}/profile`;
   useEffect(() => {
     if (!source) return;
     const abort = new AbortController();
     inboxRequest<EditableProfile>(source, undefined, abort.signal)
       .then((profile) => {
-        setInitial(profile);
-        setDraft(profile.name);
-        setShape(profile.avatarShape ?? null);
-        setColor(profile.avatarColor ?? null);
+        if (useEditorCache) editorProfileCache.set(source, profile);
+        setInitial((prev) => {
+          // Only overwrite user draft if they haven't started editing cached/hinted state.
+          if (!prev && !touchedRef.current) {
+            setDraft(profile.name);
+            setShape(profile.avatarShape ?? hintedShape);
+            setColor(profile.avatarColor ?? hintedColor);
+            setCharacter(profile.character ?? null);
+          }
+          return profile;
+        });
       })
       .catch((reason: unknown) => {
-        if (!abort.signal.aborted) {
+        if (!abort.signal.aborted && !cached) {
           setError(reason instanceof Error ? reason.message : "Could not load this agent.");
         }
       });
     return () => abort.abort();
-  }, [source]);
+  }, [source, cached, hintedShape, hintedColor]);
 
   const next = clean(draft);
-  const valid = next.length > 0 && [...next].length <= nameLimit;
   const nameChanged = initial !== null && next !== clean(initial.name);
-  const avatarChanged =
+  const nameValid = next.length > 0 && [...next].length <= nameLimit;
+  const grokAvatarChanged =
     target.kind === "grok" &&
     initial !== null &&
     (shape !== (initial.avatarShape ?? null) || color !== (initial.avatarColor ?? null));
-  const dirty = nameChanged || avatarChanged || (target.kind === "local" && next !== name);
+  const dotCharacterChanged =
+    target.kind === "dot" &&
+    initial !== null &&
+    !initial.locked &&
+    character !== null &&
+    character !== (initial.character ?? null);
+  const dirty =
+    nameChanged ||
+    grokAvatarChanged ||
+    dotCharacterChanged ||
+    (target.kind === "local" && next !== name);
+  // Only require a non-empty name when the user is changing the name (or editing a local alias),
+  // so Dots whose default ChatGPT name is empty can still save a character change.
+  const valid = target.kind === "local" || nameChanged ? nameValid : true;
   const loading = remote && initial === null && !error;
-  const preview: GrokProfile | undefined =
+  const preview: AvatarPreview | undefined =
     target.kind === "grok" && shape && color
-      ? { shape, color: grokAvatarColors[color as GrokAvatarColor] ?? color }
-      : undefined;
+      ? {
+          kind: "grok",
+          profile: { shape, color: grokAvatarColors[color as GrokAvatarColor] ?? color },
+        }
+      : target.kind === "dot" && (initial || dotHint?.appearance || character)
+        ? character === "kept"
+          ? {
+              kind: "dot",
+              appearance: initial?.keptAppearance ?? initial?.appearance ?? dotHint?.appearance,
+              avatar: `/api/${target.route}/kept-character`,
+            }
+          : character
+            ? {
+                kind: "dot",
+                appearance:
+                  orbitEntry.appearances[character] ?? initial?.appearance ?? dotHint?.appearance,
+                avatar: `/api/dot-characters/${character}.png`,
+              }
+            : { kind: "dot", appearance: initial?.appearance ?? dotHint?.appearance }
+        : undefined;
+  const dotCharacters =
+    target.kind === "dot"
+      ? (initial?.characters ?? (orbitEntry.characters.length ? orbitEntry.characters : null))
+      : null;
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -102,10 +184,14 @@ export function AgentEditor({
     setSaving(true);
     setError("");
     try {
-      await inboxRequest(source, {
+      const saved = await inboxRequest<EditableProfile>(source, {
         ...(nameChanged && { name: next }),
-        ...(avatarChanged && { avatarShape: shape, avatarColor: color }),
+        ...(grokAvatarChanged && { avatarShape: shape, avatarColor: color }),
+        ...(dotCharacterChanged && { character }),
       });
+      if (useEditorCache && saved && typeof saved === "object") {
+        editorProfileCache.set(source, saved);
+      }
       // A real rename replaces any Clovy-only name, so both apps show the same one.
       if (nameChanged && alias) onRename("");
       onSaved();
@@ -118,7 +204,7 @@ export function AgentEditor({
 
   const scope =
     target.kind === "dot"
-      ? "Renames your Dot in ChatGPT too."
+      ? "Changes your Dot in ChatGPT too."
       : target.kind === "grok"
         ? "Changes this bot in Grok too."
         : `Only in Clovy. ${providerName} keeps its name in ${channel}.`;
@@ -151,11 +237,25 @@ export function AgentEditor({
           autoComplete="off"
           disabled={loading || saving}
           aria-invalid={!valid || undefined}
-          onChange={(event) => setDraft(event.currentTarget.value)}
+          onChange={(event) => {
+            touchedRef.current = true;
+            setDraft(event.currentTarget.value);
+          }}
         />
-        <p className="mossline-editor-scope">{loading ? "Loading…" : scope}</p>
+        <p className="mossline-editor-scope">{scope}</p>
 
-        {target.kind === "grok" && initial && (
+        {loading && target.kind === "dot" && !dotCharacters && (
+          <fieldset className="mossline-editor-section mossline-editor-skeleton" aria-hidden="true">
+            <legend>Character</legend>
+            <div className="mossline-editor-shapes">
+              {skeletonTileKeys.map((key) => (
+                <span key={key} className="mossline-editor-tile mossline-skeleton" />
+              ))}
+            </div>
+          </fieldset>
+        )}
+
+        {target.kind === "grok" && (
           <fieldset className="mossline-editor-section" disabled={saving}>
             <legend>Avatar</legend>
             <div className="mossline-editor-shapes">
@@ -166,12 +266,19 @@ export function AgentEditor({
                     name="mossline-editor-shape"
                     className="mossline-sr"
                     checked={shape === option}
-                    onChange={() => setShape(option)}
+                    onChange={() => {
+                      touchedRef.current = true;
+                      setShape(option);
+                    }}
                   />
                   <span className="mossline-sr">Shape {option}</span>
                   {renderAvatar({
-                    shape: option,
-                    color: grokAvatarColors[(color as GrokAvatarColor) ?? "black"] ?? "#000",
+                    kind: "grok",
+                    static: true,
+                    profile: {
+                      shape: option,
+                      color: grokAvatarColors[(color as GrokAvatarColor) ?? "black"] ?? "#000",
+                    },
                   })}
                 </label>
               ))}
@@ -184,7 +291,10 @@ export function AgentEditor({
                     name="mossline-editor-color"
                     className="mossline-sr"
                     checked={color === option}
-                    onChange={() => setColor(option)}
+                    onChange={() => {
+                      touchedRef.current = true;
+                      setColor(option);
+                    }}
                   />
                   <span className="mossline-sr">Color {option}</span>
                   {color === option && <IconCheckmark1Small size={14} />}
@@ -193,11 +303,62 @@ export function AgentEditor({
             </div>
           </fieldset>
         )}
-        {target.kind === "dot" && initial?.rendered && (
-          <p className="mossline-editor-note">
-            This Dot is a ChatGPT character. Change how it looks in the ChatGPT app.
-          </p>
+        {target.kind === "dot" && !initial?.locked && (dotCharacters?.length ?? 0) > 0 && (
+          <fieldset className="mossline-editor-section" disabled={saving}>
+            <legend>Character</legend>
+            <div className="mossline-editor-shapes mossline-editor-characters">
+              {initial?.kept && (
+                <label className="mossline-editor-tile" title="Your character">
+                  <input
+                    type="radio"
+                    name="mossline-editor-character"
+                    className="mossline-sr"
+                    checked={character === "kept"}
+                    onChange={() => {
+                      touchedRef.current = true;
+                      setCharacter("kept");
+                    }}
+                  />
+                  <span className="mossline-sr">Your character</span>
+                  <img
+                    className="mossline-avatar"
+                    src={`/api/${target.route}/kept-character`}
+                    alt=""
+                    draggable={false}
+                  />
+                </label>
+              )}
+              {dotCharacters?.map((item) => (
+                <label key={item.id} className="mossline-editor-tile" title={item.title}>
+                  <input
+                    type="radio"
+                    name="mossline-editor-character"
+                    className="mossline-sr"
+                    checked={character === item.id}
+                    onChange={() => {
+                      touchedRef.current = true;
+                      setCharacter(item.id);
+                    }}
+                  />
+                  <span className="mossline-sr">{item.title}</span>
+                  <img
+                    className="mossline-avatar"
+                    src={`/api/dot-characters/${item.id}.png`}
+                    alt=""
+                    draggable={false}
+                  />
+                </label>
+              ))}
+            </div>
+          </fieldset>
         )}
+        {target.kind === "dot" &&
+          initial?.rendered &&
+          (initial.locked || (initial.characters?.length ?? 0) === 0) && (
+            <p className="mossline-editor-note">
+              This Dot is a ChatGPT character. Change how it looks in the ChatGPT app.
+            </p>
+          )}
 
         {error && (
           <p className="mossline-editor-error" role="alert">

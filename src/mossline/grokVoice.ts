@@ -1,8 +1,12 @@
-// Grok Bot voice calls for Clovy. A port of Agent Hub's grok_voice.js: the
-// inbox service prepares the bot's voice session and a short-lived credential
-// through Nuncio, then the WebView streams 24 kHz PCM straight to xAI's
-// realtime socket. Conversation search goes back through the inbox service.
+// Voice calls for Clovy, one at a time, with a Grok Bot or a ChatGPT Dot.
+// Grok is a port of Agent Hub's grok_voice.js: the inbox service prepares the
+// bot's voice session and a short-lived credential through Nuncio, then the
+// WebView streams 24 kHz PCM straight to xAI's realtime socket. Conversation
+// search goes back through the inbox service. Dot calls run over WebRTC (see
+// dotVoice.ts) and share this state, so the call panel works for both.
 import { useSyncExternalStore } from "react";
+import { closeDotCall, type DotCall, openDotCall } from "./dotVoice";
+import { type AgentId, isDot } from "./model";
 import { inboxRequest } from "./useInbox";
 
 export type VoiceStatus = "idle" | "connecting" | "listening" | "speaking" | "error";
@@ -78,7 +82,11 @@ let state: VoiceState = {
   startedAt: null,
 };
 const listeners = new Set<() => void>();
-let active: Call | null = null;
+let active: Call | DotCall | null = null;
+
+function isDotCall(call: Call | DotCall): call is DotCall {
+  return "peer" in call;
+}
 let starting = false;
 let generation = 0;
 
@@ -108,9 +116,10 @@ export function setVoiceMicMuted(muted: boolean) {
   notify();
 }
 
-/** Silence Grok's voice without ending the call. */
+/** Silence the other side's voice without ending the call. */
 export function setVoiceSpeakerMuted(muted: boolean) {
-  if (active) active.output.gain.value = muted ? 0 : 1;
+  if (active && isDotCall(active)) active.player.muted = muted;
+  else if (active) active.output.gain.value = muted ? 0 : 1;
   state = { ...state, speakerMuted: muted };
   notify();
 }
@@ -124,7 +133,7 @@ function level(node?: AnalyserNode) {
   return Math.sqrt(sum / samples.length);
 }
 
-/** Current loudness (RMS, 0–1) of your microphone and of Grok's voice. */
+/** Current loudness (RMS, 0–1) of your microphone and of the other side's voice. */
 export function voiceLevels() {
   const call = active;
   if (!call || call.closed) return { mine: 0, theirs: 0 };
@@ -474,6 +483,10 @@ async function start(agentId: string) {
       },
     });
     if (token !== generation) throw new Error("Voice call was cancelled.");
+    if (isDot(agentId as AgentId)) {
+      await startDot(agentId, stream, audio, token);
+      return;
+    }
     const setup = await inboxRequest<Setup>("/api/grok/voice/session", { agent: agentId });
     if (Number(setup.credential.expiresAtUnixSeconds) <= Date.now() / 1000 + 5) {
       throw new Error("Grok voice credentials expired. Try again.");
@@ -524,7 +537,9 @@ async function start(agentId: string) {
           ? "Allow microphone access for Clovy in System Settings › Privacy & Security."
           : error instanceof Error && error.message
             ? error.message
-            : "Grok voice could not start.",
+            : isDot(agentId as AgentId)
+              ? "The call to Dot could not start."
+              : "Grok voice could not start.",
       );
     }
   } finally {
@@ -532,12 +547,56 @@ async function start(agentId: string) {
   }
 }
 
+/** Each Dot turn gets a number, so a finished turn's wait can't end a newer one. */
+let dotTurn = 0;
+
+/** Dot's turn ends in its events before its audio finishes playing here; stay
+ * "speaking" until the voice has actually gone quiet. */
+function settleDot(call: DotCall, turn: number) {
+  let quietSince = 0;
+  const check = () => {
+    if (call.closed || active !== call || turn !== dotTurn || state.status !== "speaking") return;
+    if (level(call.outputLevel) > 0.01) quietSince = 0;
+    else quietSince ||= Date.now();
+    if (quietSince && Date.now() - quietSince > 350) publish("listening", call.agentId);
+    else window.setTimeout(check, 80);
+  };
+  check();
+}
+
+async function startDot(agentId: string, stream: MediaStream, audio: AudioContext, token: number) {
+  let call: DotCall | undefined;
+  // Dot greets as soon as the call connects, possibly before it's ours to show.
+  let speaking = false;
+  call = await openDotCall(agentId, stream, audio, {
+    onSpeaking(now) {
+      speaking = now;
+      if (now) dotTurn++;
+      if (!call || active !== call) return;
+      if (now) publish("speaking", agentId);
+      else settleDot(call, dotTurn);
+    },
+    onLost() {
+      if (!call || active !== call) return;
+      void stopGrokVoice().then(() =>
+        publish("error", agentId, "The call with Dot dropped. Start a new call."),
+      );
+    },
+  });
+  if (token !== generation) {
+    await closeDotCall(call);
+    throw new Error("Voice call was cancelled.");
+  }
+  active = call;
+  publish(speaking ? "speaking" : "listening", agentId);
+}
+
 export async function stopGrokVoice() {
   generation++;
   starting = false;
   const call = active;
   active = null;
-  if (call) await closeCall(call);
+  if (call) await (isDotCall(call) ? closeDotCall(call) : closeCall(call));
   publish("idle", null);
 }
 

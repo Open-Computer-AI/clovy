@@ -2233,7 +2233,7 @@ function NoteContextMenu({
   );
 }
 
-function SidebarContextMenu({
+export function SidebarContextMenu({
   anchor,
   children,
   onClose,

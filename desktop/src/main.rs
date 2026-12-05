@@ -4,49 +4,78 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::ipc::{InvokeBody, Request};
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 
 async fn dot_request(endpoint: &'static str, body: String) -> Result<(), String> {
+    hub_request(
+        "dot",
+        endpoint,
+        body,
+        "Dot",
+        "The local Dots bridge could not finish this sign-in step.",
+    )
+    .await
+    .map(|_| ())
+}
+
+/// One sign-in step sent to Agent Hub with the process secret. On success it
+/// gives back the reply's headers and body; on failure, Agent Hub's reason.
+async fn hub_request(
+    service: &'static str,
+    endpoint: &'static str,
+    body: String,
+    name: &'static str,
+    fallback: &'static str,
+) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let unavailable = format!("The local {name} service is unavailable.");
+        let unreachable = format!("Could not reach the local {name} service.");
         let key = std::env::var("MOSS_DOT_NATIVE_KEY")
             .ok()
             .filter(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .ok_or("The local Dot service is unavailable.")?;
+            .ok_or(unavailable.clone())?;
         let address = SocketAddr::from(([127, 0, 0, 1], 4391));
         let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(3))
-            .map_err(|_| "The local Dot service is unavailable.")?;
+            .map_err(|_| unavailable.clone())?;
         socket
             .set_read_timeout(Some(Duration::from_secs(60)))
             .and_then(|_| socket.set_write_timeout(Some(Duration::from_secs(5))))
-            .map_err(|_| "Could not reach the local Dot service.")?;
+            .map_err(|_| unreachable.clone())?;
         write!(
             socket,
-            "POST /api/dot/native/{endpoint} HTTP/1.1\r\nHost: 127.0.0.1:4391\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Mossline-Native: {key}\r\nConnection: close\r\n\r\n{body}",
+            "POST /api/{service}/native/{endpoint} HTTP/1.1\r\nHost: 127.0.0.1:4391\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Mossline-Native: {key}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
-        .map_err(|_| "Could not reach the local Dot service.")?;
+        .map_err(|_| unreachable.clone())?;
         let mut reader = BufReader::new(socket);
         let mut status = String::new();
         reader
             .read_line(&mut status)
-            .map_err(|_| "The local Dot service did not respond.")?;
-        if status.split_whitespace().nth(1) == Some("200") {
-            return Ok(());
-        }
+            .map_err(|_| format!("The local {name} service did not respond."))?;
         // Agent Hub says why in its JSON reply, in words meant for the person.
         let mut rest = String::new();
         let _ = reader.take(16384).read_to_string(&mut rest);
-        Err(error_text(&rest)
-            .unwrap_or_else(|| "The local Dots bridge could not finish this sign-in step.".into()))
+        if status.split_whitespace().nth(1) == Some("200") {
+            return Ok(rest);
+        }
+        Err(error_text(&rest).unwrap_or_else(|| fallback.into()))
     })
     .await
-    .map_err(|_| "The local Dot service is unavailable.".to_string())?
+    .map_err(|_| format!("The local {name} service is unavailable."))?
 }
 
 /// The `error` text of an Agent Hub JSON reply, from its headers and body.
 fn error_text(response: &str) -> Option<String> {
+    json_text(response, "error")
+}
+
+/// One string field of an Agent Hub JSON reply, from its headers and body.
+fn json_text(response: &str, field: &str) -> Option<String> {
     let body = response.split_once("\r\n\r\n")?.1;
-    let start = body.find("\"error\": \"")? + "\"error\": \"".len();
+    let key = format!("\"{field}\": \"");
+    let start = body.find(&key)? + key.len();
     let mut text = String::new();
     let mut chars = body[start..].chars();
     while let Some(next) = chars.next() {
@@ -79,7 +108,7 @@ async fn open_dot_login(app: AppHandle, window: WebviewWindow) -> Result<(), Str
         return dialog.set_focus().map_err(|error| error.to_string());
     }
     dot_request("start", "{}".into()).await?;
-    WebviewWindowBuilder::new(
+    let dialog = WebviewWindowBuilder::new(
         &app,
         "dot-login",
         WebviewUrl::External(
@@ -94,7 +123,73 @@ async fn open_dot_login(app: AppHandle, window: WebviewWindow) -> Result<(), Str
     .initialization_script(include_str!("dot-login.js"))
     .build()
     .map_err(|_| "Could not open the ChatGPT sign-in window.".to_string())?;
+    // A window closed without finishing must not keep holding off the other
+    // ways to link a Dot, so tell Agent Hub it is gone.
+    dialog.on_window_event(|event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            tauri::async_runtime::spawn(async {
+                let _ = hub_request("dot", "window/closed", "{}".into(), "Dot", "").await;
+            });
+        }
+    });
     Ok(())
+}
+
+/// The JSON body of an Agent Hub reply, for the web view. Never holds a token:
+/// the Dot sign-in routes answer with emails, codes and states only.
+fn reply_body(response: &str) -> String {
+    response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.trim().to_string())
+        .filter(|body| !body.is_empty())
+        .unwrap_or_else(|| "{}".into())
+}
+
+/// One Dot sign-in step (the account on this Mac or ChatGPT device sign-in),
+/// asked from Settings in the main window only.
+async fn dot_sign_in(window: &WebviewWindow, endpoint: &'static str) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err("Start Dot sign-in from Clovy Settings.".into());
+    }
+    let reply = hub_request(
+        "dot",
+        endpoint,
+        "{}".into(),
+        "Dot",
+        "Could not link the Dot. Try again.",
+    )
+    .await?;
+    Ok(reply_body(&reply))
+}
+
+#[tauri::command]
+async fn dot_local_account(window: WebviewWindow) -> Result<String, String> {
+    dot_sign_in(&window, "local").await
+}
+
+#[tauri::command]
+async fn dot_import(window: WebviewWindow) -> Result<String, String> {
+    dot_sign_in(&window, "import").await
+}
+
+#[tauri::command]
+async fn dot_device_start(window: WebviewWindow) -> Result<String, String> {
+    dot_sign_in(&window, "device/start").await
+}
+
+#[tauri::command]
+async fn dot_device_status(window: WebviewWindow) -> Result<String, String> {
+    dot_sign_in(&window, "device/status").await
+}
+
+#[tauri::command]
+async fn dot_device_open(window: WebviewWindow) -> Result<String, String> {
+    dot_sign_in(&window, "device/open").await
+}
+
+#[tauri::command]
+async fn dot_device_cancel(window: WebviewWindow) -> Result<String, String> {
+    dot_sign_in(&window, "device/cancel").await
 }
 
 #[tauri::command]
@@ -121,6 +216,135 @@ async fn finish_dot_login(window: WebviewWindow, request: Request<'_>) -> Result
     }
     let _ = window.close();
     Ok(())
+}
+
+const FO_LOGIN: &str = "fo-login";
+
+/// A JSON string for `value`, quotes included.
+fn json_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for next in value.chars() {
+        match next {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            next if (next as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", next as u32)),
+            next => out.push(next),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Fo's sign-in page in its own window. Fo ends sign-in by sending the page
+/// to `wajo://auth?code=…`; the window stops there and hands that address to
+/// Agent Hub, which holds the matching verifier. Resolves once you are signed
+/// in, or with the reason you are not (including closing the window).
+#[tauri::command]
+async fn open_fo_login(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Start Fo sign-in from Clovy Settings.".into());
+    }
+    if let Some(dialog) = app.get_webview_window(FO_LOGIN) {
+        let _ = dialog.set_focus();
+        return Err("Finish signing in to Fo in the open window.".into());
+    }
+    let reply = hub_request(
+        "fo",
+        "start",
+        "{}".into(),
+        "Fo",
+        "Fo sign-in could not start.",
+    )
+    .await?;
+    let start = json_text(&reply, "url")
+        .and_then(|address| Url::parse(&address).ok())
+        .filter(|url| url.scheme() == "https" && url.host_str() == Some("login.wajo.ai"))
+        .ok_or("Fo sign-in could not start.")?;
+    let (sender, outcome) = std::sync::mpsc::channel::<Option<String>>();
+    let finished = sender.clone();
+    let popups = app.clone();
+    let dialog = WebviewWindowBuilder::new(&app, FO_LOGIN, WebviewUrl::External(start))
+        .title("Sign in to Fo")
+        .inner_size(480.0, 720.0)
+        .incognito(true)
+        .on_navigation(move |url| {
+            if url.scheme() != "wajo" {
+                return true;
+            }
+            let _ = finished.send(Some(url.to_string()));
+            false
+        })
+        .on_new_window(move |url, features| fo_login_popup(&popups, &url, features))
+        .build()
+        .map_err(|_| "Could not open the Fo sign-in window.".to_string())?;
+    let leftovers = app.clone();
+    dialog.on_window_event(move |event| {
+        if matches!(
+            event,
+            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+        ) {
+            let _ = sender.send(None);
+        }
+        if matches!(event, WindowEvent::Destroyed) {
+            close_fo_login(&leftovers);
+        }
+    });
+    let callback = tauri::async_runtime::spawn_blocking(move || outcome.recv().ok().flatten())
+        .await
+        .ok()
+        .flatten();
+    let Some(callback) = callback else {
+        return Err("Fo sign-in was closed before it finished.".into());
+    };
+    let result = hub_request(
+        "fo",
+        "finish",
+        format!("{{\"callback\": {}}}", json_string(&callback)),
+        "Fo",
+        "Clovy could not finish Fo sign-in.",
+    )
+    .await
+    .map(|_| ());
+    close_fo_login(&app);
+    let _ = window.set_focus();
+    result
+}
+
+/// Every Fo sign-in window, Google's popup included. A finished popup asks to
+/// close itself, which a Tauri window does not do, so Clovy closes them all.
+fn close_fo_login(app: &AppHandle) {
+    for (label, window) in app.webview_windows() {
+        if label.starts_with(FO_LOGIN) {
+            let _ = window.close();
+        }
+    }
+}
+
+/// "Continue with Google" on Fo's sign-in page opens Google in a popup that
+/// reports back to the page that opened it. The popup shares that page's web
+/// view setup (the window features carry it), so it can.
+fn fo_login_popup(
+    app: &AppHandle,
+    url: &Url,
+    features: tauri::webview::NewWindowFeatures,
+) -> NewWindowResponse<tauri::Wry> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    if !matches!(url.scheme(), "https" | "about") {
+        return NewWindowResponse::Deny;
+    }
+    let label = format!(
+        "{FO_LOGIN}-popup-{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let blank = "about:blank".parse().expect("valid blank page URL");
+    match WebviewWindowBuilder::new(app, label, WebviewUrl::External(blank))
+        .window_features(features)
+        .title("Sign in to Fo")
+        .build()
+    {
+        Ok(window) => NewWindowResponse::Create { window },
+        Err(_) => NewWindowResponse::Deny,
+    }
 }
 
 const SLACK_COMPOSER: &str = "slack-composer";
@@ -309,7 +533,9 @@ fn enable_media_capture(window: &WebviewWindow) {
 /// Only web and mail addresses leave the app; anything else is ignored.
 fn open_outside(url: Url) -> NewWindowResponse<tauri::Wry> {
     if matches!(url.scheme(), "https" | "http" | "mailto") {
-        let _ = std::process::Command::new("/usr/bin/open").arg(url.as_str()).spawn();
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg(url.as_str())
+            .spawn();
     }
     NewWindowResponse::Deny
 }
@@ -339,6 +565,13 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             open_dot_login,
             finish_dot_login,
+            dot_local_account,
+            dot_import,
+            dot_device_start,
+            dot_device_status,
+            dot_device_open,
+            dot_device_cancel,
+            open_fo_login,
             open_slack_composer,
             close_slack_composer
         ])
@@ -348,7 +581,20 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::error_text;
+    use super::{error_text, json_string, json_text, reply_body};
+
+    #[test]
+    fn reads_and_writes_the_strings_agent_hub_trades() {
+        let reply = "\r\n\r\n{\"url\": \"https://login.wajo.ai/?return_to=wajo%3A%2F%2Fauth\"}";
+        assert_eq!(
+            json_text(reply, "url").as_deref(),
+            Some("https://login.wajo.ai/?return_to=wajo%3A%2F%2Fauth")
+        );
+        assert_eq!(
+            json_string("wajo://auth?code=a\"b\\c\n"),
+            "\"wajo://auth?code=a\\\"b\\\\c\\u000a\""
+        );
+    }
 
     #[test]
     fn reads_the_reason_agent_hub_gives() {
@@ -358,9 +604,22 @@ mod tests {
             Some("No Dot is selected in ChatGPT. Pick your Dot at chatgpt.com/dots, then \"connect\" again.")
         );
         let curly = "\r\n\r\n{\"error\": \"Could not connect to Dot\\u2019s cloud browser.\"}";
-        assert_eq!(error_text(curly).as_deref(), Some("Could not connect to Dot\u{2019}s cloud browser."));
+        assert_eq!(
+            error_text(curly).as_deref(),
+            Some("Could not connect to Dot\u{2019}s cloud browser.")
+        );
         assert_eq!(error_text("\r\n\r\n{\"ok\": true}"), None);
         assert_eq!(error_text("\r\n\r\n{\"error\": \"   \"}"), None);
         assert_eq!(error_text("no body"), None);
+    }
+
+    #[test]
+    fn hands_the_web_view_only_agent_hubs_json() {
+        let reply = "Content-Type: application/json\r\nContent-Length: 40\r\n\r\n{\"email\": \"me@example.com\", \"linked\": false}";
+        assert_eq!(
+            reply_body(reply),
+            "{\"email\": \"me@example.com\", \"linked\": false}"
+        );
+        assert_eq!(reply_body("no body"), "{}");
     }
 }

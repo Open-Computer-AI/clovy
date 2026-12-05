@@ -9,6 +9,7 @@
       "*.ts",
       "*.mjs",
       "!**/*.min.js",
+      "!src/mossline/grok-avatar",
       "!**/dist"
     ],
     "ignoreUnknown": true

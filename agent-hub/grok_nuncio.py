@@ -205,6 +205,7 @@ class Nuncio:
         self.transcripts = {}
         self.attachment_sends = {}
         self.older_rows = {}
+        self.profile_cache = {}
 
     def restore_transcripts(self, bots):
         try:
@@ -445,12 +446,16 @@ class Nuncio:
             raise GrokError(receipt.get('error', 'Grok did not confirm the attachment send.'))
         return {**receipt, 'sentMessageId': nonce}
 
-    def profile(self, route, change=None):
+    def profile(self, route, change=None, *, cached=False):
         """Read a bot's name and avatar, or change them through Nuncio's gateway updateAgent."""
         if not self.node:
             raise GrokError('Editing bots is unavailable through this Grok connection.')
         with self.lock:
             agent = self.resolve(route)
+            if cached and change is None:
+                entry = self.profile_cache.get(agent)
+                if entry and time.monotonic() - entry[0] < 120:
+                    return dict(entry[1])
         edit = {}
         if change is not None:
             edit = {key: change[key] for key in ('name', 'avatarShape', 'avatarColor')
@@ -469,12 +474,14 @@ class Nuncio:
         if result.returncode != 0 or not isinstance(reply, dict) or not isinstance(reply.get('name'), str):
             raise GrokError(reply.get('error') if isinstance(reply, dict) and isinstance(reply.get('error'), str)
                             else 'Grok could not update this bot.')
+        payload = {'name': reply['name'], 'avatarShape': reply.get('avatarShape'),
+                   'avatarColor': reply.get('avatarColor'), 'profile': reply['profile']}
         with self.lock:
             if agent in self.bots:
                 self.bots[agent] = reply['name']
                 self.publish(agent, {'profile': reply['profile']})
-        return {'name': reply['name'], 'avatarShape': reply.get('avatarShape'),
-                'avatarColor': reply.get('avatarColor'), 'profile': reply['profile']}
+            self.profile_cache[agent] = (time.monotonic(), payload)
+        return dict(payload)
 
     def read(self, request, *, timeout=60):
         """Run one read-only Grok read through grok_reader.mjs and return its raw output."""

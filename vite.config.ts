@@ -16,9 +16,14 @@ export default defineConfig({
     // Falls back to 1421 for a bare `pnpm dev`.
     port: Number.parseInt(process.env.VITE_PORT ?? "", 10) || 1421,
     strictPort: true,
+    headers: {
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Cross-Origin-Embedder-Policy": "require-corp",
+    },
     proxy: {
       "/api": { target: "http://127.0.0.1:4391", changeOrigin: true },
       "/connect": { target: "http://127.0.0.1:4391", changeOrigin: true },
+      "/grok-viewer": { target: "http://127.0.0.1:4391", changeOrigin: true },
     },
     // Vite's file watcher must not descend into the Rust build-output dirs.
     // On Windows, cargo locks `.exe`/pdb files in `target/` while linking, and

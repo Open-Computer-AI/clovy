@@ -21,15 +21,20 @@ When Grok is connected through Nuncio, the mic beside the composer starts a voic
 
 The service binds to loopback. It keeps Beeper approval and the Fo lookup in memory for the local session. **Disconnect Beeper** removes the local API approval without disconnecting iMessage from Beeper. Existing conversation history stays with the source connectors. This local version depends on Beeper and Apple Messages for iMessage.
 
-## Older Dot messages in Clovy Desktop
+## Clovy's own Dot features
 
-The desktop inbox offers **Load older messages** when it detects the history-enabled local Dots bridge. To rebuild that bridge, check out `9da78ab5e6c4` from [Beeper’s Dots repository](https://github.com/beeper/chatgpt-dots), apply `dot-history.patch` with `git apply`, and build with the upstream `build.sh`. Install the resulting executable as `chatgpt-dots-history` alongside `chatgpt-dots` in `~/Library/Application Support/Mossline/runtime` and restart Clovy. The history reader uses the existing linked Dot and leaves the live Matrix checkpoint intact.
+The Dots bridge is [Beeper's chatgpt-dots](https://github.com/beeper/chatgpt-dots) exactly as published (pinned at `9da78ab5e6c4`, built with its own `build.sh` and installed as `chatgpt-dots` in `~/Library/Application Support/Mossline/runtime`). It signs in to ChatGPT, keeps and renews each account's sign-in in its `bridge.db`, and carries Dot's messages, questions and confirmations through Matrix.
 
-For **Watch browser**, apply `dot-computer.patch` after `dot-history.patch`. Build with the same script and install the result as `chatgpt-dots-clovy` in the runtime directory. Clovy prefers this executable and exposes the viewer in the linked Dot conversation. The bridge negotiates the video session through the authenticated Dot room. Clovy receives the video directly over WebRTC, and leaving the viewer closes the connection.
+Everything Clovy adds on top lives in `dot_chatgpt.py`, which Agent Hub uses to call ChatGPT directly with the sign-in the bridge keeps. Agent Hub only reads `bridge.db` and never renews or writes the sign-in, so the two can't sign each other out: if ChatGPT says the sign-in expired, Agent Hub reads `bridge.db` again for the bridge's renewal and otherwise reports the failure. Before each call it checks, as the bridge does, that the Matrix room is a Dot room of the owner's linked account and that ChatGPT still says it is that Dot's one-to-one room with the signed-in user.
 
-For **profile editing**, also apply `dot-profile.patch` (after the other two) before building `chatgpt-dots-clovy`. It adds `GET`/`PATCH /v3/clovy/profile/{room}`, which reads and changes Dot's name and character through ChatGPT's own `PATCH /backend-api/tbo/{id}`, and re-reads Dots' names and looks every 20 seconds. A character is one of the ready-made characters in the installed ChatGPT app (`dot_characters.py` reads them and their portraits from its bundle; the portrait is uploaded as the saved picture), or the user's own design, which Clovy keeps with its picture in `clovy-kept-characters.json` before replacing it. ChatGPT only accepts look changes for Dots on an active plan. The editor UI for characters is not built yet. Grok bots are renamed and restyled through Nuncio's gateway `updateAgent` (`grok_profile.mjs`).
+- **Load older messages** reads ChatGPT's message history before the point the Dot was linked, 32 at a time, keeping what older questions asked (their options and the one you chose) and how confirmations ended.
+- **Watch browser** wakes Dot's cloud computer if needed and negotiates the view-only video session; Clovy receives the video directly over WebRTC.
+- **Name and character** read and change Dot through ChatGPT's own `PATCH /backend-api/tbo/{id}`. A character is one of the ready-made characters in the installed ChatGPT app (`dot_characters.py` reads them and their portraits; the portrait is scaled to 512 pixels and uploaded as the saved picture) or the user's own design, which Clovy keeps with its picture in `clovy-kept-characters.json` before replacing it. ChatGPT only accepts look changes for Dots on an active plan. Grok bots are renamed and restyled through Nuncio's gateway `updateAgent` (`grok_profile.mjs`).
+- **Voice calls**: `start` posts the browser's WebRTC offer (one two-way audio track and the `oai-events` data channel) to ChatGPT's `POST /backend-api/tbo/{id}/voice/calls` and returns `{answer, callId, attachmentOwner}`. Audio then flows directly between the browser and ChatGPT's realtime service. Unless `attachmentOwner` is `voice-backend`, `attach` brings Dot's own harness into the call; `stop` ends it with its duration.
+- **Working status** ("🔍 Searching the web" under Dot's name while it works) reads `GET /backend-api/tbo/{id}/activity/header`. Clovy polls it every two seconds while the Dot is replying and shows it under Dot's name and in place of the typing dots.
+- **Dot's name and picture** are read from ChatGPT every 20 seconds, so a change made in a ChatGPT app shows within seconds. An unchanged picture is not downloaded again.
 
-For **questions and confirmations in older history**, apply `dot-cards.patch` last. It makes `GET /v3/clovy/history/{room}` keep what an older question asked (its options and the one you chose) and how a confirmation ended, instead of only their text, and reads older history with whichever linked account owns the Dot room (the original patch refused when more than one Dot account was linked). Live questions and confirmations need no patch: they arrive as Matrix polls, and Clovy answers them with a poll response that the bridge passes to ChatGPT.
+The bridge's own Matrix copies of Dot's name and picture refresh on its own schedule; Clovy doesn't depend on them once ChatGPT has answered.
 
 ## Checks
 
@@ -41,5 +46,5 @@ node --check grok_voice.mjs
 node --check orb.js
 node --test test_orb.cjs
 node --test test_grok_voice.cjs
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_inbox_server
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_inbox_server test_dot_chatgpt
 ```

@@ -13,11 +13,14 @@ export function AgentThinking({
   visible,
   variant = "label",
   label = "Clovy is typing",
+  status,
   animate = true,
 }: {
   visible: boolean;
   variant?: "label" | "typing-bubble";
   label?: string;
+  /** What the agent says it is doing ("🔍 Searching the web"), shown in place of the dots. */
+  status?: string;
   animate?: boolean;
 }) {
   const reduceMotion = useReducedMotion();
@@ -44,7 +47,9 @@ export function AgentThinking({
             ease: [0.22, 1, 0.36, 1],
           }}
         >
-          {variant === "typing-bubble" ? (
+          {variant === "typing-bubble" && status ? (
+            <span className="text-shimmer shimmer agent-thinking-status">{status}</span>
+          ) : variant === "typing-bubble" ? (
             <>
               <span className="visually-hidden">{label}</span>
               <span className="agent-typing-dots" aria-hidden="true">

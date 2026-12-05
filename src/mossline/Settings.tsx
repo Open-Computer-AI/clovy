@@ -9,13 +9,18 @@ import {
   type Connections,
   conversationPhase,
   dotIds,
+  type FoState,
   type InboxSync,
   type Mode,
   type Provider,
   providers,
   syncLabels,
+  usingFoAccount,
 } from "./model";
 import { DotAccounts } from "./DotAccounts";
+import { FoAccount } from "./FoAccount";
+import { GroupSettings } from "./GroupSettings";
+import type { AgentGroup } from "./groups";
 import { inboxRequest } from "./useInbox";
 
 type Props = {
@@ -36,6 +41,9 @@ type Props = {
   checking: boolean;
   provider: Provider | null;
   selectProvider: (value: Provider | null) => void;
+  fo?: FoState;
+  groups: AgentGroup[];
+  setGroups: (next: AgentGroup[]) => void;
 };
 
 const preferences = [
@@ -151,7 +159,9 @@ function LiveSetup({
   open,
   recheck,
   back,
+  fo,
 }: {
+  fo?: FoState;
   id: Provider;
   beeper: string;
   connections: Connections;
@@ -164,7 +174,14 @@ function LiveSetup({
   const [contacts, setContacts] = useState<Partial<Record<AgentId, string>>>({});
   const [notice, setNotice] = useState("");
   const [checking, setChecking] = useState<AgentId | null>(null);
-  const targets: readonly AgentId[] = id === "dot" ? dotIds(connections) : providers[id].agents;
+  const targets: readonly AgentId[] =
+    id === "dot"
+      ? dotIds(connections)
+      : id === "imessage" && usingFoAccount(fo)
+        ? providers.imessage.agents.filter((agent) => agent !== "fo")
+        : providers[id].agents;
+  // Fo's card lists its two routes instead of chats.
+  const listed = id === "dot" || id === "fo" ? [] : targets;
   return (
     <div className="mossline-setup">
       <StepCard
@@ -174,14 +191,17 @@ function LiveSetup({
             ? "Use the local Nuncio sign-in on this Mac."
             : id === "imessage"
               ? "Link the chats you already use in Apple Messages on this Mac."
-              : "One Dot for each ChatGPT account you sign in with."
+              : id === "fo"
+                ? "Choose how Fo reaches Clovy."
+                : "One Dot for each ChatGPT account you sign in with."
         }
       >
+        {id === "fo" && <FoAccount fo={fo} recheck={recheck} />}
         {id === "dot" && (
           <DotAccounts ids={targets} connections={connections} open={open} recheck={recheck} />
         )}
-        <div className="mossline-targets" hidden={id === "dot"}>
-          {(id === "dot" ? [] : targets).map((agent) => {
+        <div className="mossline-targets" hidden={listed.length === 0}>
+          {listed.map((agent) => {
             const connection = connections[agent];
             const history = sync[agent];
             const phase = conversationPhase(connection, history, serviceNotice);
@@ -286,6 +306,7 @@ export function Settings(props: Props) {
         open={props.open}
         recheck={props.recheck}
         back={back}
+        fo={props.fo}
       />
     );
   }
@@ -304,14 +325,21 @@ export function Settings(props: Props) {
           <div className="settings-card settings-rows">
             {Object.entries(providers).map(([key, provider]) => {
               const id = key as Provider;
+              const live = props.mode === "live";
+              const foAccount = live && usingFoAccount(props.fo);
               const targets: readonly AgentId[] =
-                id === "dot" && props.mode === "live" ? dotIds(props.connections) : provider.agents;
+                id === "dot" && live
+                  ? dotIds(props.connections)
+                  : id === "imessage" && foAccount
+                    ? provider.agents.filter((agent) => agent !== "fo")
+                    : provider.agents;
               const ready = targets.filter((agent) =>
                 props.mode === "sample"
                   ? props.linked.includes(agent)
-                  : props.connections[agent]?.ready,
+                  : (id === "fo" && foAccount) || props.connections[agent]?.ready,
               );
-              const phases = ready.map((agent) =>
+              // A Fo account has no single conversation to summarize.
+              const phases = (id === "fo" && foAccount ? [] : ready).map((agent) =>
                 conversationPhase(props.connections[agent], props.sync[agent], props.serviceNotice),
               );
               const connectionSummary =
@@ -327,18 +355,22 @@ export function Settings(props: Props) {
                   <div className="settings-row-info">
                     <h3 className="settings-row-title">{provider.label}</h3>
                     <p className="settings-row-description">
-                      {targets
-                        .map(
-                          (agent) =>
-                            agentInfo(
-                              agent,
-                              [],
-                              props.mode === "live"
-                                ? props.connections[agent]?.dotProfile
-                                : undefined,
-                            ).name,
-                        )
-                        .join(" and ")}
+                      {id === "fo" && live
+                        ? foAccount
+                          ? `Fo account${props.fo?.account ? ` · ${props.fo.account}` : ""}`
+                          : "Through iMessage"
+                        : targets
+                            .map(
+                              (agent) =>
+                                agentInfo(
+                                  agent,
+                                  [],
+                                  props.mode === "live"
+                                    ? props.connections[agent]?.dotProfile
+                                    : undefined,
+                                ).name,
+                            )
+                            .join(" and ")}
                       {connectionSummary ? ` · ${connectionSummary}` : ""}
                     </p>
                   </div>
@@ -429,6 +461,7 @@ export function Settings(props: Props) {
               </div>
             </div>
           </div>
+          <GroupSettings groups={props.groups} setGroups={props.setGroups} />
         </section>
       )}
     </div>

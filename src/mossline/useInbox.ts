@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { DotWorkingStatus } from "./orbitState";
 import {
   type AgentId,
   type CardAction,
@@ -8,12 +9,15 @@ import {
   type DotAgentId,
   dotIds,
   type Entry,
+  type FoState,
+  foReplying,
   type GrokBot,
   type GrokPresentation,
   type GrokUpdate,
   type InboxSync,
   isBuiltinAgent,
   isDot,
+  isFoChat,
   isGrok,
   isReply,
   linkingDot,
@@ -25,6 +29,7 @@ import {
   sampleReplies,
   sampleThreads,
   saveValue,
+  usingFoAccount,
 } from "./model";
 
 const emptyThread: Message[] = [];
@@ -114,11 +119,15 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
   const received = useRef<Partial<Record<AgentId, Message[]>>>({});
   const [dotArchive, setDotArchive] = useState(emptyDotArchive);
   const [dotTyping, setDotTyping] = useState<Partial<Record<DotAgentId, boolean>>>({});
+  const [dotWorkingStatus, setDotWorkingStatus] = useState<
+    Partial<Record<DotAgentId, DotWorkingStatus>>
+  >({});
   const watchingDots = useRef(false);
   const archiveRequest = useRef<AbortController | null>(null);
   const [connections, setConnections] = useState<Connections>({});
   const [grok, setGrok] = useState<Partial<Record<AgentId, GrokPresentation>>>({});
   const [grokBots, setGrokBots] = useState<GrokBot[]>([]);
+  const [fo, setFo] = useState<FoState>();
   const [beeper, setBeeper] = useState("");
   const [pending, setPending] = useState<Partial<Record<AgentId, Pending>>>({});
   const [alerts, setAlerts] = useState<Partial<Record<AgentId, string>>>({});
@@ -347,13 +356,15 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
           statuses: Connections;
           beeper: string;
           grokBots?: GrokBot[];
+          fo?: FoState;
         }>(forceThisCheck ? "/api/status?refresh=1" : "/api/status", undefined, controller.signal);
         if (controller.signal.aborted) return;
         setConnections(state.statuses);
         clearTimeout(linkingCheck);
-        if (linkingDot(state.statuses))
+        if (linkingDot(state.statuses) || foReplying(state.statuses))
           linkingCheck = setTimeout(() => void refresh(), linkingCheckMs);
         setGrokBots(state.grokBots ?? []);
+        setFo(state.fo);
         setBeeper(state.beeper);
         setServiceNotice("");
         const ids: AgentId[] = [
@@ -361,6 +372,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
             ...agentIds,
             ...dotIds(state.statuses),
             ...(state.grokBots ?? []).map((bot) => bot.id),
+            ...(usingFoAccount(state.fo) ? (state.fo?.chats ?? []).map((chat) => chat.id) : []),
           ]),
         ];
         if (
@@ -379,6 +391,8 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
           if (!connection?.ready) continue;
           const target = connected.get(id) ?? { found: now };
           connected.set(id, target);
+          // Each Fo chat is a call to Fo's servers, so only the open one syncs.
+          if (isFoChat(id) && id !== activeRef.current) continue;
           const foreground =
             id === activeRef.current || (isBuiltinAgent(id) && agents[id].channel === "iMessage");
           const waitingForFeed =
@@ -523,6 +537,50 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       watchingDots.current = false;
     };
   }, [liveDotRooms]);
+  const typingDots =
+    mode === "live"
+      ? (Object.entries(dotTyping)
+          .filter(([id, activeFlag]) => activeFlag && connections[id as DotAgentId]?.dotComputer)
+          .map(([id]) => id)
+          .sort()
+          .join(",") as string)
+      : "";
+  useEffect(() => {
+    if (!typingDots) {
+      setDotWorkingStatus({});
+      return;
+    }
+    const ids = typingDots.split(",") as DotAgentId[];
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function poll() {
+      if (controller.signal.aborted || document.hidden) return;
+      await Promise.all(
+        ids.map(async (id) => {
+          try {
+            const status = await inboxRequest<DotWorkingStatus>(
+              `/api/${id}/working-status`,
+              undefined,
+              controller.signal,
+            );
+            if (!controller.signal.aborted) {
+              setDotWorkingStatus((current) => ({ ...current, [id]: status }));
+            }
+          } catch {
+            // Without a status from ChatGPT the typing dots stay.
+          }
+        }),
+      );
+      if (!controller.signal.aborted) {
+        timer = setTimeout(() => void poll(), 2000);
+      }
+    }
+    void poll();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [typingDots]);
   const linkedArchive = dotArchive.key === dotArchiveKey ? dotArchive : emptyDotArchive;
   useEffect(() => {
     setDotArchive(emptyDotArchive);
@@ -815,7 +873,9 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
     serviceNotice,
     grok,
     grokBots,
+    fo: mode === "live" ? fo : undefined,
     dotTyping,
+    dotWorkingStatus,
     olderDot: olderDotAvailable
       ? {
           loading: dotArchive.key !== dotArchiveKey || linkedArchive.loading,
