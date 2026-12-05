@@ -78,6 +78,9 @@ import {
   ungroup,
 } from "./groups";
 import { prefersReducedMotion, usePresence, VIEWER_MS } from "./motion";
+import { agentConnected, type ConnectInput, onboardingAgents } from "./onboarding/connected";
+import { onboardingForced, statusSettling, useOnboardingGate } from "./onboarding/gate";
+import { Onboarding } from "./onboarding/Onboarding";
 import { DotComputer } from "./DotComputer";
 import { GrokComputer } from "./GrokComputer";
 import {
@@ -1360,6 +1363,52 @@ export function Mossline() {
     );
   };
 
+  const onboardingInput: ConnectInput = {
+    connections: inbox.connections,
+    fo: inbox.fo,
+    slackReady: Boolean(slack.status?.ready),
+  };
+  const onboarding = useOnboardingGate({
+    mode: inbox.mode,
+    forced: onboardingForced(window.location.search),
+    stored: localValue("onboarding", 0),
+    statusState: inbox.statusState,
+    anyConnected: onboardingAgents.some((id) => agentConnected(id, onboardingInput)),
+    inProgress: localValue<string | null>("onboardingStep", null) === "agents",
+    settling: statusSettling(inbox.connections, slack.status !== undefined),
+  });
+  // While the gate waits, the inbox shows its own loading state underneath.
+  if (onboarding.phase === "show") {
+    return (
+      <div
+        className="app-shell mossline-shell mossline-onboarding-shell"
+        data-native-titlebar={nativeTitlebar || undefined}
+      >
+        {nativeTitlebar && (
+          <div
+            className="titlebar-drag"
+            aria-hidden
+            data-tauri-drag-region
+            onPointerDown={handleTitlebarPointerDown}
+          />
+        )}
+        <Onboarding
+          input={onboardingInput}
+          face={(id) => <Avatar id={id} dot={inbox.connections[id]?.dotProfile} grok={grok[id]} />}
+          recheck={inbox.recheck}
+          onFinish={(target) => {
+            onboarding.finish();
+            if (target === "instinctSlack") {
+              setAgentPanel(null);
+              setView("instinctSlack");
+              setNarrowChat(true);
+            } else open(target ?? lastAgent);
+          }}
+        />
+      </div>
+    );
+  }
+
   return (
     <div
       className="app-shell mossline-shell"
@@ -1896,6 +1945,7 @@ export function Mossline() {
               selectProvider={setProvider}
               fo={inbox.fo}
               avatar={(id) => <Avatar id={id} grok={grok[id]} />}
+              replayOnboarding={inbox.mode === "live" ? onboarding.replay : undefined}
             />
           </>
         ) : (

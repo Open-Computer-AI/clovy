@@ -314,6 +314,8 @@ export type Connection = {
   ready: boolean;
   detail?: string;
   canLink?: boolean;
+  /** Messages history is closed to Clovy until Full Disk Access is allowed. */
+  needsAccess?: boolean;
   feed?: boolean;
   older?: boolean;
   archiveKey?: string;

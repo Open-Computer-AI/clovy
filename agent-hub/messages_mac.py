@@ -131,9 +131,11 @@ def fold_reactions(rows):
 class MessagesError(Exception):
     """A local connection or delivery error safe to show in the inbox."""
 
-    def __init__(self, message, *, can_link=False):
+    def __init__(self, message, *, can_link=False, needs_access=False):
         super().__init__(message)
         self.can_link = can_link
+        # True when macOS keeps Messages history from Clovy (Full Disk Access).
+        self.needs_access = needs_access
 
 
 def attributed_text(body):
@@ -174,7 +176,8 @@ class MacMessages:
         except sqlite3.OperationalError as error:
             if 'open database' in str(error) or 'authorization denied' in str(error):
                 raise MessagesError(
-                    'Allow Full Disk Access for the app that launched Clovy in System Settings, then check again.'
+                    'Allow Full Disk Access for the app that launched Clovy in System Settings, then check again.',
+                    needs_access=True,
                 ) from error
             raise MessagesError('Messages history is temporarily unavailable. Check again shortly.') from error
 

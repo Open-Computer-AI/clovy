@@ -53,7 +53,8 @@ export function DotAccounts({
 }: {
   ids: readonly AgentId[];
   connections: Connections;
-  open: (id: AgentId) => void;
+  /** Omit to leave out "Open", as onboarding does: the inbox is not on screen. */
+  open?: (id: AgentId) => void;
   recheck: () => void;
 }) {
   const [busy, setBusy] = useState<AgentId | "add" | "mac" | "device" | null>(null);
@@ -349,7 +350,7 @@ export function DotAccounts({
                   </>
                 ) : (
                   <>
-                    {state === "ready" && (
+                    {state === "ready" && open && (
                       <button className="primary-action" type="button" onClick={() => open(id)}>
                         Open
                       </button>

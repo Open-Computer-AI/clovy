@@ -21,6 +21,8 @@ import {
 beforeEach(() => {
   localStorage.clear();
   localStorage.setItem("mossline:mode", '"sample"');
+  // These tests use the inbox as someone already past onboarding.
+  localStorage.setItem("mossline:onboarding", "1");
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -39,6 +41,52 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+describe("Mossline onboarding", () => {
+  function liveWithNothingConnected() {
+    localStorage.removeItem("mossline:mode");
+    localStorage.removeItem("mossline:onboarding");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/status") {
+          return Response.json({
+            statuses: { fo: { label: "Needs setup", ready: false } },
+          });
+        }
+        return Response.json({});
+      }),
+    );
+  }
+
+  it("shows onboarding on a fresh live install with nothing connected", async () => {
+    liveWithNothingConnected();
+    render(createElement(Mossline));
+    expect(await screen.findByText("Welcome to Clovy")).toBeVisible();
+    expect(screen.queryByRole("navigation", { name: "Inbox" })).toBeNull();
+  });
+
+  it("keeps the inbox on screen while the first status is still on its way", () => {
+    liveWithNothingConnected();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+    render(createElement(Mossline));
+    expect(screen.getByRole("navigation", { name: "Inbox" })).toBeVisible();
+    expect(screen.queryByText("Welcome to Clovy")).toBeNull();
+  });
+
+  it("opens the inbox and remembers it once onboarding is finished", async () => {
+    liveWithNothingConnected();
+    render(createElement(Mossline));
+    fireEvent.click(await screen.findByRole("button", { name: "Get started" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Skip for now" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Open inbox" }));
+    expect(await screen.findByRole("navigation", { name: "Inbox" })).toBeVisible();
+    expect(localStorage.getItem("mossline:onboarding")).toBe("1");
+  });
 });
 
 describe("Mossline", () => {

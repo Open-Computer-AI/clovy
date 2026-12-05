@@ -22,7 +22,7 @@ import { FoAccount } from "./FoAccount";
 import { checkGrok, GrokSignIn } from "./GrokSignIn";
 import { GroupSettings } from "./GroupSettings";
 import type { AgentGroup } from "./groups";
-import { inboxRequest } from "./useInbox";
+import { MessagesLink } from "./MessagesLink";
 
 type Props = {
   appearance: Appearance;
@@ -45,6 +45,8 @@ type Props = {
   fo?: FoState;
   /** An agent's avatar as the sidebar draws it. */
   avatar?: (id: AgentId) => ReactNode;
+  /** Settings' "Show onboarding again"; live connections only. */
+  replayOnboarding?: () => void;
   groups: AgentGroup[];
   setGroups: (next: AgentGroup[]) => void;
 };
@@ -176,9 +178,6 @@ function LiveSetup({
   recheck: () => void;
   back: () => void;
 }) {
-  const [contacts, setContacts] = useState<Partial<Record<AgentId, string>>>({});
-  const [notice, setNotice] = useState("");
-  const [checking, setChecking] = useState<AgentId | null>(null);
   const targets: readonly AgentId[] =
     id === "dot"
       ? dotIds(connections)
@@ -231,44 +230,13 @@ function LiveSetup({
                     </button>
                   )}
                 </div>
-                <p>{detail}</p>
-                {id === "imessage" && connections[agent]?.canLink && (
-                  <form
-                    className="mossline-contact"
-                    onSubmit={async (event) => {
-                      event.preventDefault();
-                      setChecking(agent);
-                      setNotice("");
-                      try {
-                        await inboxRequest(`/api/target/${agent}`, { contact: contacts[agent] });
-                        setContacts((previous) => ({ ...previous, [agent]: "" }));
-                        recheck();
-                      } catch (error) {
-                        setNotice(
-                          error instanceof Error ? error.message : "Could not find the chat.",
-                        );
-                      } finally {
-                        setChecking(null);
-                      }
-                    }}
-                  >
-                    <label className="mossline-sr" htmlFor={`contact-${agent}`}>
-                      {agentInfo(agent, []).name}’s iMessage contact
-                    </label>
-                    <input
-                      id={`contact-${agent}`}
-                      className="dialog-input"
-                      value={contacts[agent] || ""}
-                      onChange={(event) =>
-                        setContacts({ ...contacts, [agent]: event.currentTarget.value })
-                      }
-                      placeholder="Phone number or email"
-                      required
-                    />
-                    <button className="primary-action" type="submit" disabled={checking !== null}>
-                      {checking === agent ? "Linking…" : "Link chat"}
-                    </button>
-                  </form>
+                {!connection?.needsAccess && <p>{detail}</p>}
+                {id === "imessage" && (
+                  <MessagesLink
+                    agent={agent as "fo" | "instinct" | "boardy"}
+                    connection={connection}
+                    recheck={recheck}
+                  />
                 )}
               </div>
             );
@@ -277,7 +245,6 @@ function LiveSetup({
         {id === "dot" && connections.dot?.label === "Connect Beeper" && beeper !== "connected" && (
           <p>Open the Clovy desktop app to start the local Dot connection.</p>
         )}
-        {notice && <p role="status">{notice}</p>}
         <StepActions
           continueLabel="Check again"
           onContinue={id === "grok" ? () => void checkGrok(recheck) : recheck}
@@ -430,6 +397,23 @@ export function Settings(props: Props) {
             <p className="settings-row-error" role="status">
               {props.serviceNotice}
             </p>
+          )}
+          {props.replayOnboarding && (
+            <div className="settings-card settings-rows">
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <h3 className="settings-row-title">Onboarding</h3>
+                  <p className="settings-row-description">
+                    Walk through connecting your agents again.
+                  </p>
+                </div>
+                <div className="settings-row-control">
+                  <button type="button" className="primary-action" onClick={props.replayOnboarding}>
+                    Show onboarding again
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
         </section>
       ) : (

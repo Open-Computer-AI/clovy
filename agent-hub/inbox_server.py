@@ -50,6 +50,8 @@ NAMES = {
     'boardy': {'boardy', 'boardy boardman'},
 }
 AGENTS = (*NAMES, 'dot', 'grok')
+# System Settings, Privacy and Security, Full Disk Access.
+FULL_DISK_ACCESS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'
 GROK_SIGN_IN_ROUTES = {('POST', '/api/grok/signin/start'): 'start',
                        ('GET', '/api/grok/signin/status'): 'status',
                        ('POST', '/api/grok/signin/open'): 'reopen',
@@ -215,8 +217,9 @@ def grok_messages(entries, route=None):
 class Inbox:
     def __init__(self, origin, grokbot, grok_agent, frontend_origin=None, mac_messages=None,
                  dot=None, nuncio=None, dot_native_key=None, slack=None, fo=None, dot_signin=None,
-                 grok_signin=None):
+                 grok_signin=None, open_url=None):
         self.origin = origin
+        self.open_url = open_url or (lambda url: subprocess.run(['open', url], check=False, timeout=10))
         self.write_origins = {origin, frontend_origin} - {None}
         self.grokbot = grokbot
         self.grok_agent = grok_agent
@@ -569,7 +572,8 @@ try {
                     checked = dict.fromkeys(NAMES, error)
                 for agent, error in checked.items():
                     statuses[agent] = (
-                        {**status('Needs setup', str(error)), 'canLink': error.can_link}
+                        {**status('Needs setup', str(error)), 'canLink': error.can_link,
+                         **({'needsAccess': True} if error.needs_access else {})}
                         if error else status('Connected', 'Syncing from Apple Messages on this Mac.', ready=True)
                     )
             self.status_time = now
@@ -867,6 +871,11 @@ class Handler(BaseHTTPRequestHandler):
                 if state.get('state') == 'linked' or grok_action in ('sign_out', 'check'):
                     self.inbox.status_cache = None
                 self.json(state)
+                return
+            if self.command == 'POST' and url.path == '/api/system/full-disk-access':
+                self.read_body()
+                self.inbox.open_url(FULL_DISK_ACCESS)
+                self.json({'ok': True})
                 return
             fo = self.inbox.fo
             if fo and self.command == 'POST' and url.path == '/api/fo/route':

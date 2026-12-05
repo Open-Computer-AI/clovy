@@ -132,6 +132,8 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
   const [pending, setPending] = useState<Partial<Record<AgentId, Pending>>>({});
   const [alerts, setAlerts] = useState<Partial<Record<AgentId, string>>>({});
   const [serviceNotice, setServiceNotice] = useState("");
+  // The first status check only: onboarding waits on it, then never looks again.
+  const [statusState, setStatusState] = useState<"pending" | "ready" | "failed">("pending");
   const [checking, setChecking] = useState(false);
   const activeSends = useRef(new Set<AgentId>());
   const modeRef = useRef(mode);
@@ -360,6 +362,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
         }>(forceThisCheck ? "/api/status?refresh=1" : "/api/status", undefined, controller.signal);
         if (controller.signal.aborted) return;
         setConnections(state.statuses);
+        setStatusState("ready");
         clearTimeout(linkingCheck);
         if (linkingDot(state.statuses) || foReplying(state.statuses))
           linkingCheck = setTimeout(() => void refresh(), linkingCheckMs);
@@ -415,10 +418,12 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
         initialized = false;
         stopGrokObserver();
         connected.clear();
-        if (!controller.signal.aborted)
+        if (!controller.signal.aborted) {
           setServiceNotice(
             error instanceof Error ? error.message : "Could not check the local service.",
           );
+          setStatusState((current) => (current === "pending" ? "failed" : current));
+        }
       } finally {
         checkingStatus = false;
         if (forceStatus && !controller.signal.aborted) void refresh();
@@ -871,6 +876,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
     pending,
     alerts,
     serviceNotice,
+    statusState,
     grok,
     grokBots,
     fo: mode === "live" ? fo : undefined,

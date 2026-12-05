@@ -568,6 +568,51 @@ class MacMessagesTests(unittest.TestCase):
                          {'id': 'test', 'self': True, 'text': 'Recent Fo message'})
         self.assertNotIn('replyTo', history['sneaky'])
 
+    def test_messages_without_disk_access_say_needs_access(self):
+        connector = MagicMock()
+        connector.check.side_effect = MessagesError('Allow Full Disk Access.', needs_access=True)
+        inbox = Inbox('http://127.0.0.1:4391', None, None, mac_messages=connector)
+        instinct = inbox.connections()['statuses']['instinct']
+        self.assertIs(instinct['needsAccess'], True)
+        self.assertFalse(instinct['ready'])
+
+    def test_unreadable_messages_database_says_needs_access(self):
+        with patch('messages_mac.sqlite3.connect',
+                   side_effect=sqlite3.OperationalError('authorization denied')):
+            with self.assertRaises(MessagesError) as raised:
+                self.connector.check(['fo'])
+        self.assertTrue(raised.exception.needs_access)
+
+    def test_unlinked_messages_chat_does_not_say_needs_access(self):
+        inbox = Inbox('http://127.0.0.1:4391', None, None, mac_messages=self.connector)
+        boardy = inbox.connections()['statuses']['boardy']
+        self.assertTrue(boardy['canLink'])
+        self.assertNotIn('needsAccess', boardy)
+
+    def test_full_disk_access_route_needs_session_and_origin(self):
+        opened = []
+        inbox = Inbox('http://127.0.0.1:4391', None, None, mac_messages=self.connector,
+                      open_url=opened.append)
+        handler = Handler.__new__(Handler)
+        handler.server = type('Server', (), {'inbox': inbox})()
+        handler.command = 'POST'
+        handler.path = '/api/system/full-disk-access'
+        handler.headers = Message()
+        for key, value in {'Host': '127.0.0.1:4391', 'Origin': 'http://evil.example',
+                           'Cookie': f'inbox_session={inbox.session}',
+                           'Content-Type': 'application/json', 'Content-Length': '2'}.items():
+            handler.headers[key] = value
+        handler.rfile = BytesIO(b'{}')
+        with patch.object(handler, 'json') as reply:
+            handler.route()
+            self.assertEqual(reply.call_args.args[1], 403)
+            self.assertEqual(opened, [])
+            handler.rfile = BytesIO(b'{}')
+            handler.headers.replace_header('Origin', inbox.origin)
+            handler.route()
+            reply.assert_called_with({'ok': True})
+        self.assertEqual(opened, ['x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'])
+
     def test_boardy_links_and_routes_to_its_own_direct_imessage_chat(self):
         with closing(sqlite3.connect(self.database)) as db, db:
             db.executescript("""

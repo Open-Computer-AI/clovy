@@ -1214,6 +1214,160 @@ body {
   gap: var(--sp-3);
   margin: var(--sp-4) 0;
 }
+.mossline-messages-access {
+  display: grid;
+  gap: var(--sp-3);
+  margin: var(--sp-4) 0;
+  text-align: left;
+}
+.mossline-messages-access p {
+  margin: 0;
+}
+.mossline-messages-access .mossline-messages-access-detail {
+  margin-top: calc(-1 * var(--sp-2));
+  color: var(--muted-foreground);
+  font-size: var(--fs-xs);
+}
+.mossline-messages-access-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+/* Onboarding stands in for the whole inbox, sidebar included. */
+.mossline-onboarding-shell {
+  display: flex;
+  flex-direction: column;
+}
+/* First-run onboarding: the same centred step chrome as setup, a little wider
+ * so an agent's connect rows fit inside its list. */
+.mossline-onboarding {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  align-content: safe center;
+  justify-items: center;
+  padding: var(--sp-6);
+}
+.mossline-onboarding .welcome-card {
+  max-width: min(100%, 28rem);
+}
+.mossline-onboarding .mossline-onboarding-agents {
+  max-width: min(100%, 34rem);
+}
+.mossline-onboarding .onboarding-progress {
+  grid-column: 1;
+  width: min(100%, 11rem);
+  margin-bottom: var(--sp-5);
+}
+.mossline-onboarding-faces {
+  display: flex;
+  justify-content: center;
+  gap: var(--sp-3);
+  margin: var(--sp-6) 0;
+}
+.mossline-onboarding-faces[data-muted] {
+  opacity: 0.45;
+}
+.mossline-onboarding-face {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: var(--control-lg);
+  height: var(--control-lg);
+}
+.mossline-onboarding-face > * {
+  width: 100%;
+  height: 100%;
+}
+.mossline-onboarding-face > .mossline-grok-svg svg {
+  transform: scale(1.45);
+}
+.mossline-onboarding-face-large {
+  width: calc(var(--control-xl) + var(--sp-4));
+  height: calc(var(--control-xl) + var(--sp-4));
+}
+@keyframes mossline-onboarding-arrive {
+  from {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .mossline-onboarding-face[data-animate] {
+    animation: mossline-onboarding-arrive var(--t-slow) var(--ease-out) both;
+  }
+}
+.mossline-onboarding-found {
+  margin: var(--sp-4) 0 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: var(--fs-xs);
+  text-align: left;
+}
+.mossline-onboarding-list {
+  margin: var(--sp-4) 0;
+  padding: 0;
+  overflow: hidden;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: var(--r-xl);
+  background: var(--card);
+  text-align: left;
+}
+.mossline-onboarding-agent + .mossline-onboarding-agent {
+  border-top: 1px solid var(--border-subtle);
+}
+.mossline-onboarding-agent-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--sp-4);
+  min-height: var(--control-xl);
+  padding: var(--sp-3) var(--sp-4);
+}
+/* The same button as a Settings connection row. A floor on its width keeps
+ * "Connect" and "Close" from jumping as a row opens and shuts. */
+.mossline-onboarding-agent-action {
+  min-width: calc(var(--control-lg) * 3.5);
+}
+.mossline-onboarding-agent-text {
+  display: grid;
+  min-width: 0;
+}
+.mossline-onboarding-agent-name {
+  font-weight: var(--fw-medium);
+}
+.mossline-onboarding-agent-status {
+  color: var(--muted-foreground);
+  font-size: var(--fs-xs);
+}
+.mossline-onboarding-agent-body {
+  display: grid;
+  gap: var(--sp-3);
+  padding: 0 var(--sp-4) var(--sp-4);
+}
+.mossline-onboarding-routes {
+  display: flex;
+  gap: var(--sp-2);
+}
+.mossline-onboarding-routes [aria-pressed="true"] {
+  background: var(--muted);
+}
+.mossline-onboarding-slack {
+  display: grid;
+  gap: var(--sp-3);
+  justify-items: start;
+}
+.mossline-onboarding-slack p {
+  margin: 0;
+}
+.mossline-onboarding-slack-later {
+  margin-bottom: var(--sp-3);
+}
 
 @container mossline-workspace (max-width: 640px) {
   .mossline-agent-layout {
