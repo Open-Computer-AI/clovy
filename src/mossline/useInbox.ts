@@ -16,6 +16,7 @@ import {
   isDot,
   isGrok,
   isReply,
+  linkingDot,
   localValue,
   type Message,
   type Mode,
@@ -28,6 +29,9 @@ import {
 
 const emptyThread: Message[] = [];
 const backgroundSyncMs = 30_000;
+// While a new Dot is being linked, look again this soon instead of waiting for
+// the regular 5-second check.
+const linkingCheckMs = 1_000;
 type Outgoing = { message: Message; known: Set<string>; sentMessageId?: string };
 type Outbox = Partial<Record<AgentId, Outgoing[]>>;
 type ReadMarkers = Partial<
@@ -189,6 +193,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
     let checkingStatus = false;
     let initialized = false;
     let forceStatus = false;
+    let linkingCheck: ReturnType<typeof setTimeout> | undefined;
     let grokObserver: AbortController | undefined;
     const grokStreaming = new Set<AgentId>();
 
@@ -345,6 +350,9 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
         }>(forceThisCheck ? "/api/status?refresh=1" : "/api/status", undefined, controller.signal);
         if (controller.signal.aborted) return;
         setConnections(state.statuses);
+        clearTimeout(linkingCheck);
+        if (linkingDot(state.statuses))
+          linkingCheck = setTimeout(() => void refresh(), linkingCheckMs);
         setGrokBots(state.grokBots ?? []);
         setBeeper(state.beeper);
         setServiceNotice("");
@@ -424,6 +432,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       controller.abort();
       stopGrokObserver();
       clearInterval(timer);
+      clearTimeout(linkingCheck);
       window.removeEventListener("focus", resume);
       document.removeEventListener("visibilitychange", resume);
       refreshConnections.current = () => {};

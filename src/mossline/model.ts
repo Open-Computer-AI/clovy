@@ -274,6 +274,12 @@ export function dotIds(connections: Connections) {
   const empty = primary?.label === "Sign in" && !primary.canRemove;
   return empty && ids.length ? ids : ["dot" as const, ...ids];
 }
+/** A sign-in has finished and Agent Hub is joining that account's Dot. */
+export function linkingDot(connections: Connections) {
+  return Object.entries(connections).some(
+    ([id, connection]) => isDot(id as AgentId) && connection?.label === "Waiting for Dot",
+  );
+}
 export type GrokProfile = { shape?: string; color?: string };
 /** The shapes and colors Grok's sidebar draws (same values as Agent Hub's grok_avatar.mjs). */
 export const grokAvatarShapes = [

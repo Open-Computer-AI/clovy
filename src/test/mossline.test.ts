@@ -12,6 +12,7 @@ import {
   waitMotion,
   quotedReplies,
   dotIds,
+  linkingDot,
 } from "../mossline/model";
 
 beforeEach(() => {
@@ -1153,6 +1154,15 @@ describe("Dot accounts", () => {
       dotIds({ dot: { ...removed, canRemove: true }, "dot-ffffffffffffffffffffffff": other }),
     ).toEqual(["dot", "dot-ffffffffffffffffffffffff"]);
     expect(dotIds({ dot: removed })).toEqual(["dot"]);
+  });
+  it("count as linking only while a Dot is waiting for its conversation", () => {
+    const waiting = { label: "Waiting for Dot", ready: false };
+    const connected = { label: "Connected", ready: true };
+    expect(linkingDot({ dot: connected, "dot-ffffffffffffffffffffffff": waiting })).toBe(true);
+    expect(linkingDot({ dot: waiting })).toBe(true);
+    expect(linkingDot({ dot: connected, "dot-ffffffffffffffffffffffff": connected })).toBe(false);
+    expect(linkingDot({ dot: { label: "Sign in", ready: false } })).toBe(false);
+    expect(linkingDot({ grok: { label: "Waiting for Dot", ready: false } })).toBe(false);
   });
 });
 
