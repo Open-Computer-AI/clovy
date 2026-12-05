@@ -62,7 +62,7 @@ libc = "0.2"
 dunce = "1.0"
 clovy-companion-crypto = { path = "../crates/clovy-companion-crypto" }
 clovy-companion-protocol = { path = "../crates/clovy-companion-protocol" }
-rand = "0.8"
+rand = "0.9"
 qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
 # Pure-Rust FFT for the echo-rejection similarity gate (GCC-PHAT lag estimation).
