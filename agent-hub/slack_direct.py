@@ -1,0 +1,298 @@
+"""Link a single Instinct DM using Slack's user API and Socket Mode."""
+
+import base64
+from collections import deque
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import threading
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+from urllib.request import Request, build_opener
+
+from dot_matrix import NoRedirect
+
+
+MANIFEST = {
+    'display_information': {'name': 'Clovy Instinct',
+                            'description': 'Read and reply to your Instinct DM in Clovy.'},
+    'oauth_config': {'scopes': {'user': ['im:read', 'im:history', 'chat:write']}},
+    'settings': {
+        'socket_mode_enabled': True,
+        'event_subscriptions': {'user_events': ['message.im']},
+    },
+}
+TIMESTAMP = re.compile(r'[0-9]{1,12}\.[0-9]{6}')
+DM = re.compile(r'D[A-Z0-9]{8,15}')
+SOCKET = Path(__file__).with_name('slack_socket.mjs')
+KEYCHAIN = ['/usr/bin/security', 'find-generic-password', '-a', 'clovy',
+            '-s', 'com.clovy.instinct.slack', '-w']
+
+
+class SlackError(Exception):
+    """Slack failure with local UI-safe text."""
+
+    def __init__(self, message, status=409):
+        super().__init__(message)
+        self.status = status
+
+
+def slack_api(token, method, *, http_method='POST', **fields):
+    address = 'https://slack.com/api/' + method
+    encoded = urlencode(fields)
+    request = Request(address + ('?' + encoded if http_method == 'GET' else ''),
+                      None if http_method == 'GET' else encoded.encode(),
+                      headers={'Authorization': 'Bearer ' + token}, method=http_method)
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=12) as response:
+            result = json.load(response)
+    except HTTPError as error:
+        if error.code == 429:
+            raise SlackError('Slack is limiting history requests. Try again shortly.', 429) from None
+        raise SlackError('Slack could not complete this request.', 502) from None
+    except (URLError, OSError, ValueError):
+        raise SlackError('Clovy could not reach Slack. Check your connection.', 502) from None
+    if not isinstance(result, dict) or not result.get('ok'):
+        error = result.get('error') if isinstance(result, dict) else None
+        messages = {
+            'invalid_auth': 'Slack rejected this token. Check which token you copied.',
+            'not_authed': 'Slack requires authorization.',
+            'token_revoked': 'The Slack token was revoked. Reconnect in Clovy.',
+            'missing_scope': 'Install Clovy Instinct with the user permissions in the manifest.',
+            'channel_not_found': 'This Slack account cannot open the specified direct message.',
+            'thread_not_found': 'Slack could not find that thread.',
+            'not_in_channel': 'This Slack account is not a member of the direct message.',
+        }
+        raise SlackError(messages.get(error, 'Slack declined this request. Check the chat before retrying.'))
+    return result
+
+
+def dm_id(value):
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if DM.fullmatch(candidate):
+        return candidate
+    parsed = urlsplit(candidate)
+    if (parsed.scheme != 'https' or not parsed.hostname
+            or not parsed.hostname.endswith('.slack.com')):
+        return None
+    parts = parsed.path.split('/')
+    return next((part for part in parts if DM.fullmatch(part)), None)
+
+
+def saved_connection():
+    try:
+        result = subprocess.run(KEYCHAIN, capture_output=True, timeout=8, check=True)
+        return json.loads(base64.b64decode(result.stdout, validate=False))
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def store_connection(connection):
+    # Use stdin so Keychain credentials never appear in process arguments.
+    encoded = base64.b64encode(json.dumps(connection, separators=(',', ':')).encode()).decode()
+    command = f'add-generic-password -U -a clovy -s com.clovy.instinct.slack -w {encoded}\n'
+    try:
+        subprocess.run(['/usr/bin/security', '-i'], input=command, capture_output=True,
+                       text=True, timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError):
+        raise SlackError('Could not save the Slack connection in Keychain.') from None
+    if saved_connection() != connection:
+        raise SlackError('Could not save the Slack connection in Keychain.')
+
+
+def row(message, actor):
+    ts = message.get('ts', '')
+    if not isinstance(ts, str) or not TIMESTAMP.fullmatch(ts):
+        return None
+    text = message.get('text', '')
+    if not isinstance(text, str):
+        text = ''
+    names = [file.get('title') or file.get('name') for file in message.get('files', [])
+             if isinstance(file, dict)]
+    if names:
+        text += '\n\n' + '\n'.join(name for name in names if isinstance(name, str))
+    return {'id': ts, 'text': text.strip(), 'self': message.get('user') == actor,
+            'timestamp': datetime.fromtimestamp(float(ts), timezone.utc).isoformat(),
+            'appSent': bool(message.get('app_id') or message.get('bot_id'))}
+
+
+class SlackDirect:
+    def __init__(self):
+        self.connection = None
+        self.condition = threading.Condition()
+        self.revision = 0
+        self.events = deque(maxlen=120)
+        self.live = False
+        self.process = None
+        self.node = shutil.which('node')
+        self.stopped = False
+
+    def start(self):
+        connection = saved_connection()
+        if isinstance(connection, dict) and all(connection.get(k) for k in ('user', 'app', 'channel', 'actor', 'team')):
+            self.use(connection)
+
+    def connect(self, body):
+        if not self.node:
+            raise SlackError('Clovy needs its local Node runtime for Slack live updates.')
+        user, app = body.get('userToken'), body.get('appToken')
+        channel = dm_id(body.get('conversation'))
+        if not isinstance(user, str) or not re.fullmatch(r'xoxp-[A-Za-z0-9-]+', user.strip()):
+            raise SlackError('Enter the User OAuth Token from Slack OAuth & Permissions.', 400)
+        if not isinstance(app, str) or not re.fullmatch(r'xapp-[A-Za-z0-9-]+', app.strip()):
+            raise SlackError('Enter the app-level token from Slack Basic Information.', 400)
+        if not channel:
+            raise SlackError('Paste a link to your Instinct direct message or one of its threads.', 400)
+        user, app = user.strip(), app.strip()
+        account = slack_api(user, 'auth.test')
+        info = slack_api(user, 'conversations.info', channel=channel).get('channel', {})
+        if not info.get('is_im') or info.get('id') != channel:
+            raise SlackError('Choose the exact one-to-one Slack DM with Instinct.')
+        slack_api(user, 'conversations.history', channel=channel, limit=1)
+        slack_api(app, 'apps.connections.open')
+        connection = {'user': user, 'app': app, 'channel': channel, 'actor': account['user_id'],
+                      'team': account['team_id'], 'workspace': account.get('team', 'Slack')}
+        store_connection(connection)
+        self.use(connection)
+        return self.status()
+
+    def use(self, connection):
+        with self.condition:
+            if self.process:
+                self.process.terminate()
+                self.process = None
+            self.connection = connection
+            self.live = False
+            self.events.clear()
+            self.publish({'reset': True})
+        if self.node:
+            threading.Thread(target=self.watch, args=(connection,), daemon=True).start()
+
+    def stop(self):
+        with self.condition:
+            self.stopped = True
+            if self.process:
+                self.process.terminate()
+            self.condition.notify_all()
+
+    def selected(self):
+        with self.condition:
+            if not self.connection:
+                raise SlackError('Connect the Instinct direct message to Slack first.')
+            return self.connection
+
+    def status(self):
+        with self.condition:
+            return {'ready': bool(self.connection), 'live': self.live,
+                    'workspace': (self.connection or {}).get('workspace')}
+
+    def publish(self, event):
+        self.revision += 1
+        self.events.append((self.revision, event))
+        self.condition.notify_all()
+
+    def updates(self, since):
+        with self.condition:
+            self.condition.wait_for(lambda: self.revision != since or self.stopped, timeout=20)
+            missed = since > self.revision or bool(self.events and since and since < self.events[0][0] - 1)
+            return {'revision': self.revision, 'live': self.live, 'missed': missed,
+                    'events': [event for revision, event in self.events if missed or revision > since]}
+
+    def watch(self, connection):
+        with self.condition:
+            if self.stopped or self.connection is not connection:
+                return
+            try:
+                self.process = process = subprocess.Popen(
+                    [self.node, str(SOCKET)], text=True, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                return
+        try:
+            with process.stdin:
+                process.stdin.write(json.dumps({k: connection[k] for k in ('app', 'channel', 'team', 'actor')}))
+            for line in process.stdout:
+                event = json.loads(line)
+                with self.condition:
+                    if self.stopped or self.connection is not connection:
+                        break
+                    if 'live' in event:
+                        self.live = event['live']
+                    self.publish(event)
+        except (OSError, ValueError):
+            pass
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            with process.stdout:
+                pass
+            process.wait()
+            with self.condition:
+                if self.process is process:
+                    self.process = None
+                    self.live = False
+                    self.publish({'live': False})
+
+    def threads(self, cursor=''):
+        config = self.selected()
+        fields = {'channel': config['channel'], 'limit': 30}
+        if cursor:
+            fields['cursor'] = cursor
+        result = slack_api(config['user'], 'conversations.history', **fields)
+        threads = []
+        for message in result.get('messages', []):
+            item = row(message, config['actor'])
+            if item and message.get('thread_ts') in (None, '', item['id']):
+                threads.append({**item, 'replies': message.get('reply_count', 0),
+                                'lastReply': message.get('latest_reply') or item['id']})
+        return {'threads': threads, 'next': result.get('response_metadata', {}).get('next_cursor', '')}
+
+    def thread(self, root, cursor='', after=''):
+        config = self.selected()
+        fields = {'channel': config['channel'], 'ts': root, 'limit': 50}
+        if cursor:
+            fields['cursor'] = cursor
+        if after:
+            fields['oldest'] = after
+        result = slack_api(config['user'], 'conversations.replies', **fields)
+        messages = [item for message in result.get('messages', [])
+                    if (item := row(message, config['actor']))]
+        return {'messages': messages, 'next': result.get('response_metadata', {}).get('next_cursor', '')}
+
+    def composer(self, root):
+        config = self.selected()
+        channel = config['channel']
+        result = slack_api(config['user'], 'chat.getPermalink', http_method='GET',
+                           channel=channel, message_ts=root)
+        link = urlsplit(result.get('permalink', ''))
+        params = parse_qs(link.query)
+        message = '/{}/p{}'.format(channel, root.replace('.', ''))
+        if (link.scheme != 'https' or not link.hostname or not link.hostname.endswith('.slack.com')
+                or link.netloc != link.hostname or link.path != '/archives' + message
+                or params.get('thread_ts', [root]) != [root]
+                or params.get('cid', [channel]) != [channel]
+                or link.fragment or result.get('channel') != channel):
+            raise SlackError('Slack did not return a valid link to that thread.')
+        url = urlunsplit((link.scheme, link.hostname, '/messages' + message,
+                          urlencode({'thread_ts': root}), ''))
+        return {'url': url, 'team': config['team'], 'channel': channel, 'root': root}
+
+    def send(self, root, text):
+        if not isinstance(text, str) or not 0 < len(text.strip()) <= 10000:
+            raise SlackError('Enter a reply between 1 and 10,000 characters.', 400)
+        config = self.selected()
+        result = slack_api(config['user'], 'chat.postMessage', channel=config['channel'],
+                           thread_ts=root, text=text.strip(), unfurl_links='false', unfurl_media='false')
+        item = row(result.get('message', {}), config['actor'])
+        if not item:
+            raise SlackError('Slack did not return a message confirmation. Check the thread before retrying.')
+        with self.condition:
+            if self.connection is config:
+                self.publish({'thread': root, 'incoming': False, 'ts': item['id']})
+        return item

@@ -1,0 +1,232 @@
+diff --git a/pkg/chatgpt/client.go b/pkg/chatgpt/client.go
+index 90015a6..8340bff 100644
+--- a/pkg/chatgpt/client.go
++++ b/pkg/chatgpt/client.go
+@@ -552,6 +552,17 @@ func (c *Client) LoadLatest(ctx context.Context, r *Room) error {
+ 	return nil
+ }
+ func (c *Client) Messages(ctx context.Context, room, after string) (*Page, error) {
++	return c.listMessages(ctx, room, "after", after)
++}
++
++func (c *Client) MessagesBefore(ctx context.Context, room, before string) (*Page, error) {
++	if before == "" {
++		return nil, errors.New("missing older Dot history cursor")
++	}
++	return c.listMessages(ctx, room, "before", before)
++}
++
++func (c *Client) listMessages(ctx context.Context, room, direction, cursor string) (*Page, error) {
+ 	c.mu.RLock()
+ 	verified := c.rooms[room]
+ 	c.mu.RUnlock()
+@@ -559,8 +570,8 @@ func (c *Client) Messages(ctx context.Context, room, after string) (*Page, error
+ 		return nil, errors.New("refusing unverified Dot room")
+ 	}
+ 	query := url.Values{"limit": {"32"}}
+-	if after != "" {
+-		query.Set("after", after)
++	if cursor != "" {
++		query.Set(direction, cursor)
+ 	}
+ 	var page Page
+ 	err := c.do(ctx, "GET", "/messaging/rooms/"+url.PathEscape(room)+"/messages?"+query.Encode(), nil, &page)
+diff --git a/pkg/connector/clovy_history.go b/pkg/connector/clovy_history.go
+new file mode 100644
+index 0000000..8e56b65
+--- /dev/null
++++ b/pkg/connector/clovy_history.go
+@@ -0,0 +1,137 @@
++package connector
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"sort"
++	"strings"
++	"time"
++
++	"github.com/beeper/chatgpt-dots/pkg/chatgpt"
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/id"
++)
++
++type clovyHistoryMessage struct {
++	ID         string    `json:"id"`
++	Text       string    `json:"text"`
++	Self       bool      `json:"self"`
++	Timestamp  time.Time `json:"timestamp"`
++	Attachment bool      `json:"attachment,omitempty"`
++}
++
++type clovyHistoryPage struct {
++	Messages []clovyHistoryMessage `json:"messages"`
++	Before   string                `json:"before"`
++}
++
++func (c *Connector) registerClovyHistory() {
++	matrix, ok := c.bridge.Matrix.(bridgev2.MatrixConnectorWithProvisioning)
++	if !ok || matrix.GetProvisioning() == nil {
++		return
++	}
++	prov := matrix.GetProvisioning()
++	prov.GetRouter().HandleFunc("GET /v3/clovy/history/{room}", func(w http.ResponseWriter, r *http.Request) {
++		logins := prov.GetUser(r).GetUserLogins()
++		if len(logins) != 1 {
++			http.Error(w, "Link one Dot account", http.StatusConflict)
++			return
++		}
++		client, ok := logins[0].Client.(*Client)
++		portal, err := c.bridge.GetPortalByMXID(r.Context(), id.RoomID(r.PathValue("room")))
++		if !ok || err != nil || portal == nil || portal.PortalKey.Receiver != logins[0].ID {
++			http.Error(w, "Dot room not found", http.StatusNotFound)
++			return
++		}
++		before := r.URL.Query().Get("before")
++		if len(before) > 512 {
++			http.Error(w, "Invalid history cursor", http.StatusBadRequest)
++			return
++		}
++		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
++		defer cancel()
++		ctx, api, state, finish, err := client.reactionClient(ctx, portal, portal.PortalKey)
++		if err != nil {
++			http.Error(w, "The Dot room could not be verified", http.StatusBadGateway)
++			return
++		}
++		defer finish()
++		page, err := readClovyHistory(ctx, api, state, before)
++		if err != nil {
++			http.Error(w, "Older Dot messages are unavailable", http.StatusBadGateway)
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		w.Header().Set("Cache-Control", "no-store")
++		_ = json.NewEncoder(w).Encode(page)
++	})
++}
++
++func readClovyHistory(ctx context.Context, api *chatgpt.Client, state *RoomState, before string) (clovyHistoryPage, error) {
++	result := clovyHistoryPage{Messages: []clovyHistoryMessage{}}
++	initial := before == ""
++	if initial {
++		before = state.Baseline
++	}
++	page, err := api.MessagesBefore(ctx, state.Profile.Room, before)
++	if err != nil {
++		return result, err
++	}
++	result.Before = olderClovyCursor(page, before)
++	if initial {
++		message, err := api.Message(ctx, state.Profile.Room, state.Baseline)
++		if err != nil && !errors.Is(err, chatgpt.ErrMessageNotFound) {
++			return result, err
++		}
++		if message != nil {
++			page.Items = append(page.Items, *message)
++		}
++	}
++	result.Messages = projectClovyHistory(state, page.Items)
++	return result, nil
++}
++
++func olderClovyCursor(page *chatgpt.Page, before string) string {
++	cursor := page.Prev
++	// The native endpoint sometimes omits prev_cursor even for a full page.
++	if cursor == "" && len(page.Items) == 32 {
++		var oldest *chatgpt.Message
++		for i := range page.Items {
++			row := &page.Items[i]
++			if row.ID != "" && !row.Created.IsZero() && (oldest == nil || row.Created.Before(oldest.Created)) {
++				oldest = row
++			}
++		}
++		if oldest != nil {
++			cursor = oldest.ID
++		}
++	}
++	if cursor == before {
++		return ""
++	}
++	return cursor
++}
++
++func projectClovyHistory(state *RoomState, rows []chatgpt.Message) []clovyHistoryMessage {
++	result := []clovyHistoryMessage{}
++	seen := make(map[string]bool, len(rows))
++	for _, row := range rows {
++		if row.ID == "" || row.Created.IsZero() || row.Created.After(state.Linked) || row.Deleted != nil ||
++			(row.Sender != state.DotMember && row.Sender != state.HumanMember) || seen[row.ID] {
++			continue
++		}
++		text := strings.TrimSpace(row.Content.Text)
++		attachment := len(row.Content.Attachments) > 0
++		if text == "" && attachment {
++			text = "Attachment in ChatGPT"
++		}
++		if text != "" {
++			seen[row.ID] = true
++			result = append(result, clovyHistoryMessage{"dot-history:" + row.ID, text, row.Sender == state.HumanMember, row.Created, attachment})
++		}
++	}
++	sort.SliceStable(result, func(i, j int) bool { return result[i].Timestamp.Before(result[j].Timestamp) })
++	return result
++}
+diff --git a/pkg/connector/clovy_history_test.go b/pkg/connector/clovy_history_test.go
+new file mode 100644
+index 0000000..ad5d84f
+--- /dev/null
++++ b/pkg/connector/clovy_history_test.go
+@@ -0,0 +1,38 @@
++package connector
++
++import (
++	"testing"
++	"time"
++
++	"github.com/beeper/chatgpt-dots/pkg/chatgpt"
++)
++
++func TestClovyHistoryProjectsOnlyLinkedConversationMessages(t *testing.T) {
++	linked := time.Unix(100, 0)
++	state := &RoomState{Linked: linked, DotMember: "dot", HumanMember: "human"}
++	deleted := linked
++	rows := []chatgpt.Message{
++		{ID: "baseline", Sender: "human", Created: linked, Content: chatgpt.MessageContent{Text: "Hello"}},
++		{ID: "older", Sender: "dot", Created: linked.Add(-time.Second), Content: chatgpt.MessageContent{Text: "Hi"}},
++		{ID: "baseline", Sender: "human", Created: linked, Content: chatgpt.MessageContent{Text: "Duplicate"}},
++		{ID: "new", Sender: "dot", Created: linked.Add(time.Second), Content: chatgpt.MessageContent{Text: "Live"}},
++		{ID: "foreign", Sender: "unknown", Created: linked, Content: chatgpt.MessageContent{Text: "Unverified"}},
++		{ID: "deleted", Sender: "human", Created: linked, Deleted: &deleted, Content: chatgpt.MessageContent{Text: "Deleted"}},
++	}
++	result := projectClovyHistory(state, rows)
++	if len(result) != 2 || result[0].ID != "dot-history:older" || result[0].Self || result[1].ID != "dot-history:baseline" || !result[1].Self {
++		t.Fatalf("Unexpected history projection: %#v", result)
++	}
++}
++
++func TestClovyHistoryUsesOldestIDWhenFullPageHasNoCursor(t *testing.T) {
++	page := &chatgpt.Page{Items: make([]chatgpt.Message, 32)}
++	page.Items[3] = chatgpt.Message{ID: "later", Created: time.Unix(5, 0)}
++	page.Items[25] = chatgpt.Message{ID: "oldest", Created: time.Unix(1, 0)}
++	if got := olderClovyCursor(page, "prior-cursor"); got != "oldest" {
++		t.Fatalf("Expected oldest message ID, got %q", got)
++	}
++	if got := olderClovyCursor(page, "oldest"); got != "" {
++		t.Fatalf("Repeated cursor was not cleared: %q", got)
++	}
++}
+diff --git a/pkg/connector/connector.go b/pkg/connector/connector.go
+index 8415882..8cabf92 100644
+--- a/pkg/connector/connector.go
++++ b/pkg/connector/connector.go
+@@ -41,6 +41,7 @@ func (c *Connector) Start(context.Context) error {
+ 	if !c.bridge.Config.SplitPortals || c.bridge.Config.AsyncEvents || c.bridge.Config.PortalEventBuffer != 0 {
+ 		return errors.New("ChatGPT Dots requires split portals and synchronous, unbuffered portal events")
+ 	}
++	c.registerClovyHistory()
+ 	return c.registerConfirmationCommands()
+ }
+ 

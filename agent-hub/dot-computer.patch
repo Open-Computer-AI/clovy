@@ -1,0 +1,363 @@
+diff --git a/pkg/chatgpt/client.go b/pkg/chatgpt/client.go
+index 8340bff..72579ae 100644
+--- a/pkg/chatgpt/client.go
++++ b/pkg/chatgpt/client.go
+@@ -317,6 +317,9 @@ func (c *Client) request(ctx context.Context, method, target string, body, out a
+ 	if raw, ok := body.(*multipartPayload); ok {
+ 		reader = bytes.NewReader(raw.data)
+ 		contentType = raw.contentType
++	} else if offer, ok := body.(dotSDP); ok {
++		reader = strings.NewReader(string(offer))
++		contentType = "application/sdp"
+ 	} else if body != nil {
+ 		data, err := json.Marshal(body)
+ 		if err != nil {
+@@ -352,6 +355,9 @@ func (c *Client) request(ctx context.Context, method, target string, body, out a
+ 	if out == nil {
+ 		return nil
+ 	}
++	if answer, ok := out.(*dotSDP); ok {
++		return decodeDotSDP(resp, answer)
++	}
+ 	limit := int64(maxResponseBytes)
+ 	stream, streamed := out.(jsonStreamDecoder)
+ 	if streamed {
+diff --git a/pkg/chatgpt/clovy_computer.go b/pkg/chatgpt/clovy_computer.go
+new file mode 100644
+index 0000000..650cc80
+--- /dev/null
++++ b/pkg/chatgpt/clovy_computer.go
+@@ -0,0 +1,103 @@
++package chatgpt
++
++import (
++	"context"
++	"errors"
++	"io"
++	"mime"
++	"net/http"
++	"net/url"
++	"strings"
++	"time"
++)
++
++const ClovyMaxSDP = 64 << 10
++
++type dotSDP string
++
++func decodeDotSDP(response *http.Response, answer *dotSDP) error {
++	contentType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
++	if err != nil || contentType != "application/sdp" {
++		return errors.New("unexpected Dot screen response type")
++	}
++	data, err := io.ReadAll(io.LimitReader(response.Body, ClovyMaxSDP+1))
++	if err != nil || len(data) > ClovyMaxSDP || !strings.HasPrefix(string(data), "v=0") {
++		return errors.New("invalid Dot screen answer")
++	}
++	*answer = dotSDP(data)
++	return nil
++}
++
++// ClovyBrowserOffer accepts browser-generated SDP with an inactive microphone and
++// receive-only video. The data channel negotiates transport only.
++func ClovyBrowserOffer(offer string) bool {
++	if len(offer) > ClovyMaxSDP || !strings.HasPrefix(offer, "v=0\r\n") {
++		return false
++	}
++	var section, audio, video string
++	for _, line := range strings.Split(offer, "\r\n") {
++		if strings.HasPrefix(line, "m=") {
++			section, _, _ = strings.Cut(line[2:], " ")
++		}
++		switch line {
++		case "a=sendonly", "a=sendrecv":
++			return false
++		case "a=recvonly", "a=inactive":
++			switch section {
++			case "audio":
++				audio = line
++			case "video":
++				video = line
++			}
++		}
++	}
++	return audio == "a=inactive" && video == "a=recvonly"
++}
++
++func (c *Client) ClovyBrowserSession(ctx context.Context, profile Profile, offer string) (string, error) {
++	c.mu.RLock()
++	verified := c.rooms[profile.Room]
++	c.mu.RUnlock()
++	if !verified || profile.ID == "" || profile.Thread == "" || !ClovyBrowserOffer(offer) {
++		return "", errors.New("unverified Dot screen session")
++	}
++
++	base := "/tbo/" + url.PathEscape(profile.ID) + "/environment"
++	status := struct {
++		Status string `json:"status"`
++	}{}
++	checkStatus := func() error {
++		return c.do(ctx, http.MethodGet, base+"/status", nil, &status)
++	}
++	if err := checkStatus(); err != nil {
++		return "", err
++	}
++	woke := status.Status == "offline"
++	if woke {
++		if err := c.do(ctx, http.MethodPost, base+"/wake", nil, nil); err != nil {
++			return "", err
++		}
++	}
++	ticker := time.NewTicker(2 * time.Second)
++	defer ticker.Stop()
++	if woke {
++		if err := checkStatus(); err != nil {
++			return "", err
++		}
++	}
++	for status.Status != "connected" {
++		select {
++		case <-ctx.Done():
++			return "", ctx.Err()
++		case <-ticker.C:
++			if err := checkStatus(); err != nil {
++				return "", err
++			}
++		}
++	}
++
++	query := url.Values{"source": {"aeon"}, "thread_id": {profile.Thread}, "aeon_id": {profile.ID}}
++	var answer dotSDP
++	err := c.doAt(ctx, "https://chatgpt.com", http.MethodPost, "/realtime/cua?"+query.Encode(), dotSDP(offer), &answer)
++	return string(answer), err
++}
+diff --git a/pkg/chatgpt/clovy_computer_test.go b/pkg/chatgpt/clovy_computer_test.go
+new file mode 100644
+index 0000000..35d18ff
+--- /dev/null
++++ b/pkg/chatgpt/clovy_computer_test.go
+@@ -0,0 +1,88 @@
++package chatgpt
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++)
++
++const viewOffer = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n"
++
++type dotScreenTransport func(*http.Request) (*http.Response, error)
++
++func (f dotScreenTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
++
++func TestClovyBrowserUsesVerifiedDotAndViewOnlySDP(t *testing.T) {
++	profile := Profile{Room: "room", ID: "dot", Thread: "thread"}
++	requests := 0
++	client := &Client{
++		Identity: Identity{Expires: time.Now().Add(time.Hour)},
++		rooms:    map[string]bool{"room": true},
++		http: &http.Client{Transport: dotScreenTransport(func(r *http.Request) (*http.Response, error) {
++			requests++
++			kind, body := "application/json", `{"status":"connected"}`
++			if r.URL.Path == "/realtime/cua" {
++				query := r.URL.Query()
++				if r.Method != "POST" || query.Get("aeon_id") != "dot" ||
++					query.Get("thread_id") != "thread" || query.Get("source") != "aeon" ||
++					r.Header.Get("Content-Type") != "application/sdp" {
++					t.Fatal("Negotiation did not use the linked Dot")
++				}
++				sdp, _ := io.ReadAll(r.Body)
++				if string(sdp) != viewOffer {
++					t.Fatal("Offer changed in transit")
++				}
++				kind, body = "application/sdp", "v=0\r\n"
++			} else if r.Method != "GET" || r.URL.Path != "/backend-api/tbo/dot/environment/status" {
++				t.Fatal("Unexpected wake or destination")
++			}
++			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {kind}},
++				Body: io.NopCloser(strings.NewReader(body))}, nil
++		})},
++	}
++	if _, err := client.ClovyBrowserSession(context.Background(), Profile{}, viewOffer); err == nil {
++		t.Fatal("Unverified room was accepted")
++	}
++	if _, err := client.ClovyBrowserSession(context.Background(), profile,
++		strings.Replace(viewOffer, "recvonly", "sendrecv", 1)); err == nil {
++		t.Fatal("An offer that sends media was accepted")
++	}
++	answer, err := client.ClovyBrowserSession(context.Background(), profile, viewOffer)
++	if err != nil || answer != "v=0\r\n" || requests != 2 {
++		t.Fatalf("Unexpected negotiation result, requests=%d, err=%v", requests, err)
++	}
++}
++
++func TestClovyBrowserChecksReadinessImmediatelyAfterWake(t *testing.T) {
++	profile := Profile{Room: "room", ID: "dot", Thread: "thread"}
++	var requests []string
++	client := &Client{
++		Identity: Identity{Expires: time.Now().Add(time.Hour)},
++		rooms:    map[string]bool{"room": true},
++		http: &http.Client{Transport: dotScreenTransport(func(r *http.Request) (*http.Response, error) {
++			path := strings.TrimPrefix(r.URL.Path, "/backend-api/tbo/dot/environment")
++			requests = append(requests, r.Method+" "+path)
++			kind, body := "application/json", `{"status":"connected"}`
++			if len(requests) == 1 {
++				body = `{"status":"offline"}`
++			}
++			if path == "/realtime/cua" {
++				kind, body = "application/sdp", "v=0\r\n"
++			}
++			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {kind}},
++				Body: io.NopCloser(strings.NewReader(body))}, nil
++		})},
++	}
++
++	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++	defer cancel()
++	_, err := client.ClovyBrowserSession(ctx, profile, viewOffer)
++	want := []string{"GET /status", "POST /wake", "GET /status", "POST /realtime/cua"}
++	if err != nil || !slices.Equal(requests, want) {
++		t.Fatalf("expected an immediate status check after wake, requests=%v, err=%v", requests, err)
++	}
++}
+diff --git a/pkg/connector/clovy_computer.go b/pkg/connector/clovy_computer.go
+new file mode 100644
+index 0000000..51686b2
+--- /dev/null
++++ b/pkg/connector/clovy_computer.go
+@@ -0,0 +1,78 @@
++package connector
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"time"
++
++	"github.com/beeper/chatgpt-dots/pkg/chatgpt"
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++	"maunium.net/go/mautrix/id"
++)
++
++func clovyComputerClient(receiver networkid.UserLoginID, logins []*bridgev2.UserLogin) *Client {
++	if receiver == "" {
++		return nil
++	}
++	for _, login := range logins {
++		if login.ID == receiver {
++			client, _ := login.Client.(*Client)
++			return client
++		}
++	}
++	return nil
++}
++
++func (c *Connector) registerClovyComputer() {
++	matrix, ok := c.bridge.Matrix.(bridgev2.MatrixConnectorWithProvisioning)
++	if !ok || matrix.GetProvisioning() == nil {
++		return
++	}
++	prov := matrix.GetProvisioning()
++	prov.GetRouter().HandleFunc("POST /v3/clovy/computer/{room}", func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Cache-Control", "no-store")
++		portal, err := c.bridge.GetPortalByMXID(r.Context(), id.RoomID(r.PathValue("room")))
++		if err != nil || portal == nil {
++			http.Error(w, "Dot room not found", http.StatusNotFound)
++			return
++		}
++		client := clovyComputerClient(portal.PortalKey.Receiver, prov.GetUser(r).GetUserLogins())
++		if client == nil {
++			http.Error(w, "Dot room not found", http.StatusNotFound)
++			return
++		}
++
++		var input struct {
++			Offer string `json:"offer"`
++		}
++		reader := http.MaxBytesReader(w, r.Body, 70<<10)
++		if json.NewDecoder(reader).Decode(&input) != nil || !chatgpt.ClovyBrowserOffer(input.Offer) {
++			http.Error(w, "A view-only WebRTC offer is required", http.StatusBadRequest)
++			return
++		}
++		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
++		defer cancel()
++		ctx, api, state, finish, err := client.reactionClient(ctx, portal, portal.PortalKey)
++		if err != nil {
++			http.Error(w, "The Dot room could not be verified", http.StatusBadGateway)
++			return
++		}
++		defer finish()
++		answer, err := api.ClovyBrowserSession(ctx, state.Profile, input.Offer)
++		if err != nil {
++			var upstream *chatgpt.HTTPError
++			message := "Dot’s cloud browser is unavailable"
++			if errors.As(err, &upstream) {
++				message = fmt.Sprintf("ChatGPT rejected the Dot viewer request (HTTP %d)", upstream.Status)
++			}
++			http.Error(w, message, http.StatusBadGateway)
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(w).Encode(map[string]string{"answer": answer})
++	})
++}
+diff --git a/pkg/connector/clovy_computer_test.go b/pkg/connector/clovy_computer_test.go
+new file mode 100644
+index 0000000..6c1f3f0
+--- /dev/null
++++ b/pkg/connector/clovy_computer_test.go
+@@ -0,0 +1,34 @@
++package connector
++
++import (
++	"testing"
++
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/bridgev2/database"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++)
++
++func TestClovyComputerClientUsesRoomOwner(t *testing.T) {
++	first, second := &Client{}, &Client{}
++	logins := []*bridgev2.UserLogin{
++		{UserLogin: &database.UserLogin{ID: "first"}, Client: first},
++		{UserLogin: &database.UserLogin{ID: "second"}, Client: second},
++		{UserLogin: &database.UserLogin{ID: "disconnected"}},
++	}
++	for _, tc := range []struct {
++		receiver networkid.UserLoginID
++		want     *Client
++	}{
++		{"first", first},
++		{"second", second},
++		{"unowned", nil},
++		{"disconnected", nil},
++		{"", nil},
++	} {
++		t.Run(string(tc.receiver), func(t *testing.T) {
++			if got := clovyComputerClient(tc.receiver, logins); got != tc.want {
++				t.Fatal("viewer did not select the linked login for the room owner")
++			}
++		})
++	}
++}
+diff --git a/pkg/connector/connector.go b/pkg/connector/connector.go
+index 8cabf92..1e4aaa8 100644
+--- a/pkg/connector/connector.go
++++ b/pkg/connector/connector.go
+@@ -42,6 +42,7 @@ func (c *Connector) Start(context.Context) error {
+ 		return errors.New("ChatGPT Dots requires split portals and synchronous, unbuffered portal events")
+ 	}
+ 	c.registerClovyHistory()
++	c.registerClovyComputer()
+ 	return c.registerConfirmationCommands()
+ }
+ 

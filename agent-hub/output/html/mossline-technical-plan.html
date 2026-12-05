@@ -1,0 +1,615 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mossline · Technical build plan</title>
+<!--
+The setup preview uses Clovy's Home gradient. MIT License.
+Copyright (c) 2026 Open Software Network
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+<style>
+:root {
+  color-scheme: light;
+  --canvas: #f0f4f0;
+  --paper: #fafcf9;
+  --ink: #1b2820;
+  --muted: #4a5d53;
+  --line: #cdd9cf;
+  --accent: #265943;
+  --soft: #e4eee6;
+  --screen: #17362b;
+  --on-screen: #f4f9f5;
+  --screen-line: #577365;
+  font-family: -apple-system, BlinkMacSystemFont, "Hedvig Letters Sans", "Segoe UI", sans-serif;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-padding-top: 20px; }
+body { margin: 0; background: var(--canvas); color: var(--ink); font-size: 15px; line-height: 1.62; }
+a { color: var(--accent); text-underline-offset: 3px; }
+a:focus-visible, button:focus-visible, summary:focus-visible { outline: 3px solid var(--accent); outline-offset: 4px; }
+button { font: inherit; }
+code, pre { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; }
+code { font-size: .88em; overflow-wrap: anywhere; }
+p, ul, ol { margin: .65rem 0; }
+ul, ol { padding-left: 1.25rem; }
+li + li { margin-top: .35rem; }
+h1, h2, h3 { line-height: 1.16; margin: 0; }
+h1, h2 { font-family: Georgia, "Iowan Old Style", serif; font-weight: 400; letter-spacing: -.035em; }
+h2 { font-size: clamp(29px, 4vw, 42px); margin-bottom: 16px; }
+h3 { font-size: 17px; margin: 0 0 .55rem; }
+.shell { max-width: 1260px; margin: auto; padding: 0 clamp(16px, 4vw, 56px); }
+.top { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 19px 0; border-bottom: 1px solid var(--line); }
+.brand { font-family: Georgia, serif; font-size: 25px; color: var(--accent); letter-spacing: -.04em; }
+.top span:last-child { font-size: 13px; color: var(--muted); }
+.hero { padding: clamp(25px, 5vw, 52px) 0 30px; display: grid; grid-template-columns: .92fr 1.08fr; gap: clamp(18px, 4vw, 42px); align-items: center; }
+h1 { font-size: clamp(43px, 6vw, 76px); max-width: 10ch; }
+.intro { max-width: 47ch; color: var(--muted); font-size: 17px; }
+.architecture { background: var(--screen); color: var(--on-screen); border-radius: 18px 18px 18px 5px; padding: clamp(17px, 3vw, 27px); margin: 0; }
+.architecture figcaption { margin-bottom: 9px; font-weight: 650; }
+.bus { display: grid; grid-template-columns: 1fr auto 1fr; gap: 8px; align-items: center; }
+.node { border: 1px solid var(--screen-line); border-radius: 7px; min-width: 0; padding: 8px 10px; line-height: 1.35; }
+.node span, .subnode span { display: block; font-size: 12px; color: #c5d9ce; margin-top: 3px; }
+.tree { margin: 10px 0 0 50%; border-left: 1px solid var(--screen-line); padding: 0 0 0 12px; display: grid; gap: 5px; }
+.subnode { line-height: 1.3; font-size: 14px; }
+.tree-caption { margin: 12px 0 0; font-size: 12px; color: #c5d9ce; }
+.layout { display: grid; grid-template-columns: 168px minmax(0, 1fr); gap: clamp(17px, 4vw, 45px); align-items: start; padding-bottom: 56px; }
+.sidebar { position: sticky; top: 16px; border-top: 1px solid var(--line); padding: 11px 0; }
+.sidebar a { display: block; text-decoration: none; padding: 5px 9px; border-radius: 6px; color: var(--muted); font-size: 13px; }
+.sidebar a:hover { background: var(--soft); color: var(--ink); }
+.tools { display: flex; gap: 8px; margin: 12px 0 0; flex-wrap: wrap; }
+.tools button, .copy { padding: 4px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--accent); cursor: pointer; font-size: 12px; }
+.tools button:hover, .copy:hover { background: var(--soft); }
+main { min-width: 0; }
+section { border-top: 1px solid var(--line); padding: 24px 0 26px; }
+.lede { max-width: 74ch; margin: -3px 0 15px; color: var(--muted); }
+.columns { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.note, .panel { background: var(--paper); border: 1px solid var(--line); border-radius: 11px; padding: 13px 16px; }
+.note { border-left: 3px solid var(--accent); }
+.note p:first-child, .panel p:first-child { margin-top: 0; }
+.note p:last-child, .panel p:last-child { margin-bottom: 0; }
+.muted, .sources { color: var(--muted); }
+.sources { font-size: 13px; }
+.setup-preview {
+  --brand: #3f812f;
+  --brand-wash: #5a7c56;
+  position: relative;
+  isolation: isolate;
+  max-width: 660px;
+  margin: 0 auto 16px;
+  padding: clamp(20px, 4vw, 38px);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  overflow: hidden;
+  background: var(--paper);
+}
+.setup-preview::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    transparent 30%,
+    color-mix(in oklch, var(--brand) 1.5%, transparent) 55%,
+    color-mix(in oklch, var(--brand) 6%, transparent) 78%,
+    color-mix(in oklch, var(--brand) 14%, transparent) 100%
+  );
+}
+.setup-preview header { text-align: center; }
+.setup-preview h3 { font: 400 clamp(26px, 4vw, 36px)/1.16 Georgia, serif; letter-spacing: -.035em; margin: 8px 0; }
+.setup-preview p { color: var(--muted); }
+.setup-kicker { font-size: 12px; }
+.setup-progress { display: flex; gap: 5px; max-width: 190px; margin: 0 auto 18px; }
+.setup-progress i { flex: 1; background: var(--line); height: 3px; border-radius: 999px; }
+.setup-progress i[data-reached="true"] { background: var(--accent); }
+.setup-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; margin: 17px 0 12px; }
+.setup-options button, .setup-back { min-height: 40px; border: 1px solid var(--line); border-radius: 9px; background: var(--paper); color: var(--ink); cursor: pointer; }
+.setup-options button[aria-pressed="true"] { border-color: var(--accent); background: var(--soft); color: var(--accent); }
+.setup-body { padding: 10px 0; min-height: 118px; }
+.setup-body strong { display: block; }
+.setup-body p { margin-top: 4px; }
+.setup-actions { display: grid; gap: 6px; }
+.setup-primary { min-height: 43px; border: 0; border-radius: 10px; background: var(--accent); color: var(--paper); font-weight: 650; cursor: pointer; }
+.setup-back { background: transparent; border-color: transparent; font-size: 13px; color: var(--accent); }
+@media (prefers-color-scheme: dark) {
+  .setup-preview::before {
+    background: linear-gradient(
+      to bottom,
+      transparent 0%,
+      transparent 35%,
+      color-mix(in oklch, var(--brand-wash) 3%, transparent) 62%,
+      color-mix(in oklch, var(--brand-wash) 8%, transparent) 100%
+    );
+  }
+}
+details { background: var(--paper); border: 1px solid var(--line); border-radius: 9px; margin: 9px 0; }
+summary { cursor: pointer; font-weight: 650; padding: 11px 14px; }
+summary::marker { color: var(--accent); }
+.inside { padding: 0 15px 13px; }
+.table-wrap { overflow: auto; }
+table { width: 100%; border-collapse: collapse; text-align: left; line-height: 1.48; font-size: 14px; }
+th, td { padding: 9px 11px; vertical-align: top; border-bottom: 1px solid var(--line); }
+th { font-weight: 650; color: var(--accent); }
+tbody tr:last-child td { border-bottom: 0; }
+.table-wrap td:first-child { min-width: 114px; }
+.codebox { position: relative; }
+pre { overflow: auto; background: var(--soft); border-radius: 7px; padding: 11px 65px 11px 12px; font-size: 12px; line-height: 1.55; }
+pre code { font-size: inherit; overflow-wrap: normal; }
+.copy { position: absolute; top: 6px; right: 6px; }
+.steps { padding-left: 0; list-style: none; counter-reset: phase; }
+.steps li { counter-increment: phase; margin: 0; padding: 12px 0 12px 37px; border-bottom: 1px solid var(--line); position: relative; }
+.steps li::before { content: counter(phase); position: absolute; top: 12px; left: 0; display: grid; place-items: center; width: 25px; height: 25px; border-radius: 50%; background: var(--soft); color: var(--accent); font-weight: 650; }
+.steps li:last-child { border-bottom: 0; }
+.steps strong { display: block; }
+.end { border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; padding: 16px 0 27px; }
+@media (max-width: 850px) {
+  .hero { grid-template-columns: 1fr; }
+  h1 { max-width: none; }
+  .layout { grid-template-columns: 1fr; }
+  .sidebar { position: static; display: flex; flex-wrap: wrap; gap: 3px; }
+  .tools { margin: 4px 0; }
+}
+@media (max-width: 570px) {
+  .columns { grid-template-columns: 1fr; }
+  .tree { margin-left: 13px; }
+  th, td { padding: 7px; }
+}
+@media (prefers-color-scheme: dark) {
+  :root { color-scheme: dark; --canvas: #18231e; --paper: #202e26; --ink: #eff5ef; --muted: #c2d1c6; --line: #3e5548; --accent: #a8d5b6; --soft: #283d30; --screen: #112c22; }
+}
+@media print {
+  .sidebar, .copy { display: none; }
+  .layout { display: block; }
+  .hero { display: block; }
+  .architecture { margin-top: 20px; }
+  section { break-inside: auto; }
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="top"><span class="brand">Mossline</span><span>Clovy-based local Mac app</span></header>
+  <div class="hero">
+    <div>
+      <h1>Technical build plan</h1>
+      <p class="intro">Use Clovy’s source as the base for one inbox with four existing agent chats. Run the slim Tauri app locally during development, then package the proven app as Mossline.app.</p>
+    </div>
+    <figure class="architecture">
+      <figcaption>What runs on the Mac</figcaption>
+      <div class="bus">
+        <div class="node"><strong>Clovy inbox UI</strong><span>React in a Tauri development window</span></div>
+        <span aria-hidden="true">⇄</span>
+        <div class="node"><strong>Python inbox service</strong><span>Loopback HTTP, SQLite, event stream</span></div>
+      </div>
+      <div class="tree">
+        <div class="subnode">iMessage CLI <span>One reader for Instinct and Fo</span></div>
+        <div class="subnode">Nuncio <span>Grok Bot, existing Keychain session</span></div>
+        <div class="subnode">Synapse + Dots bridge <span>One confirmed Matrix room for Dot</span></div>
+      </div>
+      <p class="tree-caption">The inbox service and storage stay on this Mac. Connectors reach their existing providers.</p>
+    </figure>
+  </div>
+  <div class="layout">
+    <nav class="sidebar" aria-label="Plan sections">
+      <a href="#sequence">Implementation order</a>
+      <a href="#files">Files and entry points</a>
+      <a href="#clovy-scope">Clovy source scope</a>
+      <a href="#ui">UI specification</a>
+      <a href="#activity">Activity and effects</a>
+      <a href="#onboarding">Connect your agents</a>
+      <a href="#api">Local API and storage</a>
+      <a href="#connectors">Connector wiring</a>
+      <a href="#verification">Tests and measurements</a>
+      <a href="#packaging">Mac app packaging</a>
+      <div class="tools" hidden><button id="expand" type="button" hidden>Expand all</button><button id="collapse" type="button" hidden>Collapse all</button></div>
+    </nav>
+    <main>
+      <section id="sequence" aria-labelledby="sequence-title">
+        <h2 id="sequence-title">Implementation order</h2>
+        <p class="lede">The pinned Clovy checkout is on branch <code>codex/mossline-desktop</code>. The existing browser sample and footage serve as a reference for flows and connector contracts. Beeper-free iMessage and Dot on local Synapse still need live verification.</p>
+        <ol class="steps">
+          <li><strong>Launch a focused desktop window.</strong> Trim Clovy’s startup and build paths to one Tauri window. Mount the Home surface with four sample threads, the three setup flows, and the local orb. Exercise it with Computer Use before connecting accounts.</li>
+          <li><strong>Run the first real messages.</strong> Add the database, adapter boundary, and event feed. Wire standalone iMessage first and prove a round trip for each confirmed chat with Beeper Desktop closed.</li>
+          <li><strong>Connect Grok and Dot.</strong> Reuse the Nuncio CLI mapping. Bring up local Synapse and verify the Dot provisioning client before requesting a ChatGPT sign-in. Publish per-agent health in the same Connections view.</li>
+          <li><strong>Use it as the inbox.</strong> Exercise ordinary chats in the local desktop development window. Close and reopen it, restart the service, and test sleep and wake. Polish the UI with real long replies and measure idle and active resource use.</li>
+          <li><strong>Package the proven build.</strong> Carry over the UI, connectors, data, and settings. Verify the packaged window with Computer Use after the local pilot passes.</li>
+        </ol>
+      </section>
+
+      <section id="files" aria-labelledby="files-title">
+        <h2 id="files-title">Files and entry points</h2>
+        <p class="lede">Desktop entry points are in the Clovy checkout. The current inbox workspace holds the browser sample, connector baseline, and technical plan.</p>
+        <div class="table-wrap" tabindex="0" aria-label="File implementation map">
+        <table>
+          <thead><tr><th scope="col">Path</th><th scope="col">Implementation</th></tr></thead>
+          <tbody>
+            <tr><td><code>inbox_server.py</code></td><td>Reuse the existing Python service and connector logic. Keep the listener on loopback and preserve host, origin and session checks for existing clients. Add the versioned commands and event stream as connector work lands.</td></tr>
+            <tr><td><code>mossline/store.py</code><br><code>mossline/migrations/001_initial.sql</code></td><td>Implement schema application, paginated history, local search, drafts, sync checkpoints, send intents, and ordered UI events.</td></tr>
+            <tr><td><code>mossline/sync.py</code><br><code>mossline/connectors/</code></td><td>Run the provider loops and outbound dispatcher. Add <code>base.py</code>, <code>imessage.py</code>, <code>nuncio.py</code>, and <code>matrix_dot.py</code>. Keep subprocess parsing inside the adapters.</td></tr>
+            <tr><td><code>src/main.tsx</code><br><code>src/mossline/</code></td><td>Mount a focused React inbox in Clovy. Put provider-independent conversation state, setup screens, the extracted Home view, and the wait animation adapter here. Use the pinned upstream orb engine and the current <code>orb.js</code> timing rules.</td></tr>
+            <tr><td><code>tests/</code><br><code>README.md</code></td><td>Add Python store, HTTP, and adapter tests with sanitized fixtures. Document the launch command, local data, connector setup, and how to replay the checks.</td></tr>
+            <tr><td><code>desktop/</code><br><code>scripts/mossline-desktop.mjs</code><br><code>vite.config.ts</code></td><td>The new lean Tauri entry uses Clovy’s WebView stack. The dev runner owns the main window, Vite and the local inbox service. It stages Cargo work under <code>.mossline/</code> while leaving the upstream lockfiles intact.</td></tr>
+          </tbody>
+        </table>
+        </div>
+        <p class="sources">The local checkout is pinned to <code>8fed7acb51622d36bfaaa056f43931015dfd5d72</code>.</p>
+      </section>
+
+      <section id="clovy-scope" aria-labelledby="clovy-scope-title">
+        <h2 id="clovy-scope-title">Clovy source scope</h2>
+        <div class="table-wrap" tabindex="0" aria-label="Clovy migration scope">
+          <table>
+            <thead><tr><th scope="col">Area</th><th scope="col">What changes</th></tr></thead>
+            <tbody>
+              <tr><td>Home and composer</td><td>Extract the Home markup and composer from <code>AgentWorkspace.tsx</code>. Keep the exact Sage wash in both themes, the expanding pill, and Clovy’s transcript spacing. Start with text input. Pull editor features in only when they serve the inbox.</td></tr>
+              <tr><td>Sidebar, activity and setup</td><td>Reuse Clovy’s sidebar treatment, <code>ThinkingAndTools.tsx</code> disclosures and <code>StepChrome.tsx</code> cards. Replace the workspace and session lists with four existing conversations, and replace Clovy account setup with iMessage, Dot and Grok. Show only verified provider activity.</td></tr>
+              <tr><td>Frontend entry</td><td>Mount the Mossline inbox in <code>src/main.tsx</code>. Cut the stock <code>src/app/App.tsx</code> workspace imports, experimental startup actions and background prefetches. Keep theme, font scale and the primitives used by the new inbox.</td></tr>
+              <tr><td>Native entry and build</td><td>The Mossline launch script builds <code>desktop/</code> instead of calling the stock Clovy launcher. It uses one Tauri window with a separate app identity. The Clovy API build, agent sidecar, browser extension, helper preparation, HUD windows and release updater are excluded from that path.</td></tr>
+              <tr><td>Feature scope</td><td>Leave dictation, meeting recording and notes, model picker and billing, projects, skills, routines, companion sync and the bundled computer-control runtime out of the pilot. Desktop QA still uses Computer Use from Codex on the actual Mossline window.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>The new entry points and app screens are in the Clovy checkout. Once the guarded native pilot launches, verify its process tree and appearance, then prune any unreachable source or assets that are still worth removing. Keep the inherited package manager and Clovy’s MIT notice.</p>
+        <p class="sources"><a href="https://github.com/open-software-network/os-clovy/blob/8fed7acb51622d36bfaaa056f43931015dfd5d72/src/components/agent/AgentWorkspace.tsx">Agent Workspace</a> · <a href="https://github.com/open-software-network/os-clovy/blob/8fed7acb51622d36bfaaa056f43931015dfd5d72/scripts/tauri-before-dev.mjs">Development bootstrap</a> · <a href="https://github.com/open-software-network/os-clovy/blob/8fed7acb51622d36bfaaa056f43931015dfd5d72/src-tauri/build.rs">Native build hooks</a></p>
+      </section>
+
+      <section id="ui" aria-labelledby="ui-title">
+        <h2 id="ui-title">UI specification</h2>
+        <div class="columns">
+          <div class="panel">
+            <h3>Clovy inbox layout</h3>
+            <p>Start from the Clovy window, sidebar styling, and Home conversation. Show just Instinct, Fo, Dot and Grok Bot in the conversation list. Put Connections and appearance controls within reach.</p>
+            <p>Keep the destination visible above the transcript and the composer visible while scrolling. At narrow widths use a conversation list and a clear back action.</p>
+          </div>
+          <div class="panel">
+            <h3>Clovy styling</h3>
+            <p>Reuse the exact Agent Home bottom-gradient rules and default Sage palette. Keep both upstream light and dark variants and scope the gradient to the conversation canvas. Keep the single-line pill, ring and shadow, and multiline layout. Wire Clovy’s composer to Mossline’s draft and send handlers.</p>
+            <p>Use roughly 15 px transcript text with 1.5 line height and keep lines under 75 characters at wide widths. Give message status and connection recovery explicit text. Keep the user’s view anchored while older pages load and show “New messages” when they’re reading above the bottom.</p>
+          </div>
+        </div>
+        <p>Preserve per-chat drafts, keyboard navigation, unread state, and a local text search. Render message text safely, with plain text as the starting renderer. Connections shows the selected chat, last successful sync, permission or login state, and the needed action.</p>
+        <p class="sources">Record source revisions and retain the applicable MIT notices. <a href="https://github.com/open-software-network/os-clovy/blob/8fed7acb51622d36bfaaa056f43931015dfd5d72/src/styles/app.css#L346-L379">Clovy Home gradient</a> · <a href="https://github.com/open-software-network/os-clovy/blob/8fed7acb51622d36bfaaa056f43931015dfd5d72/src/styles/app.css#L19839-L19885">Clovy Home composer</a> · <a href="https://github.com/open-software-network/os-clovy/blob/8fed7acb51622d36bfaaa056f43931015dfd5d72/src/lib/brand.ts#L25-L41">Sage palette</a></p>
+      </section>
+
+      <section id="activity" aria-labelledby="activity-title">
+        <h2 id="activity-title">Activity and effects</h2>
+        <p class="lede">Clovy supplies the transcript behavior and Libraries.dev supplies the animated indicator. Mossline’s connectors determine which activity the transcript can show.</p>
+        <div class="columns">
+          <div class="panel">
+            <h3>Clovy tool rows</h3>
+            <p>Adapt <code>AgentToolStack</code> into a small <code>ActivityStack.tsx</code>. Keep the compact disclosure, status and failure count. Follow Clovy’s fold rule: above three rows, group settled actions if at least two are settled, and leave running actions in view. Expand a row only when there is a provider-supplied detail to read.</p>
+            <p class="sources"><a href="https://github.com/open-software-network/os-clovy/blob/8fed7acb51622d36bfaaa056f43931015dfd5d72/src/components/agent/chat-turns/ThinkingAndTools.tsx">Clovy Thinking and Tools source</a></p>
+          </div>
+          <div class="panel">
+            <h3>Libraries.dev Thinking Orb</h3>
+            <p>Put one 20 px orb beside the active status in the open thread. For a plain reply wait, choose a starting motion from the stable send ID, then change it at most twice on a long wait. Leave the visible status at “Waiting for reply.” Use <code>composing</code> for verified typing or streaming and <code>searching</code> for a reported search.</p>
+            <p>Keep the orb decorative when it sits next to a readable status. Its 2D canvas pauses offscreen and in hidden tabs and has a static reduced-motion state. Keep sidebar and settled rows static. Compare idle and active CPU with the orb enabled and disabled.</p>
+            <p class="sources"><a href="https://libraries.dev/orbs">Thinking Orbs playground</a> · <a href="https://github.com/Jakubantalik/Libraries.dev/blob/c9cc4e844badfb90c5998ec246f2919240d80131/packages/thinking-orbs/README.md#accessibility--performance">Orb performance and accessibility</a></p>
+          </div>
+        </div>
+        <details>
+          <summary>Orb motion rules</summary>
+          <div class="inside">
+            <ul>
+              <li><strong>First 700 ms.</strong> Show the plain send status. Show the orb only if a confirmed reply wait lasts beyond this point.</li>
+              <li><strong>700 ms to 12 s.</strong> Pick <code>working</code>, <code>solving</code>, or <code>breathing</code> as motion from a stable hash of the send ID. This varies between messages and stays stable across rerenders.</li>
+              <li><strong>12 s and 35 s.</strong> Rotate once to another preset, then settle to slower <code>breathing</code>. Use elapsed time since dispatch. For example, a longer Fo reply gets a couple of visual changes without implying that Fo started a new task.</li>
+              <li><strong>Provider signals override the timer.</strong> Show a reported typing, streaming, or search state as long as it is current. Stop the pending animation on reply, failure, or a reported request for input. A queued send stays labeled “Queued.”</li>
+            </ul>
+            <p>The current selector lives in <code>orb.js</code>. The active thread owns the timer. As adapters expose activity, subscribe to the same send and activity updates. Test stable selection, both elapsed-time transitions, real-event priority, and stopping when the reply arrives.</p>
+          </div>
+        </details>
+        <details open>
+          <summary>What each connector can show</summary>
+          <div class="inside">
+            <ul>
+              <li><strong>Instinct and Fo.</strong> Show send state, waiting for a reply, and the reply itself. The pinned iMessage route gives us chat messages and their events. Keep tool rows absent unless a future connector supplies structured activity.</li>
+              <li><strong>Grok.</strong> The installed Nuncio exposes transcript updates and owner-action cards. It can report bot-level running state via <code>team --json</code>. Use streaming flags when present and cards as “Needs you” with a link to Grok. Confirm how to correlate any live bot state to this chat before using it on a specific message.</li>
+              <li><strong>Dot.</strong> Map verified Matrix typing to “Typing” and supported task cards to status rows. Surface confirmation polls as “Needs you.” Resolve them in the provider in the pilot. Verify each event through the linked local bridge.</li>
+            </ul>
+            <p>Start by mapping waiting states from <code>send.state</code>. Verify richer activity after that connector’s message round trip. For real cards or tasks, use <code>activity.upsert</code> in the existing event stream, keyed by provider, target and upstream item ID. Load settled rows with the transcript, reconcile updates into the same row, and render search or tool labels only when a provider supplies them. Test that a text-only chat stays text-only and that card replay does not duplicate rows.</p>
+            <p class="sources"><a href="https://github.com/Nuncio-hq/grokbot-cli">Nuncio CLI</a> · <a href="https://github.com/beeper/chatgpt-dots#features">Dot bridge features</a></p>
+          </div>
+        </details>
+        <details>
+          <summary>Libraries.dev catalog review</summary>
+          <div class="inside table-wrap" tabindex="0" aria-label="Libraries.dev component selection">
+            <table>
+              <thead><tr><th scope="col">Effect or kit</th><th scope="col">Fit for Mossline</th></tr></thead>
+              <tbody>
+                <tr><td><a href="https://libraries.dev/orbs">Thinking Orbs</a></td><td>First pick for the active status row. Use the 64 px variant only if a future dedicated agent view needs it.</td></tr>
+                <tr><td><a href="https://libraries.dev/beam">Border Beam</a></td><td>Test one short pulse for a new “Needs you” card. Keep the text label and reduced-motion state.</td></tr>
+                <tr><td><a href="https://libraries.dev/gooey">Gooey</a></td><td>Optional for one composer control that expands, such as the attachment tray once attachments ship.</td></tr>
+                <tr><td><a href="https://libraries.dev/bots">Bot Avatars</a></td><td>Optional for a future agent profile or picker. The inbox sidebar uses identifiable, static avatars.</td></tr>
+                <tr><td><a href="https://libraries.dev/voice">Voice Glow</a> and <a href="https://libraries.dev/voice-ring">Voice Ring</a></td><td>Good candidates for future live audio. Glow fits the listening composer edge. Ring fits a dedicated call view. Both need actual audio levels.</td></tr>
+                <tr><td><a href="https://libraries.dev/image">Image FX</a></td><td>Revisit when a connector reports image generation progress. It uses WebGL and has a <code>three</code> peer dependency.</td></tr>
+                <tr><td><a href="https://libraries.dev/metal">Liquid Metal</a> and <a href="https://libraries.dev/waves">Distortion Waves</a></td><td>Leave out of the everyday chat flow. Their chrome and screen-transition effects would compete with Clovy’s wash.</td></tr>
+                <tr><td><a href="https://libraries.dev/magnetic">Magnetic UI</a>, <a href="https://libraries.dev/voice-position">Voice Position</a>, <a href="https://libraries.dev/mood-recognition">Mood Recognition</a></td><td>Separate sensor or inference models for magnet tracking, spatial audio, or interaction signals. The inbox has no need for them.</td></tr>
+              </tbody>
+            </table>
+            <p class="sources">The published UI packages use MIT. The ML models and kits have separate terms. The Thinking Orb plan uses the published React package and its built-in states. <a href="https://libraries.dev/how-to-use">Complete catalog</a> · <a href="https://libraries.dev/terms">Terms and licenses</a></p>
+          </div>
+        </details>
+      </section>
+
+      <section id="onboarding" aria-labelledby="onboarding-title">
+        <h2 id="onboarding-title">Connect your agents</h2>
+        <p class="lede">Adapt Clovy’s welcome-card layout, serif titles, Sage progress segments, and one clear primary action. On first launch, show the connectors already available and let the user start with whichever one they want.</p>
+        <div class="setup-preview" id="setup-preview">
+          <header>
+            <div class="setup-progress" aria-hidden="true"><i></i><i></i><i></i></div>
+            <span class="setup-kicker">Setup walkthrough · sample states</span>
+            <h3>Bring your agents together</h3>
+            <p>Choose where to start.</p>
+          </header>
+          <div class="setup-options" aria-label="Preview a connector">
+            <button type="button" data-setup="imessage" aria-pressed="true">iMessage</button>
+            <button type="button" data-setup="dot" aria-pressed="false">ChatGPT Dot</button>
+            <button type="button" data-setup="grok" aria-pressed="false">Grok Bot</button>
+          </div>
+          <div class="setup-body" aria-live="polite">
+            <strong id="setup-heading">Use your existing Messages account</strong>
+            <p id="setup-description">Connect iMessage once for both Instinct and Fo.</p>
+          </div>
+          <div class="setup-actions">
+            <button class="setup-primary" id="setup-next" type="button">Preview permission check</button>
+            <button class="setup-back" id="setup-back" type="button" hidden>Back</button>
+          </div>
+        </div>
+        <details open>
+          <summary>What happens on the real screens</summary>
+          <div class="inside">
+            <ol>
+              <li><strong>Check what’s ready.</strong> Probe Apple Messages access, Nuncio’s existing Keychain sign-in, and the local Dot bridge. Keep the inbox usable while the checks run. Use “Connect,” “Check again,” or “Open inbox” as the next action. Let people dismiss setup and resume each route from Connections.</li>
+              <li><strong>iMessage for Instinct and Fo.</strong> Check only the permissions the standalone CLI needs, and point to the exact macOS permission that blocks the connection. Recheck when returning from Settings. Then present the two candidate chats side by side or allow one to be added first. Remember each confirmed chat ID separately.</li>
+              <li><strong>Grok Bot.</strong> Reuse a verified Nuncio account and offer its existing bots. For an expired session, the local service starts one <code>grokbot login --no-browser --json</code> attempt, extracts the provider sign-in URL from its initial status output, and shows it as a button. Open it in the Codex in-app browser during the pilot. Wait for the CLI to finish, recheck the account, then confirm the bot.</li>
+              <li><strong>ChatGPT Dot.</strong> After local Synapse and the bridge are healthy, offer the ChatGPT sign-in only when the compatible provisioning flow passes its test. Show a precise setup state until then. After sign-in, verify the primary Dot room and show history from the link date.</li>
+              <li><strong>Open the first chat.</strong> Mark a route ready after target confirmation and a successful history read or verified empty result. Take the user directly to that chat. Keep remaining connectors available in Connections and let the user choose when to send the first message.</li>
+            </ol>
+            <p>Use the Connections dialog in <code>inbox.js</code> for first run and reconnection. For the live routes, keep one in-progress auth attempt per connector in the local service, with cancellation and an expiry. Surface <code>checking</code>, <code>permission_required</code>, <code>login_required</code>, <code>choose_target</code>, <code>ready</code>, and <code>setup_unavailable</code>, plus a specific next action. Persist confirmed targets and refresh connection state on reopen.</p>
+            <p class="sources"><a href="https://github.com/open-software-network/os-clovy/blob/8fed7acb51622d36bfaaa056f43931015dfd5d72/src/components/onboarding/StepChrome.tsx">Clovy welcome card and actions</a> · <a href="https://github.com/open-software-network/os-clovy/blob/8fed7acb51622d36bfaaa056f43931015dfd5d72/src/components/onboarding/OnboardingFlow.tsx#L154-L187">Clovy progress segments</a> · <a href="https://github.com/Nuncio-hq/grokbot-cli">Nuncio sign-in</a></p>
+          </div>
+        </details>
+      </section>
+
+      <section id="api" aria-labelledby="api-title">
+        <h2 id="api-title">Local API and storage</h2>
+        <p class="lede">During development, the launch script owns the Tauri window, Vite, and one loopback inbox service. Vite proxies the inbox routes. The service accepts writes from its own origin and the exact configured loopback frontend origin. The planned service owns SQLite and provider access.</p>
+        <details open>
+          <summary>HTTP and event contracts</summary>
+          <div class="inside table-wrap" tabindex="0" aria-label="HTTP endpoint contracts">
+            <table>
+              <thead><tr><th scope="col">Route</th><th scope="col">Request and response</th></tr></thead>
+              <tbody>
+                <tr><td><code>GET /api/v1/inbox?agent=fo</code></td><td>One read transaction returns <code>{revision, conversations, selected}</code>. Each summary includes <code>agent</code>, <code>status</code>, <code>unread</code>, <code>lastMessage</code>, and <code>lastSyncAt</code>. <code>selected</code> includes the latest 50 rows, an older-page cursor, and the saved draft.</td></tr>
+                <tr><td><code>GET /api/v1/messages/fo?before=…&amp;limit=50</code></td><td>Return <code>{items, nextBefore}</code>. Cap at 100. Use an opaque keyset cursor from message time and local row ID to break ties.</td></tr>
+                <tr><td><code>POST /api/v1/messages/fo</code></td><td><code>{clientId, text}</code>, with a UUID and 1–10,000 characters. Write the intent first. Return HTTP 202 with <code>{clientId, state}</code>. Same ID and payload returns the existing receipt. Same ID with changed payload returns 409.</td></tr>
+                <tr><td><code>PUT /api/v1/drafts/fo</code><br><code>PUT /api/v1/read/fo</code></td><td><code>{text}</code> for the saved draft, and <code>{throughMessageId}</code> for a monotonic local read position. Check the ID belongs to the confirmed conversation. Return the stored draft or the updated read position and unread count.</td></tr>
+                <tr><td><code>GET /api/v1/search?q=…&amp;agent=fo</code></td><td>Search locally cached text, with optional agent and pagination. Bound the query and result count. Return message IDs for transcript navigation.</td></tr>
+                <tr><td><code>POST /api/v1/connections/{provider}/check</code><br><code>POST /api/v1/connections/{provider}/login</code></td><td>Queue a probe or begin one provider-supported attempt. Return <code>{state, nextAction, attemptId?}</code>. For a browser step, provide the validated <code>signInUrl</code> for that attempt only. Offer explicit cancellation by attempt ID. Send updated state over <code>connection.state</code>.</td></tr>
+                <tr><td><code>GET /api/v1/connections/fo/targets</code><br><code>PUT /api/v1/connections/fo/target</code></td><td>Return <code>{items: [{targetId, label}]}</code> for eligible matches. Accept <code>{targetId}</code> after explicit selection. Revalidate it against the adapter before saving. Hide old-target history from the new thread and block sends queued for the earlier target. Reload the inbox snapshot.</td></tr>
+                <tr><td><code>GET /api/v1/events?after=…</code></td><td>One SSE stream per view with <code>id: revision</code> and events <code>message.upsert</code>, <code>send.state</code>, <code>connection.state</code>, and <code>read.changed</code>. Reconnect using <code>Last-Event-ID</code>. A stale cursor emits <code>reset</code> and the client reloads a snapshot. Send a 20 s heartbeat.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </details>
+        <details>
+          <summary>SQLite schema and restart behavior</summary>
+          <div class="inside">
+            <div class="codebox"><pre><code>conversation(agent PK, provider, target_id, display_name, last_read_message_id)
+message(id PK, agent FK, provider, target_id, external_id, sent_at_ms, direction, text)
+  UNIQUE(provider, target_id, external_id)
+  INDEX(agent, sent_at_ms, id)
+sync_state(provider, target_id, cursor, last_ok_ms, status, history_complete)
+  PRIMARY KEY(provider, target_id)
+outbox(client_id PK, agent, target_id, text, state, provider_receipt, created_at_ms)
+draft(agent PK, text, updated_at_ms)
+ui_event(revision INTEGER PRIMARY KEY AUTOINCREMENT, kind, agent, data_json)</code></pre></div>
+            <ul>
+              <li>Use local SQLite in WAL mode with parameterized SQL and one serialized write path. Commit messages, sync position, and UI events in the same transaction. Publish only after commit. Bound the UI event log to the newest 5,000 revisions for the pilot.</li>
+              <li>On send, capture the confirmed target ID. Transition <code>pending → dispatching → accepted</code>. Preserve a provider’s distinct <code>queued</code> receipt. Explicit pre-dispatch failure may become <code>failed</code>. A timeout, ambiguous response, or crash after dispatch becomes <code>unknown</code> and waits for reconciliation or user review.</li>
+              <li>Match outgoing history against a provider message ID or deterministic provider correlation where available. Keep uncertain sends visible when correlation is unavailable. A repeat HTTP request with the same client ID does not dispatch again. Never treat matching text alone as proof of delivery.</li>
+              <li>Use a private directory under <code>~/Library/Application Support/Mossline/</code>. Put inbox data, connector config, and state in separate subdirectories. Keep secrets in Keychain or provider-managed storage. Require the existing local session for all API calls and the local <code>Origin</code> for every write, including <code>PUT</code>. Keep credentials, bodies, and provider responses out of ordinary logs.</li>
+            </ul>
+          </div>
+        </details>
+      </section>
+
+      <section id="connectors" aria-labelledby="connectors-title">
+        <h2 id="connectors-title">Connector wiring</h2>
+        <p class="lede">One service-owned worker per provider. The connector interface is <code>probe()</code>, <code>targets(agent)</code>, <code>read(target, cursor)</code>, and <code>send(target, text)</code>. Normalize every batch to stable upstream IDs before storing it.</p>
+        <details open>
+          <summary>Instinct and Fo · standalone iMessage</summary>
+          <div class="inside">
+            <p>Use the installed <code>imessage-cli 0.26.3</code> by configured absolute path. Resolve two existing one-to-one chats from the signed-in Apple Messages account. Confirm exact handles or chat IDs and reject group or SMS/RCS candidates. Disable sending if the result is ambiguous. Use Fo’s existing contact from the earlier test.</p>
+            <div class="codebox"><pre><code>imessage-cli --data-dir "$IMESSAGE_STATE" --no-use-secondary-instance --no-events --json chats
+imessage-cli --data-dir "$IMESSAGE_STATE" --no-use-secondary-instance --no-events --json messages "$CHAT_ID" --after "$CURSOR"
+imessage-cli --data-dir "$IMESSAGE_STATE" --no-use-secondary-instance --no-events --json send "$CHAT_ID" "$TEXT"
+imessage-cli --data-dir "$IMESSAGE_STATE" --no-use-secondary-instance --json --stay-open start-watching</code></pre></div>
+            <p>Use one-shot commands to prove lookup, pagination, and send. Check watcher JSON framing with a real update. If it works, treat events as wake-ups for the two pinned chats and reconcile on startup. If it fails, use one shared scheduler, starting at a 5 s interval when active and backing off to 30 s when idle. Preserve a per-chat cursor and use stored message IDs to dedupe.</p>
+            <p><strong>Your step.</strong> Keep Apple Messages signed in. Grant the CLI’s requested permissions. Current macOS may require Full Disk Access for Messages data. Confirm the two existing chats once.</p>
+            <p class="sources"><a href="https://github.com/beeper/platform-imessage#usage">Standalone CLI and permissions</a></p>
+          </div>
+        </details>
+        <details>
+          <summary>Grok Bot · Nuncio 0.5.1</summary>
+          <div class="inside">
+            <p>Reuse the existing CLI wrapper and the Keychain session. Verify the account with <code>whoami</code> and select a single bot from <code>agents</code>. Pass its explicit ID on every call to avoid project-route fallback. Normalize transcript entries by <code>entryId</code> and timestamp.</p>
+            <div class="codebox"><pre><code>grokbot tail --json --agent "$BOT_ID" -n 50
+grokbot send --json --agent "$BOT_ID" -- "$TEXT"</code></pre></div>
+            <p>Start with a 10 s active cadence and back off to 30 s idle, with one call in flight. Read overlapping transcript windows on reconnect. If the last known ID is absent, widen the window to a pilot cap of 500 entries. Display a possible history gap if overlap still fails. Evaluate a long-lived SDK feed only if the CLI polling cost is material and the SDK passes the same reconnect test.</p>
+            <p><strong>Your step.</strong> Reuse the existing login if valid. If expired, complete Nuncio’s normal sign-in. The live acceptance test needs enough usage for a fresh reply. A queued receipt counts as dispatch.</p>
+            <p class="sources"><a href="https://github.com/Nuncio-hq/grokbot-cli">Nuncio CLI and SDK</a></p>
+          </div>
+        </details>
+        <details>
+          <summary>ChatGPT Dot · local Synapse and Dots bridge</summary>
+          <div class="inside">
+            <ol>
+              <li>Run Synapse on <code>127.0.0.1:8008</code> with its own SQLite database for the pilot. Use the installed bridge’s <code>-e -c "$DOT_CONFIG"</code> to create a starting config. Set the local homeserver URL and private appservice listener, then generate <code>chatgpt-dots -g -c "$DOT_CONFIG" -r "$DOT_REGISTRATION"</code>. Add that path to Synapse’s <code>app_service_config_files</code>. Start both services and verify local health and appservice connectivity before onboarding.</li>
+              <li>Test provisioning using a client compatible with the bridge’s <code>chatgpt-dots.cookies</code> step. The pinned bridge declares two special-only fields, and the stock manager path previously inspected does not handle them. Prove the supported user-driven browser flow with normal provider checks before requesting your sign-in. Keep Dot in “Setup needed” if that gate is unresolved.</li>
+              <li>After linking, confirm the existing primary Dot room. Use a dedicated local Matrix user. On the private pilot homeserver, verify that the portal can deliver plain <code>m.room.message</code> events to this client. Use <code>/_matrix/client/v3/sync?since=…&amp;timeout=30000</code>, <code>/rooms/{roomId}/messages</code> under the same API prefix to reconcile a limited timeline, and <code>/rooms/{roomId}/send/m.room.message/{txnId}</code> to send text. Keep the room allowlisted, store Matrix event IDs, and use the outbox client ID as the Matrix transaction ID.</li>
+              <li>Render Dot history from the link date. Validate a live reply, a later update, and replay after a bridge or inbox restart.</li>
+            </ol>
+            <p><strong>Your step.</strong> Sign in to the account that owns your primary Dot once provisioning is ready. Complete normal sign-in prompts directly in the provider flow.</p>
+            <p class="sources"><a href="https://github.com/beeper/chatgpt-dots/blob/main/docs/README.md">Dots setup</a> · <a href="https://github.com/beeper/chatgpt-dots/blob/9da78ab5e6c457715be8d4a04154d4c71ac006af/pkg/connector/login.go">Pinned login implementation</a> · <a href="https://spec.matrix.org/latest/client-server-api/">Matrix API</a></p>
+          </div>
+        </details>
+      </section>
+
+      <section id="verification" aria-labelledby="verification-title">
+        <h2 id="verification-title">Tests and measurements</h2>
+        <div class="table-wrap" tabindex="0" aria-label="Verification checklist">
+          <table>
+            <thead><tr><th scope="col">Check</th><th scope="col">Pass condition</th></tr></thead>
+            <tbody>
+              <tr><td>Store and API</td><td>Unique inbound IDs survive replay. Cursor and messages commit together. Old SSE cursors reset. Different send bodies with the same UUID return 409. A crash during dispatch never triggers a second provider send.</td></tr>
+              <tr><td>Connector fixtures</td><td>Wrong account, group, mismatched handle, or wrong chat cannot send. Broken subprocess output and expired sessions affect only their connector. Missing overlap is surfaced. Cached history remains available.</td></tr>
+              <tr><td>Real four-chat test</td><td>For each confirmed chat, read available history, send one approved test message, observe its fresh reply and a separate later update, and recover a missed update after restart. Record submit, upstream accept, and first observed reply independently.</td></tr>
+              <tr><td>Desktop UI</td><td>Use Computer Use on the local Mossline development window in light and dark themes. Check focus, keyboard navigation, long replies, per-chat drafts, older-page insertion without scroll jumps, and clear offline status. Use the Codex in-app browser for web sign-ins and browser-only previews.</td></tr>
+              <tr><td>Startup and shutdown</td><td>Confirm one window and an inbox-service process tree. Confirm no Clovy API, bundled agent runtime, HUD or extension process starts. Confirm quit shuts down the per-app workers and the pilot data directory is separate from Clovy’s.</td></tr>
+              <tr><td>First-run setup</td><td>Verify an existing Grok session skips sign-in, one iMessage grant can unlock both chat picks, a permission denial keeps other providers usable, and an unavailable Dot sign-in shows its specific blocker. Cold-start the pilot and time the path to a verified first chat for each provider.</td></tr>
+              <tr><td>Local resource baseline</td><td>Record 5 min idle with all routes linked, an active send/sync run, and a wake or reconnect run. Sample RSS, CPU, process count and provider call rate, and record database growth. Repeat with one and two views. Worker count and upstream poll cadence should be unchanged with a second view.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <details>
+          <summary>Build and test commands</summary>
+          <div class="inside">
+            <p>These checks cover the original sample and Python connector baseline. In the Clovy checkout, run the retained frontend checks and launch the trimmed Tauri dev command through the RAM guard after the one-window entry point is implemented.</p>
+            <div class="codebox"><pre><code>node --check inbox.js
+node --check orb.js
+node --test test_orb.cjs
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_inbox_server
+python3 "$HOME/.codex/benchmarks/ram-guard.py" --log /private/tmp/mossline-pilot.csv -- python3 inbox_server.py --port 4391</code></pre></div>
+            <p>Run one guarded job at a time. Keep output from compile, test, and real connector checks separate in the pilot notes.</p>
+          </div>
+        </details>
+      </section>
+
+      <section id="packaging" aria-labelledby="packaging-title">
+        <h2 id="packaging-title">Mac app packaging</h2>
+        <div class="note"><p><strong>Start this after real use.</strong> All four live routes pass. Sleep, restart, and reconnect recover without a wrong send or duplicates. Resource measurements are acceptable on this Mac, and you’re happy with the interface and the daily flow.</p></div>
+        <p>Bundle the slim Tauri host already used in the desktop pilot. Package the React assets and local service runtime with an app identity independent of Clovy. Reuse the pilot’s data directory so confirmed chats, drafts, and local history carry over. Reserve signing, notarization and distribution work for the packaging phase.</p>
+        <p>Use Computer Use on <strong>Mossline.app</strong> to verify Finder launch, permission prompts, reopen, quit cleanup, and all four smoke tests. Compare app and connector resource use to the pilot baseline.</p>
+      </section>
+    </main>
+  </div>
+  <footer class="end">Mossline technical plan · 2 December 2026</footer>
+</div>
+<script>
+const disclosures = Array.from(document.querySelectorAll("main details"));
+const toolbar = document.querySelector(".tools");
+toolbar.hidden = false;
+for (const [id, open] of [["expand", true], ["collapse", false]]) {
+  const button = document.getElementById(id);
+  button.hidden = false;
+  button.addEventListener("click", () => {
+    for (const detail of disclosures) detail.open = open;
+  });
+}
+for (const box of document.querySelectorAll(".codebox")) {
+  if (!navigator.clipboard) break;
+  const button = document.createElement("button");
+  button.className = "copy";
+  button.type = "button";
+  button.textContent = "Copy";
+  button.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(box.querySelector("code").textContent);
+      button.textContent = "Copied";
+    } catch {
+      button.textContent = "Select text to copy";
+    }
+  });
+  box.append(button);
+}
+
+const sampleSteps = {
+  imessage: [
+    ["Use your existing Messages account", "Connect iMessage once for both Instinct and Fo.", "Preview permission check"],
+    ["Grant Messages access if asked", "Mossline checks your permissions and shows the macOS setting to open if one is missing.", "Preview chat selection"],
+    ["Confirm Instinct and Fo", "Choose the two existing chats, or start with either one and add the other later.", "Preview first chat"],
+  ],
+  dot: [
+    ["Bring in your primary Dot", "Use the ChatGPT account that owns your existing Dot.", "Preview bridge check"],
+    ["Check the local bridge", "When the local provisioning flow is ready, Mossline gives you a ChatGPT sign-in button.", "Preview linked Dot"],
+    ["Confirm your Dot", "After sign-in, open the verified Dot chat. History starts on the day you connect it.", "Preview first chat"],
+  ],
+  grok: [
+    ["Reuse your Grok sign-in", "Mossline checks for the Nuncio account already signed in on this Mac.", "Preview sign-in check"],
+    ["Sign in only if needed", "If the session has expired, open the provider sign-in in the Codex in-app browser.", "Preview bot selection"],
+    ["Choose your Grok bot", "Select the existing bot you want to see in Mossline.", "Preview first chat"],
+  ],
+};
+
+const setupPreview = document.getElementById("setup-preview");
+const setupOptions = Array.from(setupPreview.querySelectorAll("[data-setup]"));
+const setupProgress = Array.from(setupPreview.querySelectorAll(".setup-progress i"));
+const setupHeading = document.getElementById("setup-heading");
+const setupDescription = document.getElementById("setup-description");
+const setupNext = document.getElementById("setup-next");
+const setupBack = document.getElementById("setup-back");
+let selectedProvider = "imessage";
+let previewStep = 0;
+
+function renderSetupPreview() {
+  const steps = sampleSteps[selectedProvider];
+  const [title, description, action] = steps[previewStep] ?? [
+    "Your chat is ready",
+    "Open this chat and connect the other agents whenever you like.",
+    "Restart walkthrough",
+  ];
+  setupHeading.textContent = title;
+  setupDescription.textContent = description;
+  setupNext.textContent = action;
+  setupBack.hidden = previewStep === 0;
+  for (const button of setupOptions) {
+    button.setAttribute("aria-pressed", String(button.dataset.setup === selectedProvider));
+  }
+  for (const [index, segment] of setupProgress.entries()) {
+    segment.dataset.reached = String(index <= previewStep);
+  }
+}
+
+for (const option of setupOptions) {
+  option.addEventListener("click", () => {
+    selectedProvider = option.dataset.setup;
+    previewStep = 0;
+    renderSetupPreview();
+  });
+}
+setupNext.addEventListener("click", () => {
+  previewStep = previewStep === sampleSteps[selectedProvider].length ? 0 : previewStep + 1;
+  renderSetupPreview();
+});
+setupBack.addEventListener("click", () => {
+  previewStep = Math.max(0, previewStep - 1);
+  if (previewStep === 0) setupNext.focus();
+  renderSetupPreview();
+});
+renderSetupPreview();
+</script>
+</body>
+</html>
