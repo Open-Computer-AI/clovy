@@ -2,7 +2,7 @@
 
 The [technical HTML plan](output/html/mossline-technical-plan.html) specifies the files, API and SQLite contracts, connector commands, and acceptance tests.
 
-The desktop base is a local Clovy source checkout at `/Users/saksham/Documents/ChatGPT/Mossline Desktop`, branch `codex/mossline-desktop`, based on `8fed7acb51622d36bfaaa056f43931015dfd5d72`. The fork now has a focused React Home, four conversations, Connections and Appearance settings, sample setup, and a one-window Tauri entry. Its `MOSSLINE.md` has the local run and verification commands. The first Mossline HTML build and walkthrough provide an interaction reference.
+The desktop base is the Clovy source this folder now lives in (Agent Hub is `agent-hub/`), based on `8fed7acb51622d36bfaaa056f43931015dfd5d72`. The fork now has a focused React Home, four conversations, Connections and Appearance settings, sample setup, and a one-window Tauri entry. Its `MOSSLINE.md` has the local run and verification commands. The first Mossline HTML build and walkthrough provide an interaction reference.
 
 Mossline puts your existing Instinct, Fo, ChatGPT Dot, and Grok Bot conversations in one inbox. Develop and use it locally in a **Tauri desktop development window** before packaging. Use **Computer Use** for the native window and the **Codex in-app browser** for any browser-only preview or sign-in. Package **Mossline.app** for Finder and the Dock after the pilot passes. The inbox service, data, and connectors run on this Mac.
 
