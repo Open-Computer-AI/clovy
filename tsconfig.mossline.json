@@ -1,4 +1,9 @@
 {
   "extends": "./tsconfig.json",
-  "include": ["src/main.tsx", "src/mossline/**/*.ts", "src/mossline/**/*.tsx", "src/test/mossline.test.ts"]
+  "include": [
+    "src/main.tsx",
+    "src/mossline/**/*.ts",
+    "src/mossline/**/*.tsx",
+    "src/test/mossline.test.ts"
+  ]
 }

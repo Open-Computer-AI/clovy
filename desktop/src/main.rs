@@ -1,12 +1,156 @@
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::process::{Child, Command};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::ipc::{InvokeBody, Request};
 use tauri::webview::NewWindowResponse;
 use tauri::{
-    AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
+
+struct HubConfig {
+    port: u16,
+    key: String,
+}
+
+static HUB_CONFIG: OnceLock<HubConfig> = OnceLock::new();
+static HUB_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+
+fn active_hub() -> Option<(u16, String)> {
+    if let Some(cfg) = HUB_CONFIG.get() {
+        return Some((cfg.port, cfg.key.clone()));
+    }
+    let key = std::env::var("MOSS_DOT_NATIVE_KEY")
+        .ok()
+        .filter(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+    Some((4391, key))
+}
+
+fn generate_native_key() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    let mut file =
+        std::fs::File::open("/dev/urandom").map_err(|_| "Could not initialize local key.")?;
+    file.read_exact(&mut bytes)
+        .map_err(|_| "Could not read random bytes for local key.")?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn pick_hub_port() -> u16 {
+    if TcpListener::bind(("127.0.0.1", 4391)).is_ok() {
+        return 4391;
+    }
+    TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|l| l.local_addr())
+        .map(|addr| addr.port())
+        .unwrap_or(4391)
+}
+
+fn wait_for_hub(port: u16) -> Result<(), String> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(300)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let req = format!(
+                "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(req.as_bytes()).is_ok() {
+                let mut line = String::new();
+                if BufReader::new(stream).read_line(&mut line).is_ok()
+                    && line.split_whitespace().nth(1) == Some("200")
+                {
+                    return Ok(());
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    Err(format!("Clovy local service did not start on port {port}."))
+}
+
+fn enriched_path() -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let nvm_versions = std::path::Path::new(&home).join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(nvm_versions) {
+            let mut dirs: Vec<_> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            dirs.reverse();
+            for dir in dirs {
+                parts.push(dir.to_string_lossy().into_owned());
+            }
+        }
+        parts.push(format!("{home}/.local/bin"));
+    }
+    parts.push("/opt/homebrew/bin".into());
+    parts.push("/usr/local/bin".into());
+    if let Ok(current) = std::env::var("PATH") {
+        if !current.is_empty() {
+            parts.push(current);
+        }
+    }
+    parts.join(":")
+}
+
+fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
+    // Dev mode (scripts/mossline-desktop.mjs) already runs Agent Hub + Vite.
+    if std::env::var("MOSS_DOT_NATIVE_KEY").is_ok() {
+        return Ok(None);
+    }
+    let resources = app
+        .path()
+        .resource_dir()
+        .map_err(|e| format!("Missing app resources directory: {e}"))?;
+    let service = resources.join("agent-hub").join("inbox_server.py");
+    let dist = resources.join("dist");
+    if !service.is_file() || !dist.is_dir() {
+        return Ok(None);
+    }
+    let key = generate_native_key()?;
+    let port = pick_hub_port();
+    let runtime = resources.join("runtime");
+    let python = std::env::var("MOSS_PYTHON").unwrap_or_else(|_| "python3".into());
+    let mut cmd = Command::new(&python);
+    cmd.arg("-B")
+        .arg(&service)
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--static-dir")
+        .arg(&dist)
+        .env("PATH", enriched_path())
+        .env("MOSS_DOT_NATIVE_KEY", &key);
+    if runtime.is_dir() {
+        cmd.env("MOSS_RUNTIME_DIR", &runtime);
+    }
+    #[cfg(target_os = "macos")]
+    cmd.arg("--mac-messages");
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start Clovy local service ({python}): {e}"))?;
+    if let Ok(mut slot) = HUB_CHILD.lock() {
+        *slot = Some(child);
+    }
+    let _ = HUB_CONFIG.set(HubConfig { port, key });
+    wait_for_hub(port)?;
+    let url = format!("http://127.0.0.1:{port}/")
+        .parse::<Url>()
+        .map_err(|e| format!("Invalid local URL: {e}"))?;
+    Ok(Some(url))
+}
+
+fn stop_packaged_hub() {
+    if let Ok(mut slot) = HUB_CHILD.lock() {
+        if let Some(mut child) = slot.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 async fn dot_request(endpoint: &'static str, body: String) -> Result<(), String> {
     hub_request(
@@ -32,11 +176,8 @@ async fn hub_request(
     tauri::async_runtime::spawn_blocking(move || {
         let unavailable = format!("The local {name} service is unavailable.");
         let unreachable = format!("Could not reach the local {name} service.");
-        let key = std::env::var("MOSS_DOT_NATIVE_KEY")
-            .ok()
-            .filter(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .ok_or(unavailable.clone())?;
-        let address = SocketAddr::from(([127, 0, 0, 1], 4391));
+        let (port, key) = active_hub().ok_or(unavailable.clone())?;
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
         let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(3))
             .map_err(|_| unavailable.clone())?;
         socket
@@ -45,7 +186,7 @@ async fn hub_request(
             .map_err(|_| unreachable.clone())?;
         write!(
             socket,
-            "POST /api/{service}/native/{endpoint} HTTP/1.1\r\nHost: 127.0.0.1:4391\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Mossline-Native: {key}\r\nConnection: close\r\n\r\n{body}",
+            "POST /api/{service}/native/{endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Mossline-Native: {key}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .map_err(|_| unreachable.clone())?;
@@ -533,7 +674,11 @@ fn enable_media_capture(window: &WebviewWindow) {
 /// Only web and mail addresses leave the app; anything else is ignored.
 fn open_outside(url: Url) -> NewWindowResponse<tauri::Wry> {
     if matches!(url.scheme(), "https" | "http" | "mailto") {
-        let _ = std::process::Command::new("/usr/bin/open")
+        #[cfg(target_os = "macos")]
+        let opener = "/usr/bin/open";
+        #[cfg(not(target_os = "macos"))]
+        let opener = "xdg-open";
+        let _ = std::process::Command::new(opener)
             .arg(url.as_str())
             .spawn();
     }
@@ -541,11 +686,12 @@ fn open_outside(url: Url) -> NewWindowResponse<tauri::Wry> {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .setup(|app| {
+            let packaged_url = start_packaged_hub(app.handle())?;
             // The main window is built here rather than from the config alone,
             // so it can hand outside links to the browser.
-            let config = app
+            let mut config = app
                 .config()
                 .app
                 .windows
@@ -553,6 +699,9 @@ fn main() {
                 .find(|window| window.label == "main")
                 .cloned()
                 .ok_or("The Clovy window is missing from the config")?;
+            if let Some(url) = packaged_url {
+                config.url = WebviewUrl::External(url);
+            }
             let window = WebviewWindowBuilder::from_config(app.handle(), &config)?
                 .on_new_window(|url, _| open_outside(url))
                 .build()?;
@@ -575,8 +724,14 @@ fn main() {
             open_slack_composer,
             close_slack_composer
         ])
-        .run(tauri::generate_context!())
-        .expect("Clovy desktop window should open");
+        .build(tauri::generate_context!())
+        .expect("Clovy desktop window should build");
+
+    app.run(|_, event| {
+        if matches!(event, RunEvent::Exit) {
+            stop_packaged_hub();
+        }
+    });
 }
 
 #[cfg(test)]

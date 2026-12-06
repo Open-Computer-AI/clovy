@@ -25,7 +25,25 @@ from dot_chatgpt import DotChatGPT, Failure as ChatGPTFailure, Refusal, login_id
 from local_files import open_private_file
 
 
-SUPPORT = Path.home() / 'Library/Application Support/Mossline'
+import sys
+
+
+def _support_dir():
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library/Application Support/Mossline'
+    xdg = os.environ.get('XDG_DATA_HOME', '').strip()
+    return (Path(xdg) if xdg else Path.home() / '.local/share') / 'mossline'
+
+
+def _runtime_dir():
+    override = os.environ.get('MOSS_RUNTIME_DIR', '').strip()
+    if override:
+        return Path(override)
+    return SUPPORT / 'runtime'
+
+
+SUPPORT = _support_dir()
+RUNTIME = _runtime_dir()
 SERVER = 'mossline.localhost'
 MATRIX_PORT = 8396
 BRIDGE_PORT = 8397
@@ -861,9 +879,9 @@ class DotConversation:
 
 
 class DotMatrix(DotConversation):
-    def __init__(self, data=SUPPORT / 'dot', runtime=SUPPORT / 'runtime'):
+    def __init__(self, data=SUPPORT / 'dot', runtime=None):
         super().__init__(data)
-        self.runtime = runtime
+        self.runtime = Path(runtime) if runtime is not None else _runtime_dir()
         self.processes = []
         self.stop_event = threading.Event()
         self.failure = ''
@@ -1053,7 +1071,19 @@ class DotMatrix(DotConversation):
 
     def prepare(self):
         python = self.runtime / 'synapse/bin/python'
-        binary = self.runtime / 'chatgpt-dots'
+        if not python.is_file():
+            fallback_python = SUPPORT / 'runtime/synapse/bin/python'
+            if fallback_python.is_file():
+                python = fallback_python
+        binary = self.runtime / 'chatgpt-dots-clovy'
+        if not binary.is_file():
+            binary = self.runtime / 'chatgpt-dots'
+        if not binary.is_file():
+            fallback_bin = SUPPORT / 'runtime/chatgpt-dots-clovy'
+            if fallback_bin.is_file():
+                binary = fallback_bin
+            elif (SUPPORT / 'runtime/chatgpt-dots').is_file():
+                binary = SUPPORT / 'runtime/chatgpt-dots'
         if not python.is_file() or not binary.is_file():
             raise DotError('Install the local Synapse and Dots bridge runtimes.')
         self.data.mkdir(mode=0o700, parents=True, exist_ok=True)

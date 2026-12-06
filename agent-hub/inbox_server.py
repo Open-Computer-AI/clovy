@@ -16,6 +16,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from uuid import uuid4
@@ -215,12 +216,33 @@ def grok_messages(entries, route=None):
     return output
 
 
+STATIC_MIME = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.mjs': 'text/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.ico': 'image/x-icon',
+    '.woff2': 'font/woff2',
+    '.wav': 'audio/wav',
+    '.mp3': 'audio/mpeg',
+    '.json': 'application/json; charset=utf-8',
+    '.wasm': 'application/wasm',
+}
+
+
 class Inbox:
     def __init__(self, origin, grokbot, grok_agent, frontend_origin=None, mac_messages=None,
                  dot=None, nuncio=None, dot_native_key=None, slack=None, fo=None, dot_signin=None,
-                 grok_signin=None, open_url=None):
+                 grok_signin=None, open_url=None, static_dir=None):
         self.origin = origin
-        self.open_url = open_url or (lambda url: subprocess.run(['open', url], check=False, timeout=10))
+        opener = 'open' if sys.platform == 'darwin' else 'xdg-open'
+        self.open_url = open_url or (lambda url: subprocess.run([opener, url], check=False, timeout=10))
+        self.static_dir = Path(static_dir).resolve() if static_dir else None
         self.write_origins = {origin, frontend_origin} - {None}
         self.grokbot = grokbot
         self.grok_agent = grok_agent
@@ -741,6 +763,29 @@ class Handler(BaseHTTPRequestHandler):
                     Set_Cookie=f'inbox_session={self.inbox.session}; HttpOnly; SameSite=Lax; Path=/',
                 )
                 return
+            if self.command == 'GET' and self.inbox.static_dir and not url.path.startswith(('/api/', '/oauth/', '/grok-viewer/')):
+                rel = 'index.html' if url.path in ('', '/') else url.path.lstrip('/')
+                target = (self.inbox.static_dir / rel).resolve()
+                if target.is_relative_to(self.inbox.static_dir) and target.is_file():
+                    mime = STATIC_MIME.get(target.suffix.lower())
+                    if mime:
+                        is_index = rel == 'index.html'
+                        headers = {
+                            'Cross_Origin_Opener_Policy': 'same-origin',
+                            'Cross_Origin_Embedder_Policy': 'require-corp',
+                            'Cross_Origin_Resource_Policy': 'same-origin',
+                        }
+                        if is_index:
+                            headers['Set_Cookie'] = f'inbox_session={self.inbox.session}; HttpOnly; SameSite=Lax; Path=/'
+                        csp = (
+                            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                            "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+                            "font-src 'self'; connect-src 'self' wss://api.x.ai; "
+                            "frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+                        ) if is_index else None
+                        cache = 'no-store' if is_index else ('public, max-age=31536000, immutable' if rel.startswith('assets/') else 'private, max-age=300')
+                        self.respond(200, mime, target.read_bytes(), csp=csp, cache_control=cache, **headers)
+                        return
             if self.command == 'GET' and url.path in STATIC:
                 name, kind = STATIC[url.path]
                 headers = {'Set_Cookie': f'inbox_session={self.inbox.session}; HttpOnly; SameSite=Lax; Path=/'} if url.path == '/' else {}
@@ -1172,6 +1217,7 @@ def main():
     parser.add_argument('--grokbot', default=os.getenv('AGENT_HUB_GROKBOT') or shutil.which('grokbot'))
     parser.add_argument('--grok-agent', default=os.getenv('AGENT_HUB_GROK_AGENT'))
     parser.add_argument('--mac-messages', action='store_true', help='Use local Apple Messages for Instinct and Fo.')
+    parser.add_argument('--static-dir', help='Serve a built frontend dist/ directory on the same origin.')
     args = parser.parse_args()
     if args.frontend_origin and not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}', args.frontend_origin):
         parser.error('The frontend origin must be an exact http://127.0.0.1:PORT origin.')
@@ -1197,7 +1243,7 @@ def main():
         inbox = Inbox(
             f'http://127.0.0.1:{server.server_port}', grokbot, args.grok_agent, args.frontend_origin,
             MacMessages() if args.mac_messages else None, dot, nuncio, native_key, slack, fo, signin,
-            grok_signin,
+            grok_signin, static_dir=args.static_dir,
         )
         server.inbox = inbox
         if dot:

@@ -173,7 +173,7 @@ class MacMessages:
         try:
             with closing(sqlite3.connect(self.database.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
                 yield db
-        except sqlite3.OperationalError as error:
+        except sqlite3.DatabaseError as error:
             if 'open database' in str(error) or 'authorization denied' in str(error):
                 raise MessagesError(
                     'Allow Full Disk Access for the app that launched Clovy in System Settings, then check again.',

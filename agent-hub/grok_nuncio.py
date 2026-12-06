@@ -10,11 +10,15 @@ import time
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from uuid import uuid4
 
-from dot_matrix import SUPPORT, write_private
+from dot_matrix import RUNTIME, SUPPORT, write_private
 from local_files import open_private_file
 
 
-INSTALLED = SUPPORT / 'runtime/grokbot/node_modules/.bin/grokbot'
+INSTALLED = (
+    RUNTIME / 'grokbot/node_modules/.bin/grokbot'
+    if (RUNTIME / 'grokbot/node_modules/.bin/grokbot').is_file()
+    else SUPPORT / 'runtime/grokbot/node_modules/.bin/grokbot'
+)
 FEED = Path(__file__).with_name('grok_feed.mjs')
 ATTACHMENT_SENDER = Path(__file__).with_name('grok_attachment.mjs')
 PROFILE_EDITOR = Path(__file__).with_name('grok_profile.mjs')
