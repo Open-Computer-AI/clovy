@@ -11,6 +11,8 @@ import { IconCrossSmall } from "central-icons/IconCrossSmall";
 import { IconGlobe } from "central-icons/IconGlobe";
 import { IconPencil } from "central-icons/IconPencil";
 import { IconPlusSmall } from "central-icons/IconPlusSmall";
+import { IconPin } from "central-icons/IconPin";
+import { IconDotGrid1x3Horizontal } from "central-icons/IconDotGrid1x3Horizontal";
 import { IconSettingsGear4 } from "central-icons/IconSettingsGear4";
 import { IconStudioDisplay } from "central-icons/IconStudioDisplay";
 import { IconTrashCan } from "central-icons/IconTrashCan";
@@ -103,7 +105,9 @@ import {
   type Entry,
   familyLabels,
   type FoChat,
+  type FoChatId,
   foldFrom,
+  foSidebarChats,
   type GrokPresentation,
   isBuiltinAgent,
   isDot,
@@ -123,6 +127,7 @@ import {
   unreadCount,
   usingFoAccount,
 } from "./model";
+import { FoHistory } from "./FoHistory";
 import { Settings } from "./Settings";
 import { SlackInbox } from "./SlackInbox";
 import { linkify } from "./slackFormat";
@@ -141,7 +146,9 @@ import { inboxRequest, useInbox } from "./useInbox";
 import { UnreadCount, unreadLabel } from "./UnreadCount";
 import { useSlackInbox } from "./useSlackInbox";
 
-type View = "settings" | "instinctSlack" | AgentId;
+/** A page in the main panel, or the agent whose conversation is open. */
+type View = "settings" | "instinctSlack" | "foHistory" | AgentId;
+const pages: readonly View[] = ["settings", "instinctSlack", "foHistory"];
 
 const grokActivityLabels = { idle: "Idle", working: "Working", waiting: "Waiting for input" };
 
@@ -859,6 +866,7 @@ export function Mossline() {
   const [rowMenu, setRowMenu] = useState<
     | { kind: "agent"; id: AgentId; anchor: HTMLElement }
     | { kind: "group"; id: string; anchor: HTMLElement }
+    | { kind: "fo"; id: FoChatId; pinned: boolean; anchor: HTMLElement }
     | null
   >(null);
   const [peek, setPeek] = useState<{ key: string; anchor: HTMLElement } | null>(null);
@@ -879,7 +887,7 @@ export function Mossline() {
   const searchInput = useRef<HTMLInputElement>(null);
   const browserButton = useRef<HTMLButtonElement>(null);
   const sidebarButton = useRef<HTMLButtonElement>(null);
-  const active = view === "settings" || view === "instinctSlack" ? lastAgent : view;
+  const active = pages.includes(view) ? lastAgent : (view as AgentId);
   const closeEditor = useCallback(() => {
     setAgentPanel((current) => (current === "editor" ? null : current));
   }, []);
@@ -895,7 +903,7 @@ export function Mossline() {
   }, [sidebarCollapsed]);
   const inbox = useInbox(
     active,
-    view === "settings" || view === "instinctSlack" || (narrowLayout && !narrowChat) ? null : view,
+    pages.includes(view) || (narrowLayout && !narrowChat) ? null : (view as AgentId),
   );
   const slack = useSlackInbox(
     inbox.mode,
@@ -975,6 +983,23 @@ export function Mossline() {
     } catch (error) {
       setFoNotice(error instanceof Error ? error.message : "Fo did not start a new chat.");
     }
+  }
+
+  async function pinFoChat(id: FoChatId, pinned: boolean) {
+    setFoNotice("");
+    try {
+      await inboxRequest(`/api/fo/chats/${id}/pin`, { pinned });
+      inbox.recheck();
+    } catch (error) {
+      setFoNotice(error instanceof Error ? error.message : "Fo did not change that pin.");
+    }
+  }
+
+  function foHistory() {
+    setAgentPanel(null);
+    setProvider(null);
+    setView("foHistory");
+    setNarrowChat(true);
   }
 
   function settings() {
@@ -1066,7 +1091,7 @@ export function Mossline() {
     usingLive && view === active && isGrok(active) && Boolean(connection?.ready && connection.feed);
   const allIds: AgentId[] = [
     ...agentIds.filter((id) => !isDot(id) && !isGrok(id) && !(foAccount && id === "fo")),
-    ...foChats.map((chat) => chat.id),
+    ...foSidebarChats(foChats, active).map((chat) => chat.id),
     ...(usingLive ? dotIds(inbox.connections) : ["dot" as const]),
     ...(bots.length ? bots.map((bot) => bot.id) : ["grok" as const]),
   ];
@@ -1295,6 +1320,7 @@ export function Mossline() {
     const account =
       inFamily && isDot(id) && !aliases[id] ? profile?.accountLabel || "Account 1" : "";
     const label = aliases[id] || (account ? profile?.name || "Dot" : identity(id).name);
+    const foChat = isFoChat(id) ? foChats.find((chat) => chat.id === id) : undefined;
     return (
       <button
         className="sidebar-nav-item"
@@ -1305,23 +1331,31 @@ export function Mossline() {
         data-drag-source={dragging === id || undefined}
         type="button"
         aria-current={view === id ? "page" : undefined}
-        aria-label={account ? aliases[id] || identity(id).name : undefined}
+        aria-label={
+          account
+            ? aliases[id] || identity(id).name
+            : foChat?.pinned
+              ? `${label}, pinned`
+              : undefined
+        }
         aria-describedby={hasUnread ? unreadId : undefined}
         onClick={() => open(id)}
         {...rowProps(id)}
-        onContextMenu={
-          isFoChat(id)
-            ? undefined
-            : (event) => {
-                event.preventDefault();
-                setRowMenu({ kind: "agent", id, anchor: event.currentTarget });
-              }
-        }
+        onContextMenu={(event) => {
+          event.preventDefault();
+          setRowMenu(
+            isFoChat(id)
+              ? { kind: "fo", id, pinned: Boolean(foChat?.pinned), anchor: event.currentTarget }
+              : { kind: "agent", id, anchor: event.currentTarget },
+          );
+        }}
       >
-        {/* Every Fo chat is Fo, so its row keeps the face's column empty and
-            the titles line up under "New chat". */}
+        {/* Every Fo chat is Fo, so its row keeps the face's column for a pin
+            and the titles line up under "New chat". */}
         {isFoChat(id) ? (
-          <span className="mossline-avatar-space" aria-hidden="true" />
+          <span className="mossline-avatar-space" aria-hidden="true">
+            {foChat?.pinned && <IconPin size={14} className="mossline-fo-pin" />}
+          </span>
         ) : (
           <Avatar
             id={id}
@@ -1744,6 +1778,30 @@ export function Mossline() {
                       <div>{agentRow(id, true)}</div>
                     </div>
                   ))}
+                  {family === "fo" && (
+                    <div
+                      className="mossline-family-row"
+                      data-hidden={isFolded ? "" : undefined}
+                      {...({ inert: isFolded ? "" : undefined } as Record<
+                        string,
+                        string | undefined
+                      >)}
+                    >
+                      <div>
+                        <button
+                          type="button"
+                          className="sidebar-nav-item mossline-new-chat mossline-fo-all"
+                          aria-label="View all Fo chats"
+                          aria-current={view === "foHistory" ? "page" : undefined}
+                          data-active={view === "foHistory" || undefined}
+                          onClick={foHistory}
+                        >
+                          <IconDotGrid1x3Horizontal size={16} aria-hidden />
+                          <span className="sidebar-nav-label">View all</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </section>
             );
@@ -1800,6 +1858,21 @@ export function Mossline() {
               </SidebarContextMenu>
             );
           })()}
+        {rowMenu?.kind === "fo" && (
+          <SidebarContextMenu anchor={rowMenu.anchor} onClose={closeRowMenu}>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeRowMenu();
+                void pinFoChat(rowMenu.id, !rowMenu.pinned);
+              }}
+            >
+              <IconPin size={14} />
+              {rowMenu.pinned ? "Unpin" : "Pin"}
+            </button>
+          </SidebarContextMenu>
+        )}
         {rowMenu?.kind === "group" && (
           <SidebarContextMenu anchor={rowMenu.anchor} onClose={closeRowMenu}>
             <button
@@ -1900,6 +1973,18 @@ export function Mossline() {
               </>
             }
           />
+        ) : view === "foHistory" ? (
+          <>
+            <button
+              type="button"
+              className="icon-button mossline-back mossline-settings-back"
+              aria-label="Back to inbox"
+              onClick={() => setNarrowChat(false)}
+            >
+              <IconChevronLeftSmall size={16} />
+            </button>
+            <FoHistory open={open} changed={inbox.recheck} />
+          </>
         ) : view === "settings" ? (
           <>
             <button

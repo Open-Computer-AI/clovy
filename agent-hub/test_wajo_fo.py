@@ -111,34 +111,163 @@ class SignInTests(unittest.TestCase):
 
 class ChatTests(unittest.TestCase):
     def test_pinned_chats_come_first_and_system_or_child_sessions_are_left_out(self):
-        client = fo({('GET', '/v1/sessions:recent'): {
-            'pinnedSessions': [{'sessionId': 'pin-1', 'sessionName': 'Trip to Lisbon'}],
-            'sessions': [
+        client = fo({
+            ('GET', '/v1/sessions:recent'): {
+                'pinnedSessions': [{'sessionId': 'pin-1', 'sessionName': 'Trip to Lisbon'}],
+                'sessions': [{'sessionId': 'only-in-recents', 'sessionName': 'Ignored here'}],
+            },
+            ('GET', '/v1/sessions'): {'sessions': [
                 {'sessionId': 'pin-1', 'sessionName': 'Trip to Lisbon'},
                 {'sessionId': 'r-1', 'sessionName': '  '},
                 {'sessionId': 'sys', 'system': True},
                 {'sessionId': 'kid', 'parentSessionId': 'r-1'},
                 {'sessionId': 'bad id'},
-            ],
-        }})
+            ]},
+        })
         self.assertEqual(client.chats(), [
-            {'id': 'fo-pin-1', 'name': 'Trip to Lisbon', 'pinned': True},
-            {'id': 'fo-r-1', 'name': 'Untitled chat', 'pinned': False},
+            {'id': 'fo-pin-1', 'name': 'Trip to Lisbon', 'pinned': True, 'kind': 'chat', 'at': ''},
+            {'id': 'fo-r-1', 'name': 'Untitled chat', 'pinned': False, 'kind': 'chat', 'at': ''},
         ])
         self.assertEqual(client.open.calls[0]['query'], {'page_size': ['30'], 'self_only': ['true']})
+        self.assertEqual(client.open.calls[1]['query'], {'page_size': ['50']})
         client.chats()
-        self.assertEqual(len(client.open.calls), 1)
+        self.assertEqual(len(client.open.calls), 2)
 
     def test_a_new_chat_shows_until_fo_lists_it(self):
-        recents = {'sessions': []}
+        listed = {'sessions': []}
         client = fo({('GET', '/v1/agentHandles/fo'): {'id': 'agent-1'},
                      ('POST', '/v1/agents/agent-1/sessions:generateId'): {'sessionId': 'new-1'},
-                     ('GET', '/v1/sessions:recent'): lambda _: recents})
+                     ('GET', '/v1/sessions:recent'): {'sessions': []},
+                     ('GET', '/v1/sessions'): lambda _: listed})
         self.assertEqual(client.new_chat()['id'], 'fo-new-1')
         self.assertEqual(client.history('new-1'), [])
         self.assertEqual([chat['id'] for chat in client.chats(force=True)], ['fo-new-1'])
-        recents['sessions'] = [{'sessionId': 'new-1', 'sessionName': 'Groceries'}]
-        self.assertEqual(client.chats(force=True), [{'id': 'fo-new-1', 'name': 'Groceries', 'pinned': False}])
+        listed['sessions'] = [{'sessionId': 'new-1', 'sessionName': 'Groceries'}]
+        self.assertEqual(client.chats(force=True),
+                         [{'id': 'fo-new-1', 'name': 'Groceries', 'pinned': False, 'kind': 'chat', 'at': ''}])
+
+    def test_each_chat_says_how_it_reached_fo_and_when(self):
+        client = fo({('GET', '/v1/sessions:recent'): {'sessions': []}, ('GET', '/v1/sessions'): {'sessions': [
+            {'sessionId': 'a', 'sessionName': 'Text', 'channel': 'SESSION_CHANNEL_SMS', 'lastActivityAt': '2026-12-06T10:00:00Z'},
+            {'sessionId': 'b', 'sessionName': 'Mail', 'channel': 'SESSION_CHANNEL_EMAIL'},
+            {'sessionId': 'c', 'sessionName': 'Call', 'channel': 'SESSION_CHANNEL_VOICE'},
+            {'sessionId': 'd', 'sessionName': 'App', 'channel': 'SESSION_CHANNEL_UNSPECIFIED'},
+            {'sessionId': 'e', 'sessionName': 'New kind', 'channel': 'SESSION_CHANNEL_FAX'},
+        ]}})
+        chats = client.chats()
+        self.assertEqual([chat['kind'] for chat in chats], ['sms', 'email', 'call', 'chat', 'chat'])
+        self.assertEqual(chats[0]['at'], '2026-12-06T10:00:00Z')
+
+    def test_recent_chats_read_on_until_three_when_call_parts_fill_a_page(self):
+        def page(call):
+            token = call['query'].get('page_token', [''])[0]
+            parts = [{'sessionId': f'part-{token}-{n}', 'parentSessionId': 'call', 'channel': 'SESSION_CHANNEL_VOICE'}
+                     for n in range(3)]
+            if token == '':
+                return {'sessions': [{'sessionId': 'p', 'sessionName': 'Pinned'},
+                                     {'sessionId': 'one', 'sessionName': 'One'}, *parts], 'nextPageToken': 't2'}
+            if token == 't2':
+                return {'sessions': [*parts, {'sessionId': 'two', 'sessionName': 'Two'}], 'nextPageToken': 't3'}
+            return {'sessions': [{'sessionId': 'three', 'sessionName': 'Three'},
+                                 {'sessionId': 'four', 'sessionName': 'Four'}], 'nextPageToken': 't4'}
+        client = fo({('GET', '/v1/sessions:recent'): {'pinnedSessions': [{'sessionId': 'p', 'sessionName': 'Pinned'}]},
+                     ('GET', '/v1/sessions'): page})
+        self.assertEqual([chat['id'] for chat in client.chats()], ['fo-p', 'fo-one', 'fo-two', 'fo-three', 'fo-four'])
+        self.assertEqual(len([call for call in client.open.calls if call['path'] == '/v1/sessions']), 3)
+
+    def test_recent_chats_stop_after_five_pages(self):
+        client = fo({('GET', '/v1/sessions:recent'): {'sessions': []},
+                     ('GET', '/v1/sessions'): lambda call: {
+                         'sessions': [{'sessionId': 'x', 'parentSessionId': 'call'}], 'nextPageToken': 'more'}})
+        self.assertEqual(client.chats(), [])
+        self.assertEqual(len([call for call in client.open.calls if call['path'] == '/v1/sessions']), 5)
+
+
+class HistoryTests(unittest.TestCase):
+    def listing(self, pages):
+        def answer(call):
+            token = call['query'].get('page_token', [''])[0]
+            return pages[token]
+        return answer
+
+    def test_history_reads_every_page_newest_first_without_call_parts(self):
+        client = fo({
+            ('GET', '/v1/sessions'): self.listing({
+                '': {'sessions': [
+                    {'sessionId': 'old', 'sessionName': 'Old mail', 'channel': 'SESSION_CHANNEL_EMAIL', 'lastActivityAt': '2026-10-30T09:00:00Z'},
+                    {'sessionId': 'part', 'parentSessionId': 'call', 'channel': 'SESSION_CHANNEL_VOICE', 'lastActivityAt': '2026-12-06T09:00:00Z'},
+                ], 'nextPageToken': 'n'},
+                'n': {'sessions': [
+                    {'sessionId': 'new', 'sessionName': 'New text', 'channel': 'SESSION_CHANNEL_SMS', 'lastActivityAt': '2026-12-05T09:00:00Z'},
+                    {'sessionId': 'sys', 'system': True},
+                ]},
+            }),
+            ('GET', '/v1/sessions:recent'): {'pinnedSessions': [{'sessionId': 'old', 'sessionName': 'Old mail'}], 'sessions': []},
+        })
+        self.assertEqual(client.all_chats(), [
+            {'id': 'fo-new', 'name': 'New text', 'pinned': False, 'kind': 'sms', 'at': '2026-12-05T09:00:00Z'},
+            {'id': 'fo-old', 'name': 'Old mail', 'pinned': True, 'kind': 'email', 'at': '2026-10-30T09:00:00Z'},
+        ])
+        def listed():
+            return [call for call in client.open.calls
+                    if call['path'] == '/v1/sessions' and call['query']['page_size'] == ['200']]
+        self.assertEqual(listed()[0]['query'], {'page_size': ['200']})
+        self.assertEqual(listed()[1]['query']['page_token'], ['n'])
+        client.all_chats()
+        self.assertEqual(len(listed()), 2)
+
+    def test_history_stops_after_twenty_pages(self):
+        client = fo({('GET', '/v1/sessions'): lambda call: {'sessions': [], 'nextPageToken': 'more'},
+                     ('GET', '/v1/sessions:recent'): {'sessions': []}})
+        client.all_chats()
+        self.assertEqual(len([call for call in client.open.calls if call['path'] == '/v1/sessions'
+                              and call['query']['page_size'] == ['200']]), 20)
+
+    def test_a_chat_opened_from_history_stays_in_status_until_recents_list_it(self):
+        newest = [{'sessionId': n, 'sessionName': n} for n in ('a', 'b', 'c')]
+        pages = {'': {'sessions': newest, 'nextPageToken': 'n'},
+                 'n': {'sessions': [{'sessionId': 'old', 'sessionName': 'Old mail', 'channel': 'SESSION_CHANNEL_EMAIL'}]}}
+        client = fo({
+            ('GET', '/v1/sessions'): lambda call: pages[call['query'].get('page_token', [''])[0]],
+            ('GET', '/v1/sessions:recent'): {'sessions': []},
+            ('GET', '/v1/sessions/old/events'): {'events': []},
+            ('GET', '/v1/users/me/profile'): {'displayName': 'Sam'},
+        })
+        self.assertNotIn('fo-old', [chat['id'] for chat in client.chats()])
+        client.all_chats()
+        client.history('old')
+        state, statuses = client.state()
+        self.assertEqual([chat['id'] for chat in state['chats']], ['fo-a', 'fo-b', 'fo-c', 'fo-old'])
+        self.assertTrue(statuses['fo-old']['ready'])
+        pages[''] = {'sessions': [{'sessionId': 'old', 'sessionName': 'Old mail'}, *newest]}
+        self.assertEqual([chat['id'] for chat in client.chats(force=True)], ['fo-old', 'fo-a', 'fo-b', 'fo-c'])
+
+    def test_pinning_goes_through_fo_and_shows_at_once(self):
+        client = fo({
+            ('GET', '/v1/sessions'): {'sessions': [{'sessionId': 'a', 'sessionName': 'A'}]},
+            ('GET', '/v1/sessions:recent'): {'sessions': [{'sessionId': 'a', 'sessionName': 'A'}]},
+            ('POST', '/v1/sessions/a:pin'): {},
+            ('POST', '/v1/sessions/a:unpin'): {},
+        })
+        client.chats()
+        client.all_chats()
+        client.pin('a', True)
+        self.assertEqual(client.open.calls[-1]['body'], {})
+        self.assertTrue(client.recents[0]['pinned'])
+        self.assertTrue(client.all_chats()[0]['pinned'])
+        self.assertEqual(client.recents_at, 0)
+        client.pin('a', False)
+        self.assertEqual(client.open.calls[-1]['path'], '/v1/sessions/a:unpin')
+        self.assertFalse(client.all_chats()[0]['pinned'])
+
+    def test_a_refused_pin_changes_nothing(self):
+        client = fo({('GET', '/v1/sessions:recent'): {'sessions': []},
+                     ('GET', '/v1/sessions'): {'sessions': [{'sessionId': 'a', 'sessionName': 'A'}]},
+                     ('POST', '/v1/sessions/a:pin'): 500})
+        client.chats()
+        with self.assertRaises(FoError):
+            client.pin('a', True)
+        self.assertFalse(client.recents[0]['pinned'])
 
     def test_history_keeps_conversation_text_only(self):
         rows = history_messages([
@@ -254,6 +383,32 @@ class AgentHubTests(unittest.TestCase):
         self.assertEqual(state['fo']['chats'][0]['name'], 'Trip')
         fo_client.state.return_value = ({'route': 'account', 'signedIn': False, 'account': '', 'chats': []}, {})
         self.assertEqual(inbox.connections()['statuses']['fo']['label'], 'Sign in to Fo')
+
+    def test_fo_history_and_pin_routes(self):
+        fo_client = Mock()
+        fo_client.all_chats.return_value = [{'id': 'fo-a', 'name': 'A', 'pinned': False, 'kind': 'chat', 'at': ''}]
+        inbox = Inbox('http://127.0.0.1:4391', None, None, fo=fo_client)
+        signed = {'Cookie': f'inbox_session={inbox.session}', 'Origin': 'http://127.0.0.1:4391'}
+        handler = self.handler(inbox, 'GET', '/api/fo/history', signed)
+        with patch.object(handler, 'json') as reply:
+            handler.route()
+            self.assertEqual(reply.call_args.args, ({'chats': fo_client.all_chats.return_value},))
+            fo_client.all_chats.assert_called_once_with(force=False)
+            handler.path = '/api/fo/history?refresh=1'
+            handler.route()
+            fo_client.all_chats.assert_called_with(force=True)
+        inbox.status_cache = {'cached': True}
+        handler = self.handler(inbox, 'POST', '/api/fo/chats/fo-Ab_c-1/pin', signed)
+        with patch.object(handler, 'json') as reply, patch.object(handler, 'read_body', return_value={'pinned': True}):
+            handler.route()
+            fo_client.pin.assert_called_once_with('Ab_c-1', True)
+            self.assertEqual(reply.call_args.args, ({'pinned': True},))
+            self.assertIsNone(inbox.status_cache)
+        handler = self.handler(inbox, 'POST', '/api/fo/chats/fo-Ab_c-1/pin', signed)
+        with patch.object(handler, 'json') as reply, patch.object(handler, 'read_body', return_value={'pinned': 'yes'}):
+            handler.route()
+            self.assertEqual(reply.call_args.args[1], 400)
+            fo_client.pin.assert_called_once()
 
     def test_fo_chat_messages_go_through_the_fo_account(self):
         fo_client = Mock()

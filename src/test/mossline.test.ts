@@ -1319,3 +1319,68 @@ describe("Slack text", () => {
     );
   });
 });
+
+describe("Fo account chats in the sidebar", () => {
+  function liveFo() {
+    localStorage.removeItem("mossline:mode");
+    const chat = (id: string, name: string, pinned = false) => ({
+      id: `fo-${id}`,
+      name,
+      pinned,
+      kind: "chat",
+      at: "2026-12-06T09:00:00Z",
+    });
+    const chats = [
+      chat("p", "Pinned plan", true),
+      chat("a", "Groceries"),
+      chat("b", "Flights"),
+      chat("c", "Dentist"),
+      chat("d", "Old taxes"),
+    ];
+    const ready = { label: "Connected", ready: true };
+    const fetch = vi.fn(async (path: string, request?: RequestInit) => {
+      if (path.startsWith("/api/status")) {
+        return Response.json({
+          statuses: Object.fromEntries(chats.map((row) => [row.id, ready])),
+          fo: { route: "account", signedIn: true, account: "Sam", chats },
+        });
+      }
+      if (path === "/api/fo/history") return Response.json({ chats });
+      if (path.endsWith("/pin")) return Response.json(JSON.parse(String(request?.body)));
+      return Response.json([]);
+    });
+    vi.stubGlobal("fetch", fetch);
+    return fetch;
+  }
+
+  it("lists pinned chats and the three newest, then View all", async () => {
+    liveFo();
+    render(createElement(Mossline));
+    const inbox = screen.getByRole("navigation", { name: "Inbox" });
+    expect(await within(inbox).findByRole("button", { name: /Pinned plan/ })).toBeVisible();
+    for (const name of ["Groceries", "Flights", "Dentist"]) {
+      expect(within(inbox).getByRole("button", { name: new RegExp(name) })).toBeVisible();
+    }
+    expect(within(inbox).queryByRole("button", { name: /Old taxes/ })).toBeNull();
+    expect(within(inbox).getByRole("button", { name: "Pinned plan, pinned" })).toBeVisible();
+    fireEvent.click(within(inbox).getByRole("button", { name: "View all Fo chats" }));
+    expect(await screen.findByRole("heading", { name: "Chat history" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: /^Old taxes/ })).toBeVisible();
+  });
+
+  it("pins a chat from its right-click menu", async () => {
+    const fetch = liveFo();
+    render(createElement(Mossline));
+    const inbox = screen.getByRole("navigation", { name: "Inbox" });
+    fireEvent.contextMenu(await within(inbox).findByRole("button", { name: /Flights/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Pin" }));
+    });
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/fo/chats/fo-b/pin",
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ pinned: true }) }),
+    );
+    fireEvent.contextMenu(within(inbox).getByRole("button", { name: /Pinned plan/ }));
+    expect(screen.getByRole("menuitem", { name: "Unpin" })).toBeVisible();
+  });
+});

@@ -7,6 +7,7 @@ token reaches the web view. Each Fo chat is one Clovy agent, `fo-<session>`.
 import base64
 from datetime import datetime, timezone
 import hashlib
+from itertools import repeat
 import json
 from pathlib import Path
 import re
@@ -28,6 +29,13 @@ CHAT_ROUTE = re.compile(r'fo-([A-Za-z0-9_-]{1,200})')
 SESSION = re.compile(r'[A-Za-z0-9_-]{1,200}')
 ROUTES = {'imessage', 'account'}
 RECENTS_FOR = 20
+HISTORY_FOR = 60
+# Fo's apps show this many recent chats before "View all"; recents read on
+# until they have them, since call parts can fill whole pages.
+RECENT_CHATS = 3
+RECENT_PAGES = 5
+HISTORY_PAGES = 20
+KINDS = {'SESSION_CHANNEL_SMS': 'sms', 'SESSION_CHANNEL_EMAIL': 'email', 'SESSION_CHANNEL_VOICE': 'call'}
 KEYCHAIN = ('clovy', 'com.clovy.fo.wajo')
 # Messages Wajo writes into a chat as you, for Fo's own context. Fo's apps hide them.
 INJECTED = (
@@ -54,6 +62,16 @@ def chat_id(session):
 
 def b64url(data):
     return base64.urlsafe_b64encode(data).rstrip(b'=').decode()
+
+
+def chat_row(row, pinned=False):
+    """One top-level Fo chat as Clovy lists it, or None for system chats and call parts."""
+    session = row.get('sessionId') or ''
+    if not SESSION.fullmatch(session) or row.get('system') or row.get('parentSessionId'):
+        return None
+    name = (row.get('sessionName') or '').strip() or 'Untitled chat'
+    return {'id': chat_id(session), 'name': name[:120], 'pinned': pinned or bool(row.get('pinned')),
+            'kind': KINDS.get(row.get('channel'), 'chat'), 'at': row.get('lastActivityAt') or ''}
 
 
 def visible_user_text(text):
@@ -139,6 +157,9 @@ class WajoFo:
         self.account = None
         self.recents = None
         self.recents_at = 0
+        self.everything = None
+        self.everything_at = 0
+        self.viewed = []
         self.fresh = []
         self.runs = {}
         self.history_cache = {}
@@ -236,8 +257,8 @@ class WajoFo:
     def forget(self):
         self.vault.clear()
         with self.lock:
-            self.session = self.account = self.recents = None
-            self.fresh = []
+            self.session = self.account = self.recents = self.everything = None
+            self.fresh, self.viewed = [], []
             self.history_cache.clear()
         self.on_change()
 
@@ -281,22 +302,73 @@ class WajoFo:
         with self.lock:
             stale = force or self.recents is None or self.clock() - self.recents_at >= RECENTS_FOR
         if stale:
-            page = self.call('GET', '/v1/sessions:recent?' + urlencode({'page_size': 30, 'self_only': 'true'}))
-            seen, rows = set(), []
-            for pinned, group in ((True, page.get('pinnedSessions') or []), (False, page.get('sessions') or [])):
-                for row in group:
-                    session = row.get('sessionId') or ''
-                    if (not SESSION.fullmatch(session) or row.get('system') or row.get('parentSessionId')
-                            or session in seen):
-                        continue
-                    seen.add(session)
-                    name = (row.get('sessionName') or '').strip() or 'Untitled chat'
-                    rows.append({'id': chat_id(session), 'name': name[:120], 'pinned': pinned or bool(row.get('pinned'))})
+            # Only recents say which chats are pinned. Fo's full list is newest
+            # first and, unlike recents, keeps call parts from crowding out chats.
+            pinned = self.call('GET', '/v1/sessions:recent?' + urlencode({'page_size': 30, 'self_only': 'true'}))
+            rows = [chat for chat in map(chat_row, pinned.get('pinnedSessions') or [], repeat(True)) if chat]
+            seen = {chat['id'] for chat in rows}
+            token = ''
+            for _ in range(RECENT_PAGES):
+                query = {'page_size': 50}
+                if token:
+                    query['page_token'] = token
+                page = self.call('GET', '/v1/sessions?' + urlencode(query))
+                for row in page.get('sessions') or []:
+                    chat = chat_row(row)
+                    if chat and chat['id'] not in seen:
+                        seen.add(chat['id'])
+                        rows.append(chat)
+                token = page.get('nextPageToken') or ''
+                if not token or sum(not chat['pinned'] for chat in rows) >= RECENT_CHATS:
+                    break
             with self.lock:
                 self.recents, self.recents_at = rows, self.clock()
-                self.fresh = [chat for chat in self.fresh if chat['id'] not in {row['id'] for row in rows}]
+                self.fresh = [chat for chat in self.fresh if chat['id'] not in seen]
+                self.viewed = [chat for chat in self.viewed if chat['id'] not in seen]
         with self.lock:
-            return [*self.fresh, *self.recents]
+            return [*self.fresh, *self.recents, *self.viewed]
+
+    def all_chats(self, force=False):
+        """Every top-level Fo chat, newest first, for the chat history page."""
+        with self.lock:
+            stale = force or self.everything is None or self.clock() - self.everything_at >= HISTORY_FOR
+        if stale:
+            seen, rows, token = set(), [], ''
+            for _ in range(HISTORY_PAGES):
+                # Fo answers at most about 200 sessions a page.
+                query = {'page_size': 200}
+                if token:
+                    query['page_token'] = token
+                page = self.call('GET', '/v1/sessions?' + urlencode(query))
+                for row in page.get('sessions') or []:
+                    chat = chat_row(row)
+                    if chat and chat['id'] not in seen:
+                        seen.add(chat['id'])
+                        rows.append(chat)
+                token = page.get('nextPageToken') or ''
+                if not token:
+                    break
+            # Fo's list does not say which chats are pinned; recents do.
+            pinned = {chat['id'] for chat in self.chats() if chat['pinned']}
+            for chat in rows:
+                chat['pinned'] = chat['pinned'] or chat['id'] in pinned
+            rows.sort(key=lambda chat: chat['at'], reverse=True)
+            with self.lock:
+                self.everything, self.everything_at = rows, self.clock()
+        with self.lock:
+            fresh = [chat for chat in self.fresh if chat['id'] not in {row['id'] for row in self.everything}]
+            return [dict(chat) for chat in (*fresh, *self.everything)]
+
+    def pin(self, session, pinned):
+        self.call('POST', f'/v1/sessions/{session}:{"pin" if pinned else "unpin"}', {})
+        identifier = chat_id(session)
+        with self.lock:
+            for chat in (*self.fresh, *(self.recents or []), *self.viewed, *(self.everything or [])):
+                if chat['id'] == identifier:
+                    chat['pinned'] = pinned
+            # Recents move pinned chats to the top; read them again on the next check.
+            self.recents_at = 0
+        self.on_change()
 
     def profile(self):
         if self.account is None:
@@ -336,7 +408,8 @@ class WajoFo:
         session = self.call('POST', f'/v1/agents/{self.agent}/sessions:generateId', {'agentId': self.agent}).get('sessionId') or ''
         if not SESSION.fullmatch(session):
             raise FoError('Fo did not start a new chat.', 502)
-        chat = {'id': chat_id(session), 'name': 'New chat', 'pinned': False}
+        chat = {'id': chat_id(session), 'name': 'New chat', 'pinned': False, 'kind': 'chat',
+                'at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')}
         with self.lock:
             self.fresh.insert(0, chat)
             self.history_cache[session] = []
@@ -347,6 +420,11 @@ class WajoFo:
 
     def history(self, session):
         with self.lock:
+            identifier = chat_id(session)
+            listed = {chat['id'] for chat in (*self.fresh, *(self.recents or []), *self.viewed)}
+            if identifier not in listed:
+                # Opened from the chat history page: keep it in status until recents list it.
+                self.viewed += [dict(chat) for chat in self.everything or [] if chat['id'] == identifier]
             run = self.runs.get(chat_id(session))
             cached = self.history_cache.get(session)
             # A chat made here has nothing on Fo's side until its first message.

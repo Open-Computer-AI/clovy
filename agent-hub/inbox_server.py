@@ -52,6 +52,7 @@ NAMES = {
 AGENTS = (*NAMES, 'dot', 'grok')
 # System Settings, Privacy and Security, Full Disk Access.
 FULL_DISK_ACCESS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'
+FO_PIN = re.compile(r'/api/fo/chats/fo-([A-Za-z0-9_-]{1,200})/pin')
 GROK_SIGN_IN_ROUTES = {('POST', '/api/grok/signin/start'): 'start',
                        ('GET', '/api/grok/signin/status'): 'status',
                        ('POST', '/api/grok/signin/open'): 'reopen',
@@ -890,6 +891,19 @@ class Handler(BaseHTTPRequestHandler):
             if fo and self.command == 'POST' and url.path == '/api/fo/chats':
                 self.read_body()
                 self.json(fo.new_chat())
+                return
+            if fo and self.command == 'GET' and url.path == '/api/fo/history':
+                self.json({'chats': fo.all_chats(force=parse_qs(url.query).get('refresh') == ['1'])})
+                return
+            pinning = FO_PIN.fullmatch(url.path)
+            if fo and self.command == 'POST' and pinning:
+                pinned = self.read_body().get('pinned')
+                if not isinstance(pinned, bool):
+                    raise InboxError('Say whether to pin the chat.', 400)
+                fo.pin(pinning[1], pinned)
+                with self.inbox.lock:
+                    self.inbox.status_cache = None
+                self.json({'pinned': pinned})
                 return
             if self.command == 'GET' and url.path == '/connect/beeper':
                 self.respond(302, 'text/plain', b'', Location=self.inbox.connect_url())

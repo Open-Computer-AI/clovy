@@ -14,8 +14,27 @@ export type FoChatId = `fo-${string}`;
 export type AgentId = BuiltinAgentId | DotAgentId | `grok-${string}` | FoChatId;
 export const agentIds = Object.keys(agents) as BuiltinAgentId[];
 export type GrokBot = { id: "grok" | `grok-${string}`; name: string };
-/** One chat in your Fo account. Pinned chats come first. */
-export type FoChat = { id: FoChatId; name: string; pinned: boolean };
+/** How a Fo chat reached Fo: in Fo's app, by iMessage, by email or by phone. */
+export type FoChatKind = "chat" | "sms" | "email" | "call";
+/** One chat in your Fo account. Pinned chats come first. `at` is its last activity. */
+export type FoChat = {
+  id: FoChatId;
+  name: string;
+  pinned: boolean;
+  kind?: FoChatKind;
+  at?: string;
+};
+/** Fo's apps list this many recent chats before "View all". */
+export const FO_RECENTS = 3;
+
+/** The Fo chats the sidebar lists: every pinned one, the newest others, and the open one. */
+export function foSidebarChats(chats: readonly FoChat[], active?: AgentId): FoChat[] {
+  const pinned = chats.filter((chat) => chat.pinned);
+  const recent = chats.filter((chat) => !chat.pinned).slice(0, FO_RECENTS);
+  const shown = [...pinned, ...recent];
+  const open = chats.find((chat) => chat.id === active);
+  return open && !shown.includes(open) ? [...shown, open] : shown;
+}
 /** How Fo reaches Clovy: your iMessage chat with Fo, or your Fo account. */
 export type FoRoute = "imessage" | "account";
 export type FoState = {

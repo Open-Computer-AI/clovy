@@ -1954,6 +1954,43 @@ span.mossline-transcript-file {
   width: var(--control-xs);
 }
 
+/* A pinned Fo chat shows its pin where a face would be. */
+.mossline-avatar-space {
+  display: inline-grid;
+  place-items: center;
+  color: var(--muted-foreground);
+}
+
+/* Fo's chat history fills the panel like Settings and scrolls on its own. */
+.mossline-fo-history {
+  min-height: 0;
+  overflow-y: auto;
+  padding-inline: var(--sp-6);
+  animation: mossline-thread-in 240ms var(--ease-out);
+}
+.mossline-fo-history .folder-note-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: 100%;
+}
+.mossline-fo-history-pinned {
+  flex: none;
+  color: var(--muted-foreground);
+}
+.mossline-fo-history .folder-note-menu[aria-pressed="true"] {
+  color: var(--foreground);
+}
+.mossline-fo-history-error {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+}
+.mossline-fo-history-loading {
+  align-self: center;
+  margin-top: var(--sp-6);
+}
+
 .mossline-new-chat-note {
   margin: var(--sp-1) var(--sp-2);
   font-size: var(--fs-xs);
@@ -2456,6 +2493,7 @@ span.mossline-transcript-file {
 @media (prefers-reduced-motion: reduce) {
   .mossline-thread-stage,
   .mossline-settings,
+  .mossline-fo-history,
   .mossline-tapbacks[data-new],
   .mossline-nav-status[data-status="unread"],
   .mossline-newest,
