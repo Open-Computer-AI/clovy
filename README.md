@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Open-Computer-AI/mossline-desktop/releases/latest">
-    <img alt="Latest Release" src="https://img.shields.io/github/v/release/Open-Computer-AI/mossline-desktop?label=download">
+  <a href="https://github.com/Open-Computer-AI/clovy/releases/latest">
+    <img alt="Latest Release" src="https://img.shields.io/github/v/release/Open-Computer-AI/clovy?label=download">
   </a>
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20(x86%20%26%20ARM)-1a4d36">
   <a href="LICENSE">
@@ -32,7 +32,7 @@
 
 ## Download & Install (No Setup Required)
 
-Grab the latest standalone installer from **[Releases](https://github.com/Open-Computer-AI/mossline-desktop/releases/latest)**:
+Grab the latest standalone installer from **[Releases](https://github.com/Open-Computer-AI/clovy/releases/latest)**:
 
 | Platform | Architecture | Installer |
 |---|---|---|
