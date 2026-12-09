@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::ipc::{InvokeBody, Request};
@@ -69,7 +69,7 @@ fn wait_for_hub(port: u16) -> Result<(), String> {
     Err(format!("Clovy local service did not start on port {port}."))
 }
 
-fn enriched_path() -> String {
+fn enriched_path(fallback_bin: Option<&std::path::Path>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
         let nvm_versions = std::path::Path::new(&home).join(".nvm/versions/node");
@@ -94,6 +94,11 @@ fn enriched_path() -> String {
             parts.push(current);
         }
     }
+    // Bundled runtime/bin (e.g. fallback `node`) goes last so a user's own
+    // installation is preferred when present.
+    if let Some(dir) = fallback_bin.filter(|p| p.is_dir()) {
+        parts.push(dir.to_string_lossy().into_owned());
+    }
     parts.join(":")
 }
 
@@ -114,7 +119,14 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
     let key = generate_native_key()?;
     let port = pick_hub_port();
     let runtime = resources.join("runtime");
-    let python = std::env::var("MOSS_PYTHON").unwrap_or_else(|_| "python3".into());
+    let bundled_python = runtime.join("python").join("bin").join("python3");
+    let python = std::env::var("MOSS_PYTHON").unwrap_or_else(|_| {
+        if bundled_python.is_file() {
+            bundled_python.to_string_lossy().into_owned()
+        } else {
+            "python3".into()
+        }
+    });
     let mut cmd = Command::new(&python);
     cmd.arg("-B")
         .arg(&service)
@@ -122,8 +134,20 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
         .arg(port.to_string())
         .arg("--static-dir")
         .arg(&dist)
-        .env("PATH", enriched_path())
-        .env("MOSS_DOT_NATIVE_KEY", &key);
+        .arg("--watch-stdin")
+        .stdin(Stdio::piped())
+        .env("PATH", enriched_path(Some(&runtime.join("bin"))))
+        .env("MOSS_DOT_NATIVE_KEY", &key)
+        .env_remove("PYTHONHOME")
+        .env_remove("PYTHONPATH");
+    if bundled_python.is_file() {
+        cmd.env("PYTHONHOME", runtime.join("python"));
+    } else {
+        // AppImage's AppRun exports LD_LIBRARY_PATH pointing inside the mount,
+        // which can break system python3's shared libraries.
+        #[cfg(target_os = "linux")]
+        cmd.env_remove("LD_LIBRARY_PATH");
+    }
     if runtime.is_dir() {
         cmd.env("MOSS_RUNTIME_DIR", &runtime);
     }
@@ -146,8 +170,22 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
 fn stop_packaged_hub() {
     if let Ok(mut slot) = HUB_CHILD.lock() {
         if let Some(mut child) = slot.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            // Closing stdin triggers `--watch-stdin` clean shutdown in inbox_server.py.
+            drop(child.stdin.take());
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                }
+            }
         }
     }
 }
@@ -728,7 +766,7 @@ fn main() {
         .expect("Clovy desktop window should build");
 
     app.run(|_, event| {
-        if matches!(event, RunEvent::Exit) {
+        if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
             stop_packaged_hub();
         }
     });

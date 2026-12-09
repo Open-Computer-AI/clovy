@@ -12,6 +12,7 @@ this: grokbot uses it on its own, so Grok connects without a step.
 import json
 import re
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -39,12 +40,15 @@ def _run(argv, cwd):
 
 
 def _security(args):
+    if sys.platform != 'darwin':
+        return 44
     return subprocess.run(['security', *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, timeout=10, check=False).returncode
 
 
 def _open(url):
-    subprocess.run(['open', url], check=False, timeout=10)
+    opener = 'open' if sys.platform == 'darwin' else 'xdg-open'
+    subprocess.run([opener, url], check=False, timeout=10)
 
 
 def _background(work):

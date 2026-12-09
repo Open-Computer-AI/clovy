@@ -8,7 +8,7 @@
  * and invokes `tauri build` without mutating tracked files.
  */
 import { spawn } from "node:child_process";
-import { access, chmod, cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, cp, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -129,6 +129,79 @@ async function main() {
     }
   }
 
+  // Bundle portable standalone Python + Synapse site-packages on macOS so fresh
+  // machines can run both Agent Hub and the local Dot Matrix bridge out of the box.
+  if (process.platform === "darwin") {
+    const synapseSrc = join(runtimeSource, "synapse");
+    const synapsePythonLink = join(synapseSrc, "bin", "python");
+    try {
+      const realPythonBin = await realpath(synapsePythonLink);
+      const pythonHomeSrc = resolve(realPythonBin, "..", "..");
+      const pythonDest = join(runtimeDest, "python");
+      const synapseDest = join(runtimeDest, "synapse");
+      await mkdir(pythonDest, { recursive: true });
+      const skipPython = (p) =>
+        !p.includes("/__pycache__") &&
+        !p.includes("/lib/python3.13/test") &&
+        !p.includes("/lib/python3.13/idlelib") &&
+        !p.includes("/lib/python3.13/tkinter") &&
+        !p.includes("/lib/python3.13/ensurepip") &&
+        !p.includes("/lib/python3.13/turtledemo") &&
+        !p.endsWith(".pyc");
+      await cp(join(pythonHomeSrc, "bin"), join(pythonDest, "bin"), {
+        recursive: true,
+        filter: skipPython,
+      });
+      await cp(join(pythonHomeSrc, "lib"), join(pythonDest, "lib"), {
+        recursive: true,
+        filter: skipPython,
+      });
+      // Replace any broken/absolute symlinks in python/bin with relative ones
+      await mkdir(join(synapseDest, "bin"), { recursive: true });
+      await mkdir(join(synapseDest, "lib", "python3.13"), { recursive: true });
+      await cp(
+        join(synapseSrc, "lib", "python3.13", "site-packages"),
+        join(synapseDest, "lib", "python3.13", "site-packages"),
+        {
+          recursive: true,
+          filter: (p) => !p.includes("/__pycache__") && !p.endsWith(".pyc"),
+        },
+      );
+      const synapseLauncher = join(synapseDest, "bin", "python");
+      await writeFile(
+        synapseLauncher,
+        [
+          "#!/bin/sh",
+          'DIR="$(cd "$(dirname "$0")" && pwd)"',
+          'PY_HOME="$(cd "$DIR/../../python" && pwd)"',
+          'SITE="$(cd "$DIR/../lib/python3.13/site-packages" && pwd)"',
+          'export PYTHONHOME="$PY_HOME"',
+          'export PYTHONPATH="$SITE${PYTHONPATH:+:$PYTHONPATH}"',
+          'exec "$PY_HOME/bin/python3.13" "$@"',
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      await chmod(synapseLauncher, 0o755);
+      hasBundledRuntime = true;
+    } catch (err) {
+      console.warn("Skipping portable Synapse bundle:", err instanceof Error ? err.message : err);
+    }
+
+    // Bundle standalone `node` binary as a fallback (placed at the end of PATH)
+    // so Grok Bot & Slack live socket work on fresh Macs without Node installed.
+    try {
+      const nodeBinDir = join(runtimeDest, "bin");
+      await mkdir(nodeBinDir, { recursive: true });
+      const nodeDest = join(nodeBinDir, "node");
+      await cp(process.execPath, nodeDest);
+      await chmod(nodeDest, 0o755);
+      hasBundledRuntime = true;
+    } catch (err) {
+      console.warn("Skipping fallback node binary:", err instanceof Error ? err.message : err);
+    }
+  }
+
   const baseConfig = JSON.parse(await readFile(join(root, "desktop", "tauri.conf.json"), "utf8"));
   const defaultBundles =
     process.platform === "darwin"
@@ -181,6 +254,10 @@ async function main() {
   const configPath = join(stage, "tauri.conf.json");
   await writeFile(configPath, `${JSON.stringify(packagedConfig, null, 2)}\n`);
 
+  if (process.platform === "darwin") {
+    // Eject any previously mounted Clovy DMG so bundle_dmg.sh never collides with /Volumes/Clovy.
+    await run("diskutil", ["eject", "/Volumes/Clovy"], { stdio: "ignore" }).catch(() => {});
+  }
   console.log(
     `Running Tauri bundle build for ${process.platform} (${JSON.stringify(packagedConfig.bundle.targets)})...`,
   );

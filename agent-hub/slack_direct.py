@@ -8,12 +8,13 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import threading
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, build_opener
 
-from dot_matrix import NoRedirect
+from dot_matrix import SUPPORT, NoRedirect, write_private
 
 
 MANIFEST = {
@@ -84,7 +85,16 @@ def dm_id(value):
     return next((part for part in parts if DM.fullmatch(part)), None)
 
 
+SLACK_FALLBACK = SUPPORT / 'slack' / 'connection.json'
+
+
 def saved_connection():
+    if sys.platform != 'darwin':
+        try:
+            saved = json.loads(SLACK_FALLBACK.read_text())
+            return saved if isinstance(saved, dict) else None
+        except (OSError, ValueError):
+            return None
     try:
         result = subprocess.run(KEYCHAIN, capture_output=True, timeout=8, check=True)
         return json.loads(base64.b64decode(result.stdout, validate=False))
@@ -93,6 +103,13 @@ def saved_connection():
 
 
 def store_connection(connection):
+    if sys.platform != 'darwin':
+        try:
+            SLACK_FALLBACK.parent.mkdir(parents=True, exist_ok=True)
+            write_private(SLACK_FALLBACK, connection)
+        except OSError:
+            raise SlackError('Could not save the Slack connection.') from None
+        return
     # Use stdin so Keychain credentials never appear in process arguments.
     encoded = base64.b64encode(json.dumps(connection, separators=(',', ':')).encode()).decode()
     command = f'add-generic-password -U -a clovy -s com.clovy.instinct.slack -w {encoded}\n'

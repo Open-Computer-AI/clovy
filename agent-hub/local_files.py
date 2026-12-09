@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import subprocess
+import sys
 import time
 
 # Files a downloaded copy may open directly. Anything else is shown in Finder,
@@ -22,9 +23,12 @@ def open_private_file(root, key, name, data, *, opener=subprocess.run):
     target = folder / safe
     target.write_bytes(data)
     os.chmod(target, 0o600)
-    # Mark it as downloaded so macOS checks it like any other file from the internet.
-    opener(['xattr', '-w', 'com.apple.quarantine', f'0081;{int(time.time()):x};Clovy;', str(target)],
-           capture_output=True, timeout=10)
     openable = target.suffix.lower().lstrip('.') in OPENABLE
-    opener(['open', *([] if openable else ['-R']), str(target)], capture_output=True, timeout=10)
+    if sys.platform == 'darwin':
+        # Mark it as downloaded so macOS checks it like any other file from the internet.
+        opener(['xattr', '-w', 'com.apple.quarantine', f'0081;{int(time.time()):x};Clovy;', str(target)],
+               capture_output=True, timeout=10)
+        opener(['open', *([] if openable else ['-R']), str(target)], capture_output=True, timeout=10)
+    else:
+        opener(['xdg-open', str(target if openable else folder)], capture_output=True, timeout=10)
     return {'name': safe, 'opened': openable}

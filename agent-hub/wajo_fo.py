@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import sys
 import threading
 import time
 from urllib.error import HTTPError, URLError
@@ -114,7 +115,15 @@ def frame_of(line):
 class Keychain:
     """The Fo session, kept as one generic password like the Slack connection."""
 
+    FALLBACK = SUPPORT / 'fo' / 'session.json'
+
     def load(self):
+        if sys.platform != 'darwin':
+            try:
+                saved = json.loads(self.FALLBACK.read_text())
+                return saved if isinstance(saved, dict) else None
+            except (OSError, ValueError):
+                return None
         try:
             found = subprocess.run(['/usr/bin/security', 'find-generic-password', '-a', KEYCHAIN[0],
                                     '-s', KEYCHAIN[1], '-w'], capture_output=True, timeout=8, check=True)
@@ -123,6 +132,13 @@ class Keychain:
             return None
 
     def save(self, session):
+        if sys.platform != 'darwin':
+            try:
+                self.FALLBACK.parent.mkdir(parents=True, exist_ok=True)
+                write_private(self.FALLBACK, session)
+            except OSError:
+                raise FoError('Could not save the Fo sign-in.') from None
+            return
         encoded = base64.b64encode(json.dumps(session, separators=(',', ':')).encode()).decode()
         # stdin keeps the token out of process arguments.
         command = f'add-generic-password -U -a {KEYCHAIN[0]} -s {KEYCHAIN[1]} -w {encoded}\n'
@@ -133,6 +149,12 @@ class Keychain:
             raise FoError('Could not save the Fo sign-in in Keychain.') from None
 
     def clear(self):
+        if sys.platform != 'darwin':
+            try:
+                self.FALLBACK.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
         try:
             subprocess.run(['/usr/bin/security', 'delete-generic-password', '-a', KEYCHAIN[0],
                             '-s', KEYCHAIN[1]], capture_output=True, timeout=8, check=False)

@@ -706,7 +706,17 @@ def project_history(state, rows):
                 or row.get('account_user_id') not in (dot, human) or row['id'] in seen):
             continue
         text = _text(content.get('text')).strip(GO_WS)
-        attachment = bool(content.get('attachments'))
+        raw_attachments = content.get('attachments') if isinstance(content.get('attachments'), list) else []
+        attachment = bool(raw_attachments)
+        names = []
+        for item in raw_attachments:
+            if not isinstance(item, dict):
+                continue
+            for key in ('name', 'file_name', 'filename', 'title'):
+                value = item.get(key)
+                if isinstance(value, str) and value.strip(GO_WS):
+                    names.append(value.strip(GO_WS))
+                    break
         card = history_card(row)
         if card is not None:
             if not card.get('prompt') and not card.get('title'):
@@ -714,13 +724,17 @@ def project_history(state, rows):
             else:
                 text = card.get('prompt', '') + card.get('title', '')
         if not text and attachment:
-            text = 'Attachment in ChatGPT'
+            text = names[0] if names else 'Attachment in ChatGPT'
         if text:
             seen.add(row['id'])
             message = {'id': 'dot-history:' + row['id'], 'text': text, 'self': row.get('account_user_id') == human,
                        'timestamp': row['_created'][2]}
             if attachment:
                 message['attachment'] = True
+            if names:
+                message['attachmentName'] = names[0]
+                if len(names) > 1:
+                    message['attachmentNames'] = names
             if card is not None:
                 message['event'] = card
             result.append((created_key(row), message))

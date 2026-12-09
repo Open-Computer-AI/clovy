@@ -673,6 +673,9 @@ export function AgentChatTurnRow({
             />
           ) : null,
         )}
+        {attachmentParts.length ? (
+          <AgentUserAttachmentList attachments={attachmentParts} onOpen={onOpenArtifact} />
+        ) : null}
         <AgentArtifactList
           artifacts={artifacts ?? []}
           onDownload={onDownloadArtifact}

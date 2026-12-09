@@ -1218,6 +1218,7 @@ def main():
     parser.add_argument('--grok-agent', default=os.getenv('AGENT_HUB_GROK_AGENT'))
     parser.add_argument('--mac-messages', action='store_true', help='Use local Apple Messages for Instinct and Fo.')
     parser.add_argument('--static-dir', help='Serve a built frontend dist/ directory on the same origin.')
+    parser.add_argument('--watch-stdin', action='store_true', help='Shut down when stdin reaches EOF (parent exited).')
     args = parser.parse_args()
     if args.frontend_origin and not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}', args.frontend_origin):
         parser.error('The frontend origin must be an exact http://127.0.0.1:PORT origin.')
@@ -1253,6 +1254,15 @@ def main():
             nuncio.connection()
         if slack:
             slack.start()
+        if args.watch_stdin:
+            def watch_parent():
+                try:
+                    while sys.stdin.buffer.read(1):
+                        pass
+                except OSError:
+                    pass
+                server.shutdown()
+            threading.Thread(target=watch_parent, daemon=True).start()
         print(f'Clovy is listening at {inbox.origin}', flush=True)
         try:
             server.serve_forever()

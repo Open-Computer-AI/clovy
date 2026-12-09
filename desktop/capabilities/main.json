@@ -2,6 +2,8 @@
   "identifier": "mossline-main",
   "description": "Open account windows and manage the Clovy window.",
   "windows": ["main"],
+  "local": true,
+  "remote": { "urls": ["http://127.0.0.1:*/*", "http://localhost:*/*"] },
   "permissions": [
     "allow-open-dot-login",
     "allow-dot-local-account",

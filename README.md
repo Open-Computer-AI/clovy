@@ -1,230 +1,135 @@
-> **Mossline desktop fork.** See [the Mossline plan and local run instructions](MOSSLINE.md). The upstream Clovy documentation below is retained for reference.
-
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="public/clovy-wordmark.svg">
-    <img src="public/clovy-wordmark.svg" alt="Clovy" width="160">
-  </picture>
+  <img src="public/app-icon.png" alt="Clovy" width="84">
 </p>
 
-<h3 align="center">Private AI on your Mac</h3>
+<h1 align="center">Clovy</h1>
 
 <p align="center">
-  Clovy brings chat, voice dictation, meeting notes, and a local agent into a single
-  private workspace. Local by default, routed through privacy-preserving AI, and
-  open source so the privacy claims can be checked instead of believed.
+  A local-first desktop inbox for all your AI agents — ChatGPT Dot, Grok Bot, Fo, Slack, and iMessage — running natively on macOS and Linux.
 </p>
 
 <p align="center">
-  <a href="https://opensoftware.co/download/mac">
-    <img alt="Download for macOS" src="https://img.shields.io/badge/download-macOS%2014%2B-c25a33">
+  <a href="https://github.com/Open-Computer-AI/mossline-desktop/releases/latest">
+    <img alt="Latest Release" src="https://img.shields.io/github/v/release/Open-Computer-AI/mossline-desktop?label=download">
   </a>
-  <a href="https://github.com/open-software-network/os-june-releases/releases/latest">
-    <img alt="Latest release" src="https://img.shields.io/github/v/release/open-software-network/os-june-releases?label=release">
-  </a>
-  <a href="https://trust.phala.com/app/6514acb0e08dc4825e2b6e22a46f0ed0ff455b54">
-    <img alt="Phala Trust Center - TEE verified" src="https://img.shields.io/badge/Phala%20Trust%20Center-TEE%20verified-success">
-  </a>
+  <img alt="Platforms" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20(x86%20%26%20ARM)-1a4d36">
   <a href="LICENSE">
     <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue">
   </a>
 </p>
 
-<p align="center">
-  <a href="https://opensoftware.co/clovy">Website</a> ·
-  <a href="https://opensoftware.co/clovy/changelog">Changelog</a> ·
-  <a href="https://opensoftware.co/verify">Verify</a> ·
-  <a href="https://t.me/+B4Z8KUqEsRc4ZGVh">Telegram</a> ·
-  <a href="https://x.com/OpenSoftwareCo">X</a>
-</p>
+---
 
-## Why Clovy
+## Features
 
-Most AI apps ask you to hand over your most sensitive data and trust them with
-it. Every prompt, file, and meeting reveals something about you, and a cloud
-agent with that reach is a remote company's window into your work.
+- **Unified agent inbox** — Talk to multiple ChatGPT Dots, Grok Bots, Fo chats, Slack DMs, and iMessage contacts (Instinct / Boardy) in one fast native desktop app.
+- **Live animated avatars** — Interactive 3D ChatGPT Dot characters (with preset character picker, idle animations, working reactions, and cursor gaze) and live Grok Bot SVG avatars.
+- **Rich attachments & file opening** — Send and receive files (`.xlsx`, `.csv`, `.pdf`, images, code, etc.) across Dot, Grok, and iMessage with one-click local download & open.
+- **Guided first-run onboarding** — Connects your accounts cleanly on a fresh machine without terminal setup.
+- **100% standalone desktop installers** — Bundles the native Tauri shell, React frontend, Python Agent Hub backend, portable Python 3.13, Matrix Synapse, `chatgpt-dots`, `grokbot`, and fallback Node.js 22.
 
-Clovy is built the other way around. The app and the agent run on your Mac.
-Notes, recordings, transcripts, files, sessions, and agent memory stay on your
-machine by default. When Clovy needs model inference, the request goes through
-Clovy API, an open source, TEE-attested service that keeps provider keys
-server-side and routes to private models with zero data retention by default.
-You do not have to take any of this on faith: the entire product is MIT
-licensed, and the exact code serving production is cryptographically
-verifiable.
+---
 
-## What Clovy does
+## Download & Install (No Setup Required)
 
-- **Chat.** Ask questions, do research, brainstorm, and build plans without
-  the conversation training someone else's model.
-- **Dictation.** Hold a key, talk, release. Clovy turns your voice into clean,
-  polished writing and pastes it into whatever app you were using, with
-  push-to-talk and hands-free modes and selectable writing styles.
-- **Meeting notes.** Clovy detects supported meetings and offers to take notes,
-  without a bot joining the call. It records microphone or microphone plus
-  system audio, orders the transcript into conversation turns, and generates
-  editable notes. Saved audio is kept so failed steps can be retried without
-  recording again.
-- **Agent.** A Clovy-owned local agent built on the OpenAI Agents SDK that
-  helps with files, research, and drafts. Sessions are sandboxed by default
-  and risky actions wait for your approval. Extend it with skills.
-- **Image generation.** Create images from a prompt, through the same private
-  routing as everything else.
-- **Your choice of models.** Pick generation, transcription, and dictation
-  models from the live catalog, each labeled with its privacy tier. Bring your
-  own Venice API key if you prefer.
+Grab the latest standalone installer from **[Releases](https://github.com/Open-Computer-AI/mossline-desktop/releases/latest)**:
 
-<table>
-  <tr>
-    <td width="33%">
-      <img src=".github/assets/clovy-meeting-notes.jpg" alt="A meeting note in Clovy with a live transcription preview while recording">
-    </td>
-    <td width="33%">
-      <img src=".github/assets/clovy-agent-analysis.jpg" alt="A Clovy agent session in private mode, reporting its analysis of a spreadsheet">
-    </td>
-    <td width="33%">
-      <img src=".github/assets/clovy-model-picker.jpg" alt="The Clovy model picker, with each model labeled with pricing, context window, and its privacy tier">
-    </td>
-  </tr>
-  <tr>
-    <td align="center">Meeting notes with live transcription, no bot in the call</td>
-    <td align="center">The agent working through a spreadsheet in private mode</td>
-    <td align="center">Every model labeled with its privacy tier</td>
-  </tr>
-</table>
+| Platform | Architecture | Installer |
+|---|---|---|
+| **macOS** | Apple Silicon (`arm64`) | `Clovy_0.1.0_aarch64.dmg` |
+| **Linux** | `x86_64` (`amd64`) | `Clovy_0.1.0_amd64.deb` · `Clovy_0.1.0_amd64.AppImage` |
+| **Linux** | `ARM64` (`aarch64`) | `Clovy_0.1.0_arm64.deb` · `Clovy_0.1.0_aarch64.AppImage` |
 
-## How Clovy keeps it private
+### macOS first launch
+Because local release builds are ad-hoc signed, right-click **Clovy.app → Open** on first launch (or run `xattr -cr /Applications/Clovy.app`).
 
-1. **Local by default.** App state, recordings, transcripts, and agent memory
-   live on your machine. The agent runs locally inside a macOS write-jail
-   unless you opt a session out.
-2. **Private models.** Model calls default to private Venice models with zero
-   data retention: nothing stored, no training. Anonymized third-party models
-   are opt-in, and those providers may retain what they receive under their
-   own policies.
-3. **Minimal retention.** Open Software's services store account, login, and
-   billing records. Prompts, audio, transcripts, and files are not among them.
-4. **Verifiable, not promised.** Clovy and Clovy API can be inspected independently
-   of any model routing service or Chat. The desktop releases are signed and
-   notarized, and their source is public. Clovy API runs in an Intel TDX
-   confidential VM on Phala Cloud and publishes three useful anchors:
-   - **Source:** this repository. The production image records its source
-     commit in the OCI `org.opencontainers.image.revision` label.
-   - **Image:** [`build-clovy-api.yml`](.github/workflows/build-clovy-api.yml)
-     publishes [`ghcr.io/open-software-network/clovy-api`](https://github.com/open-software-network/os-clovy/pkgs/container/clovy-api);
-     deploys pin immutable per-commit tags recorded as signed `deploy/<env>/<sha>` git tags.
-   - **Attestation:** the [Phala Trust Center report](https://trust.phala.com/app/6514acb0e08dc4825e2b6e22a46f0ed0ff455b54)
-     reports evidence for the image running inside the TEE.
+### Linux first launch
+- **`.deb`:** `sudo apt install ./Clovy_0.1.0_amd64.deb` (or `arm64.deb`)
+- **`.AppImage`:** `chmod +x Clovy_0.1.0_amd64.AppImage && ./Clovy_0.1.0_amd64.AppImage`
 
-   Every deployment serves a self-contained walkthrough at
-   [`/verify`](https://opensoftware.co/verify). This evidence describes
-   Clovy API only. The Open Software API and Chat publish their own source and
-   runtime evidence, and Clovy does not need to pin their releases. Model privacy
-   remains explicit provider evidence, which is why zero-retention private
-   routing is the default.
+---
 
-## Download
+## Run From Source
 
-Clovy runs on macOS 14 or later, Apple Silicon and Intel. Releases are signed,
-notarized, and auto-updating, with `stable` and `rc` channels switchable
-in-app. It is free to start.
+### Prerequisites
+- **Node.js** 22+ and **pnpm** (`corepack enable`)
+- **Python** 3.10+
+- **Rust** toolchain (`rustup`) — for native Tauri builds
+- **Linux build libs** (if building natively on Linux): `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev libsoup-3.0-dev patchelf`
 
-- [Download for macOS](https://opensoftware.co/download/mac)
-- [All releases and changelog source](https://github.com/open-software-network/os-june-releases)
+### Start in development mode
 
-If you use Homebrew, this is the recommended way to install:
+```bash
+pnpm install
 
-```sh
-brew install --cask open-software-network/tap/june
+# Launch the native Tauri desktop app (starts Agent Hub + Vite + Tauri shell)
+pnpm tauri:dev
+
+# Or run in a regular browser tab
+pnpm mossline:preview
 ```
 
-Windows builds cover the app shell, sign-in, microphone recording, notes, and
-the bundled agent runtime, but not global dictation paste, system audio
-capture, or the macOS sandbox. macOS is the primary target.
+### Build & test
 
-## Repository layout
+```bash
+# Typecheck + production frontend build (dist/)
+pnpm build
 
-This repo contains the full product: the desktop app and the service that
-powers its metered AI calls.
+# Frontend tests (Mossline inbox, onboarding, Dot/Grok/Fo/Slack/iMessage)
+pnpm test:mossline
+
+# Agent Hub backend tests (Python + Node helper suites)
+pnpm test:agent-hub
+
+# Lint + format check
+pnpm check:mossline
+```
+
+---
+
+## Packaging Standalone Installers
+
+### macOS (`.app` + `.dmg`)
+
+```bash
+pnpm package:desktop
+```
+
+Outputs to `.mossline/release/macos/Clovy.app` and `.mossline/release/dmg/Clovy_0.1.0_aarch64.dmg`.
+
+### Linux (`.deb` + `.AppImage`) via Docker
+
+Works directly from macOS or Linux hosts with Docker running:
+
+```bash
+# Linux x86_64 (amd64)
+node scripts/package-linux-docker.mjs amd64
+
+# Linux ARM64 (aarch64)
+node scripts/package-linux-docker.mjs arm64
+```
+
+Outputs to `.mossline/release/linux-amd64/` and `.mossline/release/linux-arm64/`. Each build compiles and bundles native Linux Python 3.13, Matrix Synapse, `chatgpt-dots`, `grokbot`, and fallback Node.js 22.
+
+Automated cross-platform builds are also configured in [`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml).
+
+---
+
+## Project Structure
 
 ```text
-src/         React and TypeScript frontend
-src-tauri/   Tauri v2 Rust desktop backend and native helpers
-clovy-api/    Clovy API: models, transcription, generation, and billing
-docs/        Architecture notes, ADRs, subsystem guides, and runbooks
-spec/        Enforceable coding rules
-specs/       Feature specs, plans, and validation notes
+.
+├── src/mossline/          # React inbox UI, onboarding, 3D Dot & Grok avatars, agent editor
+├── src/components/        # Shared Clovy UI primitives, chat turns, markdown renderer
+├── desktop/               # Standalone Tauri 2 Rust shell, capabilities ACL, window & lifecycle manager
+├── agent-hub/             # Local Python + Node service (Dot Matrix bridge, Grok, Fo, Slack, iMessage)
+├── scripts/               # Dev launcher (mossline-desktop.mjs) and macOS/Linux packagers
+├── public/                # App icons, wordmark, static assets
+└── .github/workflows/     # Release workflow for macOS and Linux installers
 ```
 
-The desktop app never holds provider or OS Accounts App API keys; those live
-only in Clovy API. Start with [docs/index.md](docs/index.md) for the full doc
-map, [CONTEXT.md](CONTEXT.md) for the domain glossary, and
-[AGENTS.md](AGENTS.md) for the contributor guide.
-
-## Build from source
-
-You need Node.js with pnpm 11 and a Rust toolchain. The exact pnpm version is
-pinned in `package.json`.
-
-```sh
-git clone https://github.com/open-software-network/os-clovy
-cd os-clovy
-cp .env.example .env
-cp clovy-api/.env.example clovy-api/.env
-# Edit clovy-api/.env and set CLOVY__UPSTREAMS__VENICE__API_KEY.
-pnpm install
-pnpm tauri:dev
-```
-
-The example env files default to open source local mode: no OS Accounts login,
-no billing, and a local Clovy API authenticated by a shared bearer token.
-Provider keys belong only in `clovy-api/.env`, never in the root desktop
-`.env`. A Venice API key is enough for transcription, generation, and
-dictation cleanup.
-
-See [docs/development.md](docs/development.md) for the day-to-day development
-guide (ports, onboarding replay, local data, permissions, agent skills, and
-test commands) and [docs/configuration.md](docs/configuration.md) for the full
-configuration reference, including exposing your own models and running
-against OS Accounts.
-
-## Contributing
-
-Clovy ships near-daily releases and development happens in the open.
-
-Clovy is also the canonical technical name for repository-controlled packages,
-crates, environment variables, workflows, and release artifacts. Released
-June-era inputs and rollback outputs remain compatibility aliases, while the
-installed bundle, executable, updater, and permission identities stay stable.
-See [ADR-0055](docs/adr/0055-clovy-technical-identity-migrates-through-a-compatibility-bridge.md).
-
-```sh
-pnpm check         # lint and format (Biome)
-pnpm typecheck
-pnpm test          # frontend (Vitest)
-pnpm test:rust     # desktop Rust
-pnpm test:clovy-api # Clovy API
-```
-
-`make verify` mirrors CI. Start with [CONTRIBUTING.md](CONTRIBUTING.md), then
-[AGENTS.md](AGENTS.md) for the full contributor guide; the enforceable UI
-rules live in [spec/](spec/index.md). Report bugs through GitHub issues, and
-report security vulnerabilities privately per [SECURITY.md](SECURITY.md).
-
-- Community: [Clovy on Telegram](https://t.me/+B4Z8KUqEsRc4ZGVh)
-- Updates: [@OpenSoftwareCo](https://x.com/OpenSoftwareCo) and the
-  [changelog](https://opensoftware.co/clovy/changelog)
+---
 
 ## License
 
-Clovy is MIT licensed. See [LICENSE](LICENSE). Bundled third-party runtime
-notices are tracked in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-## OS Platform
-
-Agents and humans share product knowledge (memory, Issues, team timeline) through
-the OS Platform. Connect the MCP endpoint `https://platform-api.opensoftware.co/mcp`
-(OAuth via OS Accounts) in your agent client, or export an API key as
-`OS_PLATFORM_API_KEY` for REST access (`https://app.opensoftware.co/api`, keys
-under your platform profile → API keys). Conventions agents follow live in
-[`AGENTS.md`](AGENTS.md) → "OS Platform (shared brain)".
+MIT — see [LICENSE](LICENSE).

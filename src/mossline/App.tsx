@@ -252,14 +252,14 @@ function toConversationTurn(
   }
   const text = entry.displayText ?? entry.text;
   const files = entry.attachmentNames ?? (entry.attachmentName ? [entry.attachmentName] : []);
-  if (entry.self && files.length) {
+  if (files.length) {
     return {
       id: entry.id,
       createdAt: entry.timestamp ?? "",
-      role: "user",
+      role: entry.self ? "user" : "assistant",
       status: "complete",
       parts: [
-        ...(files.includes(text) ? [] : [{ type: "text" as const, text }]),
+        ...(files.includes(text) || !text.trim() ? [] : [{ type: "text" as const, text }]),
         ...files.map((name, index) => ({
           type: "attachment" as const,
           name,

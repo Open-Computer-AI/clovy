@@ -2260,6 +2260,7 @@ span.mossline-transcript-file {
 
 .mossline-group-peek ul {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1px;
   margin: 0;
   padding: 0;
@@ -2270,12 +2271,14 @@ span.mossline-transcript-file {
   display: flex;
   align-items: center;
   gap: var(--sp-3);
+  min-width: 0;
   min-height: var(--control-md);
   padding: 0 var(--sp-3);
   font-size: var(--fs-sm);
 }
 
 .mossline-group-peek-name {
+  flex: 1 1 auto;
   overflow: hidden;
   min-width: 0;
   text-overflow: ellipsis;

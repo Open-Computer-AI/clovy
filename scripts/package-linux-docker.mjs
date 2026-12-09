@@ -113,27 +113,62 @@ async function main() {
       resources: {
         "resources/agent-hub": "agent-hub",
         "resources/dist": "dist",
-        ...(hasRuntime ? { "resources/runtime": "runtime" } : {}),
+        "resources/runtime": "runtime",
       },
       linux: {
-        deb: { depends: ["python3", "xdg-utils"] },
+        deb: { depends: ["xdg-utils"] },
       },
     },
   };
   await writeFile(join(stage, "tauri.conf.json"), `${JSON.stringify(linuxConfig, null, 2)}\n`);
 
+  const nodeArch = arch === "amd64" ? "x64" : "arm64";
   const dockerfile = `FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \\
-    ca-certificates curl build-essential pkg-config file patchelf \\
-    nodejs npm \\
+    ca-certificates curl git xz-utils build-essential pkg-config file patchelf \\
+    golang-go libsqlite3-dev \\
     libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \\
     librsvg2-dev libssl-dev libxdo-dev libsoup-3.0-dev \\
     && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL "https://nodejs.org/dist/v22.22.0/node-v22.22.0-linux-${nodeArch}.tar.xz" \\
+    | tar -xJ -C /usr/local --strip-components=1
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
-ENV PATH="/root/.cargo/bin:\${PATH}"
+ENV PATH="/root/.local/bin:/root/.cargo/bin:\${PATH}"
 RUN npm install -g @tauri-apps/cli@^2.10
-RUN rustc -vV && cargo --version && tauri --version
+RUN rustc -vV && cargo --version && tauri --version && node --version
+
+# Build standalone portable Linux runtime (Python 3.13 + Matrix Synapse + fallback node)
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+RUN uv python install 3.13 \\
+    && PY_BIN="$(uv python find 3.13)" \\
+    && PY_HOME="$(dirname "$(dirname "$(readlink -f "$PY_BIN")")")" \\
+    && mkdir -p /opt/clovy-runtime/python /opt/clovy-runtime/synapse/bin /opt/clovy-runtime/synapse/lib/python3.13 /opt/clovy-runtime/bin \\
+    && cp -a "$PY_HOME/bin" "$PY_HOME/lib" /opt/clovy-runtime/python/ \\
+    && rm -rf /opt/clovy-runtime/python/lib/python3.13/test \\
+              /opt/clovy-runtime/python/lib/python3.13/idlelib \\
+              /opt/clovy-runtime/python/lib/python3.13/tkinter \\
+              /opt/clovy-runtime/python/lib/python3.13/ensurepip \\
+              /opt/clovy-runtime/python/lib/python3.13/turtledemo \\
+    && find /opt/clovy-runtime/python -name __pycache__ -type d -exec rm -rf {} + \\
+    && uv venv --python 3.13 /tmp/synapse-venv \\
+    && uv pip install --python /tmp/synapse-venv/bin/python matrix-synapse \\
+    && cp -a /tmp/synapse-venv/lib/python3.13/site-packages /opt/clovy-runtime/synapse/lib/python3.13/site-packages \\
+    && find /opt/clovy-runtime/synapse -name __pycache__ -type d -exec rm -rf {} + \\
+    && rm -rf /tmp/synapse-venv \\
+    && printf '#!/bin/sh\\nDIR="$(cd "$(dirname "$0")" && pwd)"\\nPY_HOME="$(cd "$DIR/../../python" && pwd)"\\nSITE="$(cd "$DIR/../lib/python3.13/site-packages" && pwd)"\\nexport PYTHONHOME="$PY_HOME"\\nexport PYTHONPATH="$SITE\${PYTHONPATH:+:$PYTHONPATH}"\\nexec "$PY_HOME/bin/python3.13" "$@"\\n' > /opt/clovy-runtime/synapse/bin/python \\
+    && chmod 0755 /opt/clovy-runtime/synapse/bin/python \\
+    && cp -f /usr/local/bin/node /opt/clovy-runtime/bin/node \\
+    && chmod 0755 /opt/clovy-runtime/bin/node \\
+    && env -i PATH=/usr/bin:/bin /opt/clovy-runtime/python/bin/python3 --version \\
+    && env -i PATH=/usr/bin:/bin /opt/clovy-runtime/synapse/bin/python -c "import synapse.app.homeserver, sqlite3, ssl; print('LINUX_SYNAPSE_OK')"
+
+RUN GOTOOLCHAIN=auto git clone --depth 1 https://github.com/beeper/chatgpt-dots.git /tmp/chatgpt-dots \\
+    && cd /tmp/chatgpt-dots \\
+    && GOTOOLCHAIN=auto CGO_ENABLED=1 go build -o /opt/clovy-runtime/chatgpt-dots ./cmd/chatgpt-dots \\
+    && chmod 0755 /opt/clovy-runtime/chatgpt-dots \\
+    && rm -rf /tmp/chatgpt-dots
+
 WORKDIR /work
 `;
   const imageTag = `clovy-linux-builder:${arch}`;
@@ -160,6 +195,8 @@ WORKDIR /work
   const buildCmd = [
     "set -euo pipefail",
     "cp -a /src/. /work/",
+    "mkdir -p /work/resources/runtime",
+    "cp -a /opt/clovy-runtime/. /work/resources/runtime/",
     "export CARGO_TARGET_DIR=/tmp/target",
     "export APPIMAGE_EXTRACT_AND_RUN=1",
     "export NO_STRIP=true",
@@ -168,7 +205,7 @@ WORKDIR /work
     "if ! tauri build --config /work/tauri.conf.json --bundles appimage; then",
     "  TOOLS=/tmp/target/release/bundle/appimage/tools",
     '  for f in "$TOOLS"/*.AppImage; do dd if=/dev/zero of="$f" bs=1 count=3 seek=8 conv=notrunc 2>/dev/null || true; done',
-    `  LDAI_OUTPUT="/out/Clovy_0.1.0_${appImageArch}.AppImage" "$TOOLS"/linuxdeploy-*-*.AppImage --appimage-extract-and-run --verbosity 1 --appdir /tmp/target/release/bundle/appimage/Clovy.AppDir --plugin gtk --output appimage`,
+    `  LDAI_OUTPUT="/out/Clovy_0.1.0_${appImageArch}.AppImage" "$TOOLS"/linuxdeploy-[0-9a-f]*-*.AppImage --appimage-extract-and-run --verbosity 1 --appdir /tmp/target/release/bundle/appimage/Clovy.AppDir --plugin gtk --output appimage`,
     "else",
     "  cp -a /tmp/target/release/bundle/appimage/*.AppImage /out/",
     "fi",
@@ -186,6 +223,8 @@ WORKDIR /work
     `${outDir}:/out`,
     "-v",
     `clovy-cargo-target-${arch}:/tmp/target`,
+    "-v",
+    `clovy-cargo-registry:/root/.cargo/registry`,
     imageTag,
     "bash",
     "-c",

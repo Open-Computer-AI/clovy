@@ -1404,7 +1404,10 @@ def message_from_event(event, ended=None):
         text, notice = found
         return event['event_id'], {**base, 'text': text, **({'event': notice} if notice else {})}
     attachment = bool(content.get('url') or content.get('file'))
+    msgtype = content.get('msgtype')
     filename = content.get('filename') if attachment else None
+    if attachment and not (isinstance(filename, str) and filename.strip()) and msgtype in ('m.file', 'm.image', 'm.audio', 'm.video'):
+        filename = body.strip()
     return event['event_id'], {
         **base, 'text': body,
         **({'attachment': True} if attachment else {}),

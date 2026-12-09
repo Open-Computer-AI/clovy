@@ -12,6 +12,7 @@ import http.cookiejar
 import json
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 from urllib.error import HTTPError, URLError
@@ -217,11 +218,22 @@ class Vault:
     LINE_LIMIT = 4000
     NOT_FOUND = 44  # errSecItemNotFound, as `security` exits
 
-    def __init__(self, run=subprocess.run):
+    def __init__(self, run=subprocess.run, fallback_path=None):
         self.run = run
+        self.fallback_path = Path(fallback_path) if fallback_path else SUPPORT / 'dot' / 'tokens.json'
+
+    def _read_fallback(self):
+        try:
+            saved = json.loads(self.fallback_path.read_text())
+        except (OSError, ValueError):
+            return {}
+        return saved if isinstance(saved, dict) else {}
 
     def load(self, login):
         """The saved tokens, None when there is no item, SignInError when Keychain cannot be read."""
+        if sys.platform != 'darwin':
+            entry = self._read_fallback().get(login)
+            return entry if isinstance(entry, dict) else None
         try:
             found = self.run(['/usr/bin/security', 'find-generic-password', '-a', login, '-s', KEYCHAIN_SERVICE,
                               '-w'], capture_output=True, timeout=8, check=True)
@@ -239,10 +251,21 @@ class Vault:
 
     def save(self, login, tokens):
         kept = {'refresh_token': tokens.get('refresh_token')}
+        if not kept['refresh_token']:
+            raise SignInError(KEYCHAIN)
+        if sys.platform != 'darwin':
+            try:
+                saved = self._read_fallback()
+                saved[login] = kept
+                self.fallback_path.parent.mkdir(parents=True, exist_ok=True)
+                write_private(self.fallback_path, saved)
+            except OSError:
+                raise SignInError(KEYCHAIN) from None
+            return
         encoded = base64.b64encode(json.dumps(kept, separators=(',', ':')).encode()).decode()
         # stdin keeps the token out of process arguments.
         command = f'add-generic-password -U -a {login} -s {KEYCHAIN_SERVICE} -w {encoded}\n'
-        if not kept['refresh_token'] or len(command.encode()) >= self.LINE_LIMIT:
+        if len(command.encode()) >= self.LINE_LIMIT:
             raise SignInError(KEYCHAIN)
         try:
             self.run(['/usr/bin/security', '-i'], input=command, capture_output=True, text=True, timeout=10,
@@ -251,6 +274,14 @@ class Vault:
             raise SignInError(KEYCHAIN) from None
 
     def clear(self, login):
+        if sys.platform != 'darwin':
+            saved = self._read_fallback()
+            if saved.pop(login, None) is not None:
+                try:
+                    write_private(self.fallback_path, saved)
+                except OSError:
+                    pass
+            return
         try:
             self.run(['/usr/bin/security', 'delete-generic-password', '-a', login, '-s', KEYCHAIN_SERVICE],
                      capture_output=True, timeout=8, check=False)
@@ -316,7 +347,8 @@ class NotYet(SignInError):
 
 
 def _open_page(url):
-    subprocess.run(['/usr/bin/open', url], capture_output=True, timeout=10, check=False)
+    opener = '/usr/bin/open' if sys.platform == 'darwin' else 'xdg-open'
+    subprocess.run([opener, url], capture_output=True, timeout=10, check=False)
 
 
 def _thread(target):
