@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isMicPermissionError, openMicrophoneSettings } from "./grokVoice";
+import { loadVoicePrefs } from "./AgentInspector";
+import {
+  ensureNativeMicrophoneAccess,
+  isMicPermissionError,
+  openMicrophoneSettings,
+} from "./grokVoice";
 import { inboxRequest } from "./useInbox";
 
 export type DictationStatus = "idle" | "recording" | "transcribing" | "error";
@@ -268,11 +273,16 @@ export function useDictation({
       try {
         const pcmBytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
         const wavBytes = encodeWavFromPcm16(pcm, TARGET_RATE);
+        const prefs = loadVoicePrefs(agentRef.current);
+        const preferredLang =
+          prefs.language && prefs.language !== "auto"
+            ? prefs.language
+            : (navigator.language || "en").split("-")[0] || "en";
         const result = await inboxRequest<{ text: string; provider?: string }>("/api/transcribe", {
           agent: agentRef.current,
           pcmBase64: bytesToBase64(pcmBytes),
           wavBase64: bytesToBase64(wavBytes),
-          language: (navigator.language || "en").split("-")[0] || "en",
+          language: preferredLang,
         });
         const text = (result.text || "").trim() || browserTranscript;
         if (text) {
@@ -378,6 +388,10 @@ export function useDictation({
     });
 
     try {
+      const nativeStatus = await ensureNativeMicrophoneAccess();
+      if (nativeStatus === "denied") {
+        throw new DOMException("Permission denied", "NotAllowedError");
+      }
       if (typeof navigator.mediaDevices?.getUserMedia === "function") {
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: {

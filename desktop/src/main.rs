@@ -727,6 +727,67 @@ async fn close_slack_composer(app: AppHandle, window: WebviewWindow) -> Result<(
     Ok(())
 }
 
+/// Triggers macOS native AVFoundation TCC microphone prompt from the host app process
+/// so macOS shows the real "Clovy would like to access the microphone" dialog and
+/// registers Clovy inside System Settings > Privacy & Security > Microphone.
+#[tauri::command]
+async fn request_microphone_access() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "AVFoundation", kind = "framework")]
+        extern "C" {}
+
+        use block2::RcBlock;
+        use objc2::runtime::{AnyClass, Bool};
+        use objc2::msg_send;
+        use objc2_foundation::ns_string;
+        use std::sync::{Arc, Mutex};
+
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        {
+            let cls = AnyClass::get(c"AVCaptureDevice")
+                .ok_or_else(|| "AVCaptureDevice class unavailable".to_string())?;
+            let media_type = ns_string!("soun");
+            // AVAuthorizationStatus: 0 = NotDetermined, 1 = Restricted, 2 = Denied, 3 = Authorized
+            let status: isize =
+                unsafe { msg_send![cls, authorizationStatusForMediaType: media_type] };
+            if status == 3 {
+                return Ok("authorized".to_string());
+            }
+            if status == 1 || status == 2 {
+                return Ok("denied".to_string());
+            }
+
+            let tx = Arc::new(Mutex::new(Some(tx)));
+            let block = RcBlock::new(move |granted: Bool| {
+                if let Ok(mut guard) = tx.lock() {
+                    if let Some(sender) = guard.take() {
+                        let _ = sender.send(granted.as_bool());
+                    }
+                }
+            });
+            unsafe {
+                let _: () = msg_send![
+                    cls,
+                    requestAccessForMediaType: media_type,
+                    completionHandler: &*block
+                ];
+            }
+        }
+        let granted = tauri::async_runtime::spawn_blocking(move || {
+            rx.recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
+        return Ok(if granted { "authorized" } else { "denied" }.to_string());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok("authorized".to_string())
+    }
+}
+
 /// WKWebView hides `navigator.mediaDevices` unless the embedding app turns it
 /// on, so Grok voice calls could never reach the microphone. Only the main
 /// window gets it: it loads nothing but Clovy's own page on the loopback dev
@@ -822,7 +883,8 @@ fn main() {
             dot_device_cancel,
             open_fo_login,
             open_slack_composer,
-            close_slack_composer
+            close_slack_composer,
+            request_microphone_access
         ])
         .build(tauri::generate_context!())
         .expect("Clovy desktop window should build");

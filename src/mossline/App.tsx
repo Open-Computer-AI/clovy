@@ -70,6 +70,7 @@ import {
   clearEditorProfileCache,
   type EditorTarget,
 } from "./AgentEditor";
+import { AgentInspector } from "./AgentInspector";
 import { BrowserResizeHandle } from "./BrowserResizeHandle";
 import { CallPanel } from "./CallPanel";
 import { DotCharacter } from "./DotCharacter";
@@ -576,7 +577,15 @@ function Composer({
           <AgentComposerAttachButton
             label="Add attachments"
             open={attachOpen}
-            onClick={() => setAttachOpen((open) => !open)}
+            onClick={() => {
+              if (attachmentLimit) {
+                closeAttach();
+                setAttachmentError("");
+                picker.current?.click();
+                return;
+              }
+              setAttachOpen((open) => !open);
+            }}
           />
         )}
         <div className="agent-composer-editor-root">
@@ -710,7 +719,8 @@ function Composer({
           ref={picker}
           type="file"
           aria-label="Choose an attachment"
-          hidden
+          className="mossline-sr"
+          tabIndex={-1}
           onChange={(event) => {
             const input = event.currentTarget;
             const file = input.files?.[0];
@@ -1310,6 +1320,7 @@ export function Mossline() {
   const [sidebarTransition, setSidebarTransition] = useState<"none" | "smooth">("none");
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [jumpTarget, setJumpTarget] = useState<{ agent: AgentId; entryId: string } | null>(null);
@@ -2859,68 +2870,89 @@ export function Mossline() {
           <div
             className="agent-workspace mossline-agent-layout"
             data-home="true"
+            data-family={agentFamily(active) || active}
             data-viewing={viewing || undefined}
             data-viewer-moving={viewerMoving || undefined}
           >
-            {(viewerLabel || canVoice) && (
-              <div className="mossline-header-tools">
-                {canVoice && (
-                  <HoverTip
-                    tip={
+            <div className="mossline-header-tools">
+              {canVoice && (
+                <HoverTip
+                  tip={
+                    voiceStatus === "idle" || voiceStatus === "error"
+                      ? `Call ${name}`
+                      : voiceStatus === "connecting"
+                        ? `Calling ${name}… · tap to cancel`
+                        : "End call"
+                  }
+                  compact
+                >
+                  <button
+                    type="button"
+                    className="icon-button mossline-voice"
+                    data-state={voiceStatus}
+                    aria-pressed={voiceStatus === "listening" || voiceStatus === "speaking"}
+                    aria-label={
                       voiceStatus === "idle" || voiceStatus === "error"
-                        ? `Call ${name}`
-                        : voiceStatus === "connecting"
-                          ? `Calling ${name}… · tap to cancel`
-                          : "End call"
+                        ? `Start voice call with ${name}`
+                        : `End voice call with ${name}`
                     }
-                    compact
+                    onClick={() => void toggleGrokVoice(active)}
                   >
-                    <button
-                      type="button"
-                      className="icon-button mossline-voice"
-                      data-state={voiceStatus}
-                      aria-pressed={voiceStatus === "listening" || voiceStatus === "speaking"}
-                      aria-label={
-                        voiceStatus === "idle" || voiceStatus === "error"
-                          ? `Start voice call with ${name}`
-                          : `End voice call with ${name}`
+                    {voiceStatus === "idle" || voiceStatus === "error" ? (
+                      <IconCall size={18} />
+                    ) : (
+                      <IconCallCancel size={18} />
+                    )}
+                  </button>
+                </HoverTip>
+              )}
+              {viewerLabel && (
+                <HoverTip
+                  className="mossline-browser-toggle"
+                  tip={viewing ? "Close computer" : viewerLabel}
+                  compact
+                >
+                  <button
+                    type="button"
+                    className="icon-button"
+                    ref={browserButton}
+                    aria-label={viewing ? "Close computer view" : `Open ${viewerLabel}`}
+                    aria-expanded={viewing}
+                    aria-controls={viewing ? "mossline-browser-panel" : undefined}
+                    onClick={() => {
+                      if (viewing) closeViewer();
+                      else {
+                        setInspectorOpen(false);
+                        showViewer();
                       }
-                      onClick={() => void toggleGrokVoice(active)}
-                    >
-                      {voiceStatus === "idle" || voiceStatus === "error" ? (
-                        <IconCall size={18} />
-                      ) : (
-                        <IconCallCancel size={18} />
-                      )}
-                    </button>
-                  </HoverTip>
-                )}
-                {viewerLabel && (
-                  <HoverTip
-                    className="mossline-browser-toggle"
-                    tip={viewing ? "Close computer" : viewerLabel}
-                    compact
+                    }}
                   >
-                    <button
-                      type="button"
-                      className="icon-button"
-                      ref={browserButton}
-                      aria-label={viewing ? "Close computer view" : `Open ${viewerLabel}`}
-                      aria-expanded={viewing}
-                      aria-controls={viewing ? "mossline-browser-panel" : undefined}
-                      onClick={viewing ? closeViewer : showViewer}
-                    >
-                      {viewing ? <IconCrossSmall size={16} /> : <IconStudioDisplay size={18} />}
-                    </button>
-                  </HoverTip>
-                )}
-              </div>
-            )}
+                    {viewing ? <IconCrossSmall size={16} /> : <IconStudioDisplay size={18} />}
+                  </button>
+                </HoverTip>
+              )}
+              <HoverTip tip={inspectorOpen ? "Hide details" : "Details & Library"} compact>
+                <button
+                  type="button"
+                  className="icon-button mossline-inspector-toggle"
+                  data-active={inspectorOpen || undefined}
+                  aria-label={inspectorOpen ? `Hide ${name} details` : `Show ${name} details`}
+                  aria-expanded={inspectorOpen}
+                  onClick={() => {
+                    if (!inspectorOpen && viewing) closeViewer();
+                    setInspectorOpen((openNow) => !openNow);
+                  }}
+                >
+                  <IconDotGrid1x3Horizontal size={18} />
+                </button>
+              </HoverTip>
+            </div>
             {canVoice &&
               (voiceStatus === "connecting" ||
                 voiceStatus === "listening" ||
                 voiceStatus === "speaking") && (
                 <CallPanel
+                  agentId={active}
                   name={name}
                   avatar={<Avatar id={active} dot={dot} grok={grok[active]} />}
                   onEnd={() => void toggleGrokVoice(active)}
@@ -3114,8 +3146,17 @@ export function Mossline() {
                   data-closing={viewerPresence.closing || undefined}
                 >
                   <div className="mossline-viewer-toolbar">
+                    <span className="mossline-viewer-dot" aria-hidden="true" />
                     <IconGlobe size={16} />
                     <strong>{viewerLabel}</strong>
+                    <button
+                      type="button"
+                      className="mossline-viewer-close"
+                      aria-label="Hide computer panel"
+                      onClick={closeViewer}
+                    >
+                      <IconCrossSmall size={15} />
+                    </button>
                   </div>
                   <ErrorBoundary
                     compact
@@ -3129,6 +3170,77 @@ export function Mossline() {
                   </ErrorBoundary>
                 </aside>
               </>
+            )}
+            {inspectorOpen && !viewerPresence.mounted && (
+              <ErrorBoundary compact fallbackTitle="Agent details panel hit an error">
+                <AgentInspector
+                  agentId={active}
+                  name={name}
+                  avatar={
+                    <Avatar
+                      id={active}
+                      dot={isDot(active) ? dot : undefined}
+                      grok={grok[active]}
+                      animate={showOrb}
+                    />
+                  }
+                  connection={usingLive ? connection : undefined}
+                  entries={inbox.messages(view)}
+                  mode={inbox.mode}
+                  fo={inbox.fo}
+                  dotActivityText={
+                    isDot(active)
+                      ? inbox.dotWorkingStatus[active]?.text ||
+                        inbox.dotWorkingStatus[active]?.shortText
+                      : undefined
+                  }
+                  grokActivity={isGrok(active) ? activity : null}
+                  canComputer={Boolean(viewerLabel)}
+                  canEdit
+                  canCall={canVoice}
+                  onCall={() => void toggleGrokVoice(active)}
+                  onOpenComputer={() => {
+                    setInspectorOpen(false);
+                    showViewer();
+                  }}
+                  onEdit={() => {
+                    setInspectorOpen(false);
+                    setAgentPanel("editor");
+                  }}
+                  onClose={() => setInspectorOpen(false)}
+                  onOpenSettings={() => {
+                    setInspectorOpen(false);
+                    settings();
+                    if (isDot(active)) setProvider("dot");
+                    else if (isGrok(active)) setProvider("grok");
+                    else if (active === "fo" || isFoChat(active)) setProvider("fo");
+                  }}
+                  onNewFoChat={
+                    active === "fo" || isFoChat(active) ? () => void newFoChat() : undefined
+                  }
+                  onOpenFoHistory={
+                    active === "fo" || isFoChat(active)
+                      ? () => {
+                          setInspectorOpen(false);
+                          open("fo-history");
+                        }
+                      : undefined
+                  }
+                  onOpenSlack={
+                    active === "instinct"
+                      ? () => {
+                          setInspectorOpen(false);
+                          openInstinctSlack();
+                        }
+                      : undefined
+                  }
+                  onOpenBotFile={
+                    usingLive && isGrok(view)
+                      ? (entryId) => inbox.openBotFile(view, entryId)
+                      : undefined
+                  }
+                />
+              </ErrorBoundary>
             )}
           </div>
         )}

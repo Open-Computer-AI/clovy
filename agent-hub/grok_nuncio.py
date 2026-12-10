@@ -1125,10 +1125,107 @@ class Nuncio:
                 raise GrokError(str(error) or 'Grok did not confirm the send.') from error
         return self.call(command, '--agent', agent, *arguments)
 
-    def computer(self):
+    def inspector(self, route='grok'):
+        """Return Routines, Library files, Computers, Analytics, and Settings for a Grok bot."""
+        if not self.node or self.worker is None or not self.worker.available():
+            return {'routines': [], 'files': [], 'computers': [], 'settings': {}, 'analytics': {}}
         with self.lock:
-            self.resolve('grok')
-        result = self.call('vnc', '--window', '1', '--print-url')
+            agent = self.resolve(route)
+            account_id = self.bot_accounts.get(agent, 'default')
+        cli = str(Path(self.executable).resolve())
+        try:
+            reply = self.worker.call(
+                'grok.inspector',
+                {'cli': cli, 'accountId': account_id, 'agentId': agent},
+                timeout=20,
+            )
+            return reply if isinstance(reply, dict) else {'routines': [], 'files': [], 'computers': [], 'settings': {}, 'analytics': {}}
+        except NodeBridgeError as error:
+            raise GrokError(str(error) or 'Could not load Grok Bot details.') from error
+
+    def toggle_routine(self, route, automation_id, enabled):
+        if not self.node or self.worker is None or not self.worker.available():
+            raise GrokError('Grok routines require the unified bridge worker.')
+        with self.lock:
+            agent = self.resolve(route)
+            account_id = self.bot_accounts.get(agent, 'default')
+        cli = str(Path(self.executable).resolve())
+        try:
+            return self.worker.call(
+                'grok.routineToggle',
+                {'cli': cli, 'accountId': account_id, 'agentId': agent,
+                 'automationId': automation_id, 'enabled': bool(enabled)},
+                timeout=15,
+            )
+        except NodeBridgeError as error:
+            raise GrokError(str(error) or 'Could not update that routine.') from error
+
+    def delete_routine(self, route, automation_id):
+        if not self.node or self.worker is None or not self.worker.available():
+            raise GrokError('Grok routines require the unified bridge worker.')
+        with self.lock:
+            agent = self.resolve(route)
+            account_id = self.bot_accounts.get(agent, 'default')
+        cli = str(Path(self.executable).resolve())
+        try:
+            return self.worker.call(
+                'grok.routineDelete',
+                {'cli': cli, 'accountId': account_id, 'agentId': agent, 'automationId': automation_id},
+                timeout=15,
+            )
+        except NodeBridgeError as error:
+            raise GrokError(str(error) or 'Could not delete that routine.') from error
+
+    def delete_file(self, route, section, name, path=''):
+        if not self.node or self.worker is None or not self.worker.available():
+            raise GrokError('Grok files require the unified bridge worker.')
+        with self.lock:
+            agent = self.resolve(route)
+            account_id = self.bot_accounts.get(agent, 'default')
+        cli = str(Path(self.executable).resolve())
+        try:
+            return self.worker.call(
+                'grok.fileDelete',
+                {'cli': cli, 'accountId': account_id, 'agentId': agent,
+                 'section': section, 'name': name, 'path': path},
+                timeout=15,
+            )
+        except NodeBridgeError as error:
+            raise GrokError(str(error) or 'Could not delete that file.') from error
+
+    def interrupt(self, route='grok'):
+        if not self.node or self.worker is None or not self.worker.available():
+            raise GrokError('Interrupt requires the unified bridge worker.')
+        with self.lock:
+            agent = self.resolve(route)
+            account_id = self.bot_accounts.get(agent, 'default')
+        cli = str(Path(self.executable).resolve())
+        try:
+            return self.worker.call(
+                'grok.interrupt',
+                {'cli': cli, 'accountId': account_id, 'agentId': agent},
+                timeout=12,
+            )
+        except NodeBridgeError as error:
+            raise GrokError(str(error) or 'Could not interrupt Grok Bot.') from error
+
+    def computer(self, route='grok'):
+        with self.lock:
+            agent = self.resolve(route)
+            account_id = self.bot_accounts.get(agent, 'default')
+        result = None
+        if self.node and self.worker is not None and self.worker.available():
+            cli = str(Path(self.executable).resolve())
+            try:
+                result = self.worker.call(
+                    'grok.computerUrl',
+                    {'cli': cli, 'accountId': account_id, 'windowIndex': 1},
+                    timeout=25,
+                )
+            except NodeBridgeError:
+                result = None
+        if not isinstance(result, dict) or not result.get('url'):
+            result = self.call('vnc', '--window', '1', '--print-url')
         try:
             viewer = urlsplit(result['url'])
             params = parse_qs(viewer.query)

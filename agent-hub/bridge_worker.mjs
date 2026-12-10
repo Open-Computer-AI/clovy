@@ -699,6 +699,178 @@ async function dispatch(method, params) {
       const { server } = await getGrokRuntime(params.cli, params.accountId);
       return transcribeWithGrok(server, params);
     }
+    case "grok.inspector": {
+      const { core, server } = await getGrokRuntime(params.cli, params.accountId);
+      const agentId = params.agentId;
+      const safe = async (fn, fallback) => {
+        try {
+          return await fn();
+        } catch {
+          return fallback;
+        }
+      };
+      const [routinesRaw, teamFilesRaw, userFilesRaw, computersRaw, settingsRaw, analyticsRaw] =
+        await Promise.all([
+          safe(() => server.call("ListGrokBotAgentAutomations", { agentId }, { timeoutMs: 12000 }), null),
+          safe(
+            () =>
+              typeof core.listTeamFiles === "function"
+                ? core.listTeamFiles(server, agentId)
+                : server.call("ListGrokBotAgentFiles", { agentId }, { timeoutMs: 12000 }),
+            null,
+          ),
+          safe(
+            () =>
+              typeof core.listOnlyYouFiles === "function"
+                ? core.listOnlyYouFiles(server, agentId)
+                : server.call("ListGrokBotUserStoreFiles", { agentId }, { timeoutMs: 12000 }),
+            null,
+          ),
+          safe(() => server.call("ListGrokBotUserComputers", {}, { timeoutMs: 10000 }), null),
+          safe(() => server.call("GetGrokBotUserRuntimeSettings", {}, { timeoutMs: 10000 }), null),
+          safe(() => server.call("GetGrokBotAgentAnalytics", { agentId }, { timeoutMs: 10000 }), null),
+        ]);
+      let routines = [];
+      if (routinesRaw && typeof core.parseRoutines === "function") {
+        try {
+          routines = core.parseRoutines(routinesRaw, "ListGrokBotAgentAutomations");
+        } catch {
+          routines = [];
+        }
+      } else if (Array.isArray(routinesRaw?.automations)) {
+        routines = routinesRaw.automations.map((row) => {
+          let rec = {};
+          try {
+            rec = JSON.parse(row.recordJson || "{}");
+          } catch {}
+          return {
+            automationId: row.automationId || "",
+            id: rec.id || "",
+            name: rec.name || "Untitled routine",
+            prompt: rec.prompt || "",
+            trigger: rec.trigger?.type || "",
+            schedule: rec.schedule || rec.trigger?.schedule || rec.triggerDescription || "",
+            enabled: rec.isEnabled === true,
+            nextRunAt: rec.nextRunAt || null,
+          };
+        });
+      }
+      const files = [];
+      const teamList = Array.isArray(teamFilesRaw?.files) ? teamFilesRaw.files : [];
+      for (const f of teamList) {
+        files.push({
+          section: "team",
+          name: f.name || f.path || "File",
+          path: f.path || f.name || "",
+          sizeBytes: Number(f.sizeBytes || f.size || 0),
+          mimeType: f.mimeType || f.contentType || "",
+          updatedAt: f.updatedAt || f.createdAt || null,
+        });
+      }
+      const userList = Array.isArray(userFilesRaw)
+        ? userFilesRaw
+        : Array.isArray(userFilesRaw?.files)
+          ? userFilesRaw.files
+          : [];
+      for (const f of userList) {
+        files.push({
+          section: "only-you",
+          name: f.name || f.path || "File",
+          path: f.path || f.name || "",
+          sizeBytes: Number(f.sizeBytes || f.size || 0),
+          mimeType: f.mimeType || f.contentType || "",
+          updatedAt: f.updatedAt || f.createdAt || null,
+        });
+      }
+      const computers = Array.isArray(computersRaw?.computers)
+        ? computersRaw.computers
+        : Array.isArray(computersRaw?.sandboxes)
+          ? computersRaw.sandboxes
+          : [];
+      return {
+        routines,
+        files,
+        computers,
+        settings: settingsRaw && typeof settingsRaw === "object" ? settingsRaw : {},
+        analytics: analyticsRaw && typeof analyticsRaw === "object" ? analyticsRaw : {},
+      };
+    }
+    case "grok.routineToggle": {
+      const { core, server } = await getGrokRuntime(params.cli, params.accountId);
+      const reply = await server.call(
+        "SetGrokBotAgentAutomationEnabled",
+        {
+          agentId: params.agentId,
+          automationId: params.automationId,
+          isEnabled: Boolean(params.enabled),
+        },
+        { timeoutMs: 12000 },
+      );
+      let routines = [];
+      if (reply && typeof core.parseRoutines === "function" && Array.isArray(reply.automations)) {
+        routines = core.parseRoutines(reply, "SetGrokBotAgentAutomationEnabled");
+      }
+      return { ok: true, enabled: Boolean(params.enabled), routines };
+    }
+    case "grok.routineDelete": {
+      const { server } = await getGrokRuntime(params.cli, params.accountId);
+      await server.call(
+        "DeleteGrokBotAgentAutomation",
+        { agentId: params.agentId, automationId: params.automationId },
+        { timeoutMs: 12000, confirmed: true },
+      );
+      return { deleted: true };
+    }
+    case "grok.fileDelete": {
+      const { server } = await getGrokRuntime(params.cli, params.accountId);
+      if (params.section === "team") {
+        await server.call(
+          "DeleteGrokBotAgentFile",
+          { agentId: params.agentId, name: params.name },
+          { timeoutMs: 12000, confirmed: true },
+        );
+      } else {
+        await server.call(
+          "DeleteGrokBotUserStoreFile",
+          { agentId: params.agentId, path: params.path || params.name },
+          { timeoutMs: 12000, confirmed: true },
+        );
+      }
+      return { deleted: true };
+    }
+    case "grok.interrupt": {
+      const { server } = await getGrokRuntime(params.cli, params.accountId);
+      await server.call(
+        "InterruptGrokBotAgentRun",
+        { agentId: params.agentId, reason: "user_interrupt" },
+        { timeoutMs: 10000 },
+      );
+      return { interrupted: true };
+    }
+    case "grok.computerUrl": {
+      const { core, server } = await getGrokRuntime(params.cli, params.accountId);
+      const raw = await server.call(
+        "EnsureSandBoxWindow",
+        { windowIndex: Number(params.windowIndex) || 1 },
+        { timeoutMs: 25000 },
+      );
+      let url = "";
+      if (typeof core.vncViewerUrl === "function") {
+        url = core.vncViewerUrl(raw);
+      } else {
+        const vncUrl = String(raw?.vncUrl || "");
+        const token = String(raw?.networkToken || "");
+        if (!vncUrl || !token) throw new Error("Grok did not return a computer viewer URL.");
+        const parsed = new URL(vncUrl);
+        if (!parsed.searchParams.has("network_token")) parsed.searchParams.set("network_token", token);
+        const path = parsed.searchParams.get("path") ?? "websockify";
+        if (!path.includes("network_token=")) {
+          parsed.searchParams.set("path", `${path}${path.includes("?") ? "&" : "?"}network_token=${token}`);
+        }
+        url = parsed.toString();
+      }
+      return { url };
+    }
     case "grok.feedStart":
       return startGrokFeed(params);
     case "grok.feedStop": {

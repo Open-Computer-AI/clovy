@@ -4,6 +4,7 @@
 // WebView streams 24 kHz PCM straight to xAI's realtime socket. Conversation
 // search goes back through the inbox service. Dot calls run over WebRTC (see
 // dotVoice.ts) and share this state, so the call panel works for both.
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
 import { closeDotCall, type DotCall, openDotCall } from "./dotVoice";
 import { type AgentId, isDot } from "./model";
@@ -23,6 +24,21 @@ export type VoiceState = {
 
 export function openMicrophoneSettings(): Promise<unknown> {
   return inboxRequest("/api/system/microphone-access", {});
+}
+
+/**
+ * Ask macOS AVFoundation directly for microphone permission from the host app process
+ * before WKWebView calls getUserMedia. This triggers the native macOS permission dialog
+ * and guarantees Clovy appears in System Settings › Privacy & Security › Microphone.
+ */
+export async function ensureNativeMicrophoneAccess(): Promise<"authorized" | "denied"> {
+  if (!isTauri()) return "authorized";
+  try {
+    const result = await invoke<string>("request_microphone_access");
+    return result === "denied" ? "denied" : "authorized";
+  } catch {
+    return "authorized";
+  }
 }
 
 export function isMicPermissionError(error: unknown): boolean {
@@ -557,6 +573,10 @@ async function start(agentId: string) {
     const dot = isDot(agentId as AgentId);
     if (!voiceSupported(agentId as AgentId)) {
       throw new Error("This window does not support microphone calls.");
+    }
+    const nativeStatus = await ensureNativeMicrophoneAccess();
+    if (nativeStatus === "denied") {
+      throw new DOMException("Permission denied", "NotAllowedError");
     }
     audio = createVoiceAudioContext(dot);
     void audio.resume().catch(() => {});

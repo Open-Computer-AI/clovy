@@ -412,9 +412,10 @@ describe("Mossline", () => {
     await act(async () => render(createElement(Mossline)));
     const inbox = screen.getByRole("navigation", { name: "Inbox" });
     fireEvent.click(within(inbox).getByRole("button", { name: /^Dot/ }));
+    const picker = screen.getByLabelText("Choose an attachment") as HTMLInputElement;
+    const clickSpy = vi.spyOn(picker, "click");
     fireEvent.click(screen.getByRole("button", { name: "Add attachments" }));
-    expect(screen.getByRole("menuitem", { name: "Attach files" })).toBeEnabled();
-    const picker = screen.getByLabelText("Choose an attachment");
+    expect(clickSpy).toHaveBeenCalledTimes(1);
     const file = new File(["Clovy attachment test"], "report.txt", { type: "text/plain" });
     fireEvent.change(picker, { target: { files: [file] } });
     expect(screen.getByRole("button", { name: "Remove report.txt" })).toBeVisible();
@@ -1608,5 +1609,77 @@ describe("Clovy stability and UX upgrades", () => {
         value: origMedia,
       });
     }
+  });
+
+  it("opens the Grok/Dot right-hand AgentInspector with Details, Routines toggle, Voice chat, and Library tabs", async () => {
+    localStorage.removeItem("mossline:mode");
+    const ready = { label: "Connected", ready: true, feed: true };
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path === "/api/session") return Response.json({ service: "agent-hub" });
+      if (path === "/api/status") {
+        return Response.json({
+          statuses: { grok: ready },
+          beeper: "",
+          grokBots: [{ id: "grok", name: "Grok Bot" }],
+        });
+      }
+      if (path.startsWith("/api/grok/updates")) {
+        return new Promise<Response>(() => {});
+      }
+      if (path.startsWith("/api/grok/inspector")) {
+        return Response.json({
+          routines: [
+            {
+              automationId: "auto-1",
+              id: "r1",
+              name: "Daily sales report email",
+              prompt: "Send daily report",
+              trigger: "cron",
+              schedule: "Weekdays around 7:00 AM",
+              enabled: true,
+              nextRunAt: null,
+            },
+          ],
+          files: [
+            {
+              section: "team",
+              name: "2026-12-10.md",
+              path: "/workspace/shared/2026-12-10.md",
+              sizeBytes: 2048,
+              mimeType: "text/markdown",
+              updatedAt: null,
+            },
+          ],
+          computers: [{ id: "c1", status: "running" }],
+        });
+      }
+      if (path === "/api/grok/routines/toggle") return Response.json({ ok: true, enabled: false });
+      return Response.json([]);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await act(async () => render(createElement(Mossline)));
+    fireEvent.click(screen.getAllByRole("button", { name: /^Grok Bot/ })[0]);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Show Grok Bot details" }));
+    });
+    expect(await screen.findByText("Daily sales report email")).toBeVisible();
+    expect(screen.getByText("Weekdays around 7:00 AM")).toBeVisible();
+    expect(screen.getByText("Bot’s computer")).toBeVisible();
+    expect(screen.getByText("Voice chat")).toBeVisible();
+
+    // Toggle routine OFF and verify POST /api/grok/routines/toggle is called!
+    const toggle = screen.getByRole("switch", { name: "Toggle Daily sales report email" });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/grok/routines/toggle",
+      expect.objectContaining({ method: "POST" }),
+    );
+
+    // Switch to Library tab and verify shared file appears!
+    fireEvent.click(screen.getByRole("tab", { name: /Library/ }));
+    expect(screen.getByText("2026-12-10.md")).toBeVisible();
   });
 });

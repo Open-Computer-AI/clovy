@@ -510,14 +510,35 @@ class DotChatGPT:
         if current == 'offline':
             self.do(session, 'POST', base + '/wake', expect=None, deadline=deadline)
             current = status()
+        waits = (0.4, 0.7, 1.0)
+        step = 0
         while current != 'connected':
-            if deadline - self.clock() <= 2:
+            if deadline - self.clock() <= 1.5:
                 raise Failure('context deadline exceeded')
-            self.sleep(2)
+            self.sleep(waits[min(step, len(waits) - 1)])
+            step += 1
             current = status()
         query = urlencode({'aeon_id': profile['id'], 'source': 'aeon', 'thread_id': profile['active_root_thread_id']})
         return self.do(session, 'POST', '/realtime/cua?' + query, SDP(offer), origin=REALTIME, expect='sdp',
                        deadline=deadline)
+
+    def environment_status(self, room_mxid, *, wake=False):
+        """Return Dot's cloud browser environment status ('connected'|'offline'|'waking'), optionally waking it."""
+        deadline = self.clock() + 10
+        session = self.session(room_mxid, deadline)
+        profile = session.profile
+        if not profile.get('id'):
+            return {'status': 'unknown'}
+        base = '/tbo/' + quote(profile['id'], safe='') + '/environment'
+        try:
+            result = self.do(session, 'GET', base + '/status', deadline=deadline)
+            state = result.get('status') if isinstance(result, dict) else 'unknown'
+            if wake and state == 'offline':
+                self.do(session, 'POST', base + '/wake', expect=None, deadline=deadline)
+                state = 'waking'
+            return {'status': state if isinstance(state, str) else 'unknown'}
+        except (Upstream, Failure):
+            return {'status': 'unknown'}
 
     # Voice calls: POST /v3/clovy/voice/{room}/{start|attach|stop}.
 

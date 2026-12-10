@@ -1097,13 +1097,18 @@ body {
 }
 .agent-workspace[data-home="true"] .mossline-compose-box .agent-composer-editor {
   padding-inline: var(--sp-3);
+  font-size: 15px;
+  line-height: 1.5;
 }
 .mossline-compose-box {
   position: relative;
 }
+.mossline-compose-box .mossline-attach-menu,
 .agent-workspace[data-home="true"] .mossline-compose-box .mossline-attach-menu {
+  position: absolute;
   left: var(--sp-1);
   bottom: calc(100% + var(--sp-2));
+  z-index: 40;
 }
 .mossline-attach-menu button:disabled {
   opacity: 0.55;
@@ -3586,4 +3591,736 @@ hr.context-menu-separator {
 }
 .mossline-mic-settings-btn:hover {
   background: color-mix(in oklch, var(--foreground) 14%, transparent);
+}
+
+/* ==========================================================================
+   Global Typography Upgrade (Grok / Dot comfortable readability scale)
+   ========================================================================== */
+:root {
+  --fs-xs: 12.5px;
+  --fs-sm: 14px;
+  --fs-base: 15px;
+  --fs-md: 15.5px;
+  --fs-lg: 17px;
+}
+.mossline-agent-name,
+.mossline-nav-label,
+.mossline-sidebar-search input,
+.mossline-nav-group-name {
+  font-size: 14.5px;
+}
+.agent-timeline .agent-assistant-turn-body,
+.agent-timeline .agent-user-turn-body,
+.agent-timeline .agent-assistant-turn-body p,
+.agent-timeline .agent-user-turn-body p,
+.agent-timeline .agent-assistant-turn-body li {
+  font-size: 15.25px;
+  line-height: 1.62;
+}
+.mossline-header-name {
+  font-size: 15px;
+}
+
+/* Sleek Computer Viewer Toolbar */
+.mossline-viewer-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mossline-viewer-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 8px color-mix(in oklch, #22c55e 65%, transparent);
+  flex: none;
+}
+.mossline-viewer-close {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+.mossline-viewer-close:hover {
+  background: color-mix(in oklch, var(--foreground) 8%, transparent);
+  color: var(--foreground);
+}
+
+/* ==========================================================================
+   Grok / Dot Right-Hand Agent Inspector Drawer (Details | Library)
+   ========================================================================== */
+.mossline-inspector-toggle[data-active="true"] {
+  background: color-mix(in oklch, var(--foreground) 10%, transparent);
+  color: var(--foreground);
+}
+.mossline-inspector {
+  width: 320px;
+  min-width: 290px;
+  max-width: 350px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  border-left: 1px solid color-mix(in oklch, var(--foreground) 8%, var(--border));
+  background: color-mix(in oklch, var(--card) 94%, var(--background));
+  overflow: hidden;
+}
+.mossline-inspector-top {
+  padding: var(--sp-3) var(--sp-4) var(--sp-3);
+  border-bottom: 1px solid color-mix(in oklch, var(--foreground) 7%, var(--border));
+}
+.mossline-inspector-top-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.mossline-inspector-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    color var(--t-fast) var(--ease-out);
+}
+.mossline-inspector-icon-btn:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--foreground) 8%, transparent);
+  color: var(--foreground);
+}
+.mossline-inspector-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+  margin: var(--sp-2) 0 var(--sp-4);
+}
+.mossline-inspector-avatar {
+  width: 56px;
+  height: 56px;
+  display: grid;
+  place-items: center;
+}
+.mossline-inspector .mossline-inspector-avatar > * {
+  width: 56px;
+  height: 56px;
+}
+.mossline-inspector-name {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.mossline-inspector-sub {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted-foreground);
+}
+.mossline-inspector-sub i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted-foreground);
+}
+.mossline-inspector-sub[data-connected="true"] i {
+  background: #22c55e;
+  box-shadow: 0 0 8px color-mix(in oklch, #22c55e 65%, transparent);
+}
+.mossline-inspector-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--r-pill);
+  background: color-mix(in oklch, var(--foreground) 5%, transparent);
+}
+.mossline-inspector-tabs button {
+  height: 30px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    color var(--t-fast) var(--ease-out);
+}
+.mossline-inspector-tabs button[data-active="true"] {
+  background: color-mix(in oklch, var(--foreground) 12%, var(--card));
+  color: var(--foreground);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.14);
+}
+.mossline-inspector-error {
+  margin: var(--sp-2) var(--sp-4) 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-md);
+  background: color-mix(in oklch, #ef4444 12%, transparent);
+  color: #f87171;
+  font-size: 13px;
+}
+.mossline-inspector-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: var(--sp-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-5);
+}
+.mossline-inspector-section h3 {
+  margin: 0 0 var(--sp-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--muted-foreground);
+}
+.mossline-inspector-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--sp-2);
+}
+.mossline-inspector-section-head h3 {
+  margin: 0;
+}
+.mossline-inspector-card {
+  padding: var(--sp-3);
+  border: 1px solid color-mix(in oklch, var(--foreground) 8%, var(--border));
+  border-radius: var(--r-lg);
+  background: color-mix(in oklch, var(--foreground) 2.5%, var(--card));
+  font-size: 13.5px;
+  color: var(--foreground);
+}
+.mossline-inspector-muted {
+  color: var(--muted-foreground);
+  line-height: 1.45;
+}
+.mossline-inspector-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+.mossline-inspector-actions-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.mossline-routine-list,
+.mossline-library-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mossline-routine-row,
+.mossline-library-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: var(--r-lg);
+  transition: background-color var(--t-fast) var(--ease-out);
+}
+.mossline-routine-row:hover,
+.mossline-library-row:hover {
+  background: color-mix(in oklch, var(--foreground) 5%, transparent);
+}
+.mossline-routine-icon,
+.mossline-library-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-md);
+  background: color-mix(in oklch, var(--foreground) 6%, transparent);
+  color: var(--muted-foreground);
+}
+.mossline-routine-text,
+.mossline-library-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.mossline-routine-text strong,
+.mossline-library-text strong {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mossline-routine-text span,
+.mossline-library-text span {
+  font-size: 12px;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* macOS / Grok-style pill toggle switch */
+.mossline-switch {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: color-mix(in oklch, var(--foreground) 18%, transparent);
+  cursor: pointer;
+  transition: background-color 150ms ease;
+  flex: none;
+}
+.mossline-switch[data-checked="true"] {
+  background: var(--foreground);
+}
+.mossline-switch-thumb {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--background);
+  transform: translateX(0);
+  transition: transform 150ms ease;
+}
+.mossline-switch[data-checked="true"] .mossline-switch-thumb {
+  transform: translateX(16px);
+}
+/* Sleek Bot's Computer Card */
+.mossline-computer-card {
+  border: 1px solid color-mix(in oklch, var(--foreground) 9%, var(--border));
+  border-radius: var(--r-xl);
+  background: color-mix(in oklch, var(--foreground) 3%, var(--card));
+  overflow: hidden;
+}
+.mossline-computer-card-main {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-3);
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--t-fast) var(--ease-out);
+}
+.mossline-computer-card-main:hover {
+  background: color-mix(in oklch, var(--foreground) 5%, transparent);
+}
+.mossline-computer-card-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.mossline-computer-card-text strong {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+.mossline-computer-card-text span {
+  font-size: 12.5px;
+  color: var(--muted-foreground);
+}
+.mossline-computer-card-text span[data-awake="true"] {
+  color: #22c55e;
+}
+.mossline-computer-thumb {
+  width: 64px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-md);
+  border: 1px solid color-mix(in oklch, var(--foreground) 10%, var(--border));
+  background: color-mix(in oklch, var(--foreground) 7%, var(--background));
+  color: var(--muted-foreground);
+  flex: none;
+}
+.mossline-computer-wake {
+  width: 100%;
+  padding: 7px var(--sp-3);
+  border: 0;
+  border-top: 1px solid color-mix(in oklch, var(--foreground) 8%, var(--border));
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.mossline-computer-wake:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--foreground) 5%, transparent);
+  color: var(--foreground);
+}
+/* Voice chat preferences card */
+.mossline-voice-prefs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mossline-pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  font-size: 13.5px;
+  color: var(--foreground);
+}
+.mossline-pref-row select {
+  height: 30px;
+  min-width: 112px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in oklch, var(--foreground) 12%, var(--border));
+  border-radius: var(--r-md);
+  background: color-mix(in oklch, var(--foreground) 4%, var(--card));
+  color: var(--foreground);
+  font-size: 13px;
+  cursor: pointer;
+}
+.mossline-inspector-add-btn {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 var(--sp-3);
+  border: 1px solid color-mix(in oklch, var(--foreground) 12%, var(--border));
+  border-radius: var(--r-lg);
+  background: color-mix(in oklch, var(--foreground) 4%, var(--card));
+  color: var(--foreground);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.mossline-inspector-add-btn:hover {
+  background: color-mix(in oklch, var(--foreground) 9%, var(--card));
+}
+
+/* ==========================================================================
+   Exact Grok Floating Call Card (waveform + inline Voice/Language/Speed)
+   ========================================================================== */
+.mossline-call-grok {
+  width: min(100% - 32px, 340px);
+  padding: 12px 14px;
+  border-radius: 22px;
+  border: 1px solid color-mix(in oklch, var(--foreground) 12%, var(--border));
+  background: color-mix(in oklch, var(--card) 96%, var(--background));
+  box-shadow: 0 20px 50px rgb(0 0 0 / 0.42);
+  gap: 12px;
+}
+.mossline-call-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mossline-call-wave-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mossline-call-grok .mossline-call-wave {
+  height: 24px;
+}
+.mossline-call-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.mossline-call-mini-avatar {
+  width: 15px;
+  height: 15px;
+  display: inline-grid;
+  place-items: center;
+}
+.mossline-call-mini-avatar > * {
+  width: 15px;
+  height: 15px;
+}
+.mossline-call-meta .mossline-call-time {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.mossline-call-circle {
+  width: 34px;
+  height: 34px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid color-mix(in oklch, var(--foreground) 10%, transparent);
+  border-radius: 50%;
+  background: color-mix(in oklch, var(--foreground) 8%, transparent);
+  color: var(--foreground);
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    transform 140ms ease;
+}
+.mossline-call-circle:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--foreground) 15%, transparent);
+}
+.mossline-call-circle[data-active="true"] {
+  background: color-mix(in oklch, var(--foreground) 22%, transparent);
+}
+.mossline-call-circle[data-muted="true"] {
+  color: #f87171;
+  border-color: color-mix(in oklch, #ef4444 40%, transparent);
+}
+.mossline-call-circle-primary {
+  background: var(--foreground);
+  color: var(--background);
+  border-color: transparent;
+}
+.mossline-call-circle-primary:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--foreground) 88%, transparent);
+}
+.mossline-call-circle-end {
+  background: #ef4444;
+  color: #fff;
+  border-color: transparent;
+}
+.mossline-call-circle-end:hover:not(:disabled) {
+  background: #dc2626;
+}
+.mossline-call-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid color-mix(in oklch, var(--foreground) 9%, var(--border));
+}
+.mossline-call-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.mossline-call-field select {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in oklch, var(--foreground) 12%, var(--border));
+  border-radius: var(--r-md);
+  background: color-mix(in oklch, var(--foreground) 5%, var(--background));
+  color: var(--foreground);
+  font-size: 13.5px;
+  cursor: pointer;
+}
+.mossline-speed-slider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.mossline-speed-track {
+  position: relative;
+  flex: 1;
+  height: 26px;
+  border-radius: var(--r-pill);
+  background: color-mix(in oklch, var(--foreground) 10%, var(--background));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px;
+  overflow: hidden;
+}
+.mossline-speed-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: var(--r-pill);
+  background: var(--foreground);
+  pointer-events: none;
+  transition: width 140ms ease;
+}
+.mossline-speed-dot {
+  position: relative;
+  z-index: 1;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+.mossline-speed-dot::after {
+  content: "";
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: color-mix(in oklch, var(--foreground) 45%, transparent);
+}
+.mossline-speed-dot[data-filled="true"]::after {
+  background: color-mix(in oklch, var(--background) 60%, transparent);
+}
+.mossline-speed-dot[data-active="true"]::after {
+  width: 14px;
+  height: 14px;
+  background: var(--background);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.35);
+}
+.mossline-speed-value {
+  min-width: 34px;
+  text-align: right;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--foreground);
+}
+
+/* ==========================================================================
+   Exact ChatGPT Dot Signature UI (Dot Blue bubbles + Floating Dot Card)
+   ========================================================================== */
+.mossline-agent-layout[data-family="dot"] .agent-timeline .agent-user-turn-body {
+  background: #3898ff;
+  color: #fff;
+  border-radius: 20px 20px 6px 20px;
+  padding: 9px 15px;
+  box-shadow: 0 2px 10px rgb(56 152 255 / 0.22);
+}
+.mossline-agent-layout[data-family="dot"] .agent-timeline .agent-user-turn-body p,
+.mossline-agent-layout[data-family="dot"] .agent-timeline .agent-user-turn-body a {
+  color: #fff;
+}
+.mossline-agent-layout[data-family="dot"] .agent-timeline .agent-assistant-turn-body {
+  background: color-mix(in oklch, var(--foreground) 7%, var(--card));
+  border-radius: 20px 20px 20px 6px;
+  padding: 10px 15px;
+  max-width: min(100%, 540px);
+}
+.mossline-agent-layout[data-family="dot"] .mossline-call-summary {
+  background: color-mix(in oklch, #1d4ed8 26%, var(--card));
+  border-color: color-mix(in oklch, #3898ff 28%, var(--border));
+}
+.mossline-agent-layout[data-family="dot"] .agent-composer-send:not(:disabled) {
+  background: #3898ff;
+  color: #fff;
+}
+.mossline-agent-layout[data-family="dot"] .agent-composer-send:not(:disabled):hover {
+  background: #2589f5;
+}
+
+/* Floating Dot Card inside Inspector */
+.mossline-inspector[data-style="dot-card"] {
+  height: auto;
+  max-height: calc(100% - 28px);
+  margin: 14px 14px auto 0;
+  border: 1px solid color-mix(in oklch, var(--foreground) 10%, var(--border));
+  border-radius: 20px;
+  box-shadow: 0 18px 46px rgb(0 0 0 / 0.34);
+}
+.mossline-dot-card-hero {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 4px 0 14px;
+}
+.mossline-dot-card-who {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.mossline-dot-card-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.mossline-dot-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  border: 1px solid color-mix(in oklch, var(--foreground) 10%, var(--border));
+  border-radius: 12px;
+  background: color-mix(in oklch, var(--foreground) 6%, var(--card));
+  color: var(--foreground);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.mossline-dot-pill-btn:hover {
+  background: color-mix(in oklch, var(--foreground) 12%, var(--card));
+}
+.mossline-dot-browser-link {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 14px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.mossline-dot-browser-link:hover {
+  background: color-mix(in oklch, var(--foreground) 6%, transparent);
+}
+.mossline-dot-device-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-top: 1px solid color-mix(in oklch, var(--foreground) 8%, var(--border));
+  color: var(--muted-foreground);
+}
+
+/* Dot 5-column Character Picker tile polish */
+.mossline-editor-characters {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+.mossline-editor-character {
+  border-radius: 16px;
+  background: color-mix(in oklch, var(--foreground) 5%, var(--card));
+  transition:
+    transform 120ms ease,
+    border-color 120ms ease;
+}
+.mossline-editor-character:hover {
+  transform: translateY(-1px);
+}
+.mossline-editor-character[aria-pressed="true"],
+.mossline-editor-character[data-selected="true"] {
+  border-color: var(--foreground);
+  box-shadow: 0 0 0 1.5px var(--foreground);
 }

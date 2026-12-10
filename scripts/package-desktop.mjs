@@ -284,6 +284,7 @@ async function main() {
       macOS: {
         minimumSystemVersion: "13.0",
         signingIdentity: "-",
+        entitlements: "entitlements.plist",
       },
       linux: {
         deb: {

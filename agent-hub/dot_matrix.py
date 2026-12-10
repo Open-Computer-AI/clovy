@@ -462,6 +462,18 @@ class DotConversation:
             raise DotError('Dot returned an invalid video answer.')
         return {'answer': answer}
 
+    def environment_status(self, *, wake=False):
+        """Inspect Dot's cloud browser environment status (and optionally pre-wake it)."""
+        with self.lock:
+            room = self.room
+            available = self.computer_available
+        if not room or not available:
+            return {'status': 'unavailable'}
+        try:
+            return self.chatgpt.environment_status(room, wake=wake)
+        except (Refusal, ChatGPTFailure, OSError, ValueError):
+            return {'status': 'unknown'}
+
     def voice(self, action, body):
         """One step of a voice call with the linked Dot: start (an audio offer), attach, or stop.
         Agent Hub allocates the call with ChatGPT; the audio then flows straight to ChatGPT."""
