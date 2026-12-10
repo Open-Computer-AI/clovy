@@ -1024,17 +1024,38 @@ class Nuncio:
             raise GrokError(detail if isinstance(detail, str) else 'Grok voice could not reach the selected bot.')
         return reply
 
-    def voice_session(self, route):
+    def voice_session(self, route, *, voice=None, language='en'):
         """Prepare a same-bot voice session and its short-lived browser credential."""
         with self.lock:
             agent = self.resolve(route)
             name = self.bots[agent]
-        result = self.voice_request({
-            'action': 'start', 'agentId': agent, 'agentName': name, 'spokenLanguage': 'en',
-        })
+        req = {
+            'action': 'start', 'agentId': agent, 'agentName': name,
+            'spokenLanguage': language or 'en',
+        }
+        result = self.voice_request(req)
         if not isinstance(result.get('credential'), dict) or not isinstance(result.get('session'), dict):
             raise GrokError('Grok did not return a complete voice session.')
+        if voice and isinstance(voice, str):
+            result['session'] = {**result['session'], 'voice': voice}
         return {'agentId': agent, 'agentName': name, **result}
+
+    def set_voice(self, route, voice):
+        """Persist the selected Grok Bot voice on Grok's server via SetGrokBotAgentVoice."""
+        if not self.node or self.worker is None or not self.worker.available():
+            return {'ok': True, 'voice': voice, 'localOnly': True}
+        with self.lock:
+            agent = self.resolve(route)
+            account_id = self.bot_accounts.get(agent, 'default')
+        cli = str(Path(self.executable).resolve())
+        try:
+            return self.worker.call(
+                'grok.setVoice',
+                {'cli': cli, 'accountId': account_id, 'agentId': agent, 'voice': voice},
+                timeout=12,
+            )
+        except NodeBridgeError:
+            return {'ok': True, 'voice': voice, 'localOnly': True}
 
     def transcribe(self, pcm_base64, *, route='grok', language='en'):
         """Transcribe 24 kHz mono PCM16 audio through Grok's native grok-transcribe session."""

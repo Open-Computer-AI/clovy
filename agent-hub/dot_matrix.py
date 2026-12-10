@@ -474,6 +474,27 @@ class DotConversation:
         except (Refusal, ChatGPTFailure, OSError, ValueError):
             return {'status': 'unknown'}
 
+    def inspector(self):
+        with self.lock:
+            room = self.room
+            available = self.computer_available
+        if not room or not available:
+            return {'computerStatus': 'unavailable', 'activityItems': [], 'paused': False, 'devices': [], 'profile': {}}
+        try:
+            return self.chatgpt.inspector(room)
+        except (Refusal, ChatGPTFailure, OSError, ValueError):
+            return {'computerStatus': 'unknown', 'activityItems': [], 'paused': False, 'devices': [], 'profile': {}}
+
+    def set_paused(self, paused):
+        with self.lock:
+            room = self.room
+        if not room:
+            raise DotError('Connect Dot before pausing or resuming it.')
+        try:
+            return self.chatgpt.set_paused(room, paused)
+        except (Refusal, ChatGPTFailure, OSError, ValueError) as error:
+            raise DotError(str(error) or 'Could not update Dot pause state.') from error
+
     def voice(self, action, body):
         """One step of a voice call with the linked Dot: start (an audio offer), attach, or stop.
         Agent Hub allocates the call with ChatGPT; the audio then flows straight to ChatGPT."""

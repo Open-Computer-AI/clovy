@@ -709,27 +709,51 @@ async function dispatch(method, params) {
           return fallback;
         }
       };
-      const [routinesRaw, teamFilesRaw, userFilesRaw, computersRaw, settingsRaw, analyticsRaw] =
-        await Promise.all([
-          safe(() => server.call("ListGrokBotAgentAutomations", { agentId }, { timeoutMs: 12000 }), null),
-          safe(
-            () =>
-              typeof core.listTeamFiles === "function"
-                ? core.listTeamFiles(server, agentId)
-                : server.call("ListGrokBotAgentFiles", { agentId }, { timeoutMs: 12000 }),
-            null,
-          ),
-          safe(
-            () =>
-              typeof core.listOnlyYouFiles === "function"
-                ? core.listOnlyYouFiles(server, agentId)
-                : server.call("ListGrokBotUserStoreFiles", { agentId }, { timeoutMs: 12000 }),
-            null,
-          ),
-          safe(() => server.call("ListGrokBotUserComputers", {}, { timeoutMs: 10000 }), null),
-          safe(() => server.call("GetGrokBotUserRuntimeSettings", {}, { timeoutMs: 10000 }), null),
-          safe(() => server.call("GetGrokBotAgentAnalytics", { agentId }, { timeoutMs: 10000 }), null),
-        ]);
+      const [
+        routinesRaw,
+        teamFilesRaw,
+        userFilesRaw,
+        libraryDocsRaw,
+        computersRaw,
+        settingsRaw,
+        analyticsRaw,
+        tasksRaw,
+        todosRaw,
+        skillsRaw,
+        pluginsRaw,
+        memoriesRaw,
+        meetingsRaw,
+        subagentsRaw,
+        emailsRaw,
+      ] = await Promise.all([
+        safe(() => server.call("ListGrokBotAgentAutomations", { agentId }, { timeoutMs: 12000 }), null),
+        safe(
+          () =>
+            typeof core.listTeamFiles === "function"
+              ? core.listTeamFiles(server, agentId)
+              : server.call("ListGrokBotAgentFiles", { agentId }, { timeoutMs: 12000 }),
+          null,
+        ),
+        safe(
+          () =>
+            typeof core.listOnlyYouFiles === "function"
+              ? core.listOnlyYouFiles(server, agentId)
+              : server.call("ListGrokBotUserStoreFiles", { agentId }, { timeoutMs: 12000 }),
+          null,
+        ),
+        safe(() => server.call("ListGrokBotLibraryDocs", { agentId }, { timeoutMs: 10000 }), null),
+        safe(() => server.call("ListGrokBotUserComputers", {}, { timeoutMs: 10000 }), null),
+        safe(() => server.call("GetGrokBotUserRuntimeSettings", {}, { timeoutMs: 10000 }), null),
+        safe(() => server.call("GetGrokBotAgentAnalytics", { agentId }, { timeoutMs: 10000 }), null),
+        safe(() => server.call("ListGrokBotAgentTasks", { agentId }, { timeoutMs: 10000 }), null),
+        safe(() => server.call("ListGrokBotAgentTodos", { agentId }, { timeoutMs: 10000 }), null),
+        safe(() => server.call("ListGrokBotAgentSkills", { agentId }, { timeoutMs: 10000 }), null),
+        safe(() => server.call("GetGrokBotAgentPlugins", { agentId }, { timeoutMs: 10000 }), null),
+        safe(() => server.call("ListGrokBotUserBotMemories", { agentId }, { timeoutMs: 10000 }), null),
+        safe(() => server.call("ListGrokBotAgentMeetings", { agentId }, { timeoutMs: 10000 }), null),
+        safe(() => server.call("ListGrokBotSubagents", { agentId }, { timeoutMs: 10000 }), null),
+        safe(() => server.call("ListGrokBotEmailInboxes", { agentId }, { timeoutMs: 10000 }), null),
+      ]);
       let routines = [];
       if (routinesRaw && typeof core.parseRoutines === "function") {
         try {
@@ -782,18 +806,52 @@ async function dispatch(method, params) {
           updatedAt: f.updatedAt || f.createdAt || null,
         });
       }
-      const computers = Array.isArray(computersRaw?.computers)
-        ? computersRaw.computers
-        : Array.isArray(computersRaw?.sandboxes)
-          ? computersRaw.sandboxes
+      const docsList = Array.isArray(libraryDocsRaw?.docs)
+        ? libraryDocsRaw.docs
+        : Array.isArray(libraryDocsRaw?.documents)
+          ? libraryDocsRaw.documents
           : [];
+      for (const d of docsList) {
+        files.push({
+          section: "team",
+          name: d.title || d.name || "Document",
+          path: d.path || d.id || "",
+          sizeBytes: Number(d.sizeBytes || 0),
+          mimeType: d.mimeType || "text/markdown",
+          updatedAt: d.updatedAt || d.createdAt || null,
+        });
+      }
+      const pickArr = (obj, ...keys) => {
+        if (Array.isArray(obj)) return obj;
+        for (const k of keys) {
+          if (Array.isArray(obj?.[k])) return obj[k];
+        }
+        return [];
+      };
       return {
         routines,
         files,
-        computers,
+        computers: pickArr(computersRaw, "computers", "sandboxes"),
+        tasks: pickArr(tasksRaw, "tasks", "items").slice(0, 25),
+        todos: pickArr(todosRaw, "todos", "items").slice(0, 25),
+        skills: pickArr(skillsRaw, "skills", "workflows", "items").slice(0, 30),
+        plugins: pickArr(pluginsRaw, "plugins", "items").slice(0, 30),
+        memories: pickArr(memoriesRaw, "memories", "items").slice(0, 25),
+        meetings: pickArr(meetingsRaw, "meetings", "items").slice(0, 15),
+        subagents: pickArr(subagentsRaw, "subagents", "agents", "items").slice(0, 15),
+        emails: pickArr(emailsRaw, "inboxes", "emailInboxes", "items").slice(0, 10),
         settings: settingsRaw && typeof settingsRaw === "object" ? settingsRaw : {},
         analytics: analyticsRaw && typeof analyticsRaw === "object" ? analyticsRaw : {},
       };
+    }
+    case "grok.setVoice": {
+      const { server } = await getGrokRuntime(params.cli, params.accountId);
+      await server.call(
+        "SetGrokBotAgentVoice",
+        { agentId: params.agentId, voice: String(params.voice || "Liora") },
+        { timeoutMs: 10000 },
+      );
+      return { ok: true, voice: String(params.voice || "Liora") };
     }
     case "grok.routineToggle": {
       const { core, server } = await getGrokRuntime(params.cli, params.accountId);

@@ -4324,3 +4324,60 @@ hr.context-menu-separator {
   border-color: var(--foreground);
   box-shadow: 0 0 0 1.5px var(--foreground);
 }
+
+/* 3-tab Inspector, Activity Feed, Chips, and Pause row */
+.mossline-inspector-tabs-3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+.mossline-routine-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.mossline-dot-pause-row {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.mossline-activity-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mossline-activity-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in oklch, var(--foreground) 8%, var(--border));
+  border-radius: var(--r-lg);
+  background: color-mix(in oklch, var(--foreground) 3%, var(--card));
+}
+.mossline-activity-card strong {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--foreground);
+  line-height: 1.35;
+}
+.mossline-activity-card span {
+  font-size: 12.5px;
+  color: var(--muted-foreground);
+  line-height: 1.4;
+}
+.mossline-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mossline-chip {
+  padding: 4px 10px;
+  border: 1px solid color-mix(in oklch, var(--foreground) 10%, var(--border));
+  border-radius: var(--r-pill);
+  background: color-mix(in oklch, var(--foreground) 5%, var(--card));
+  font-size: 12.5px;
+  color: var(--foreground);
+}

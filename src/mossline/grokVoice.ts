@@ -6,6 +6,7 @@
 // dotVoice.ts) and share this state, so the call panel works for both.
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
+import { loadVoicePrefs } from "./AgentInspector";
 import { closeDotCall, type DotCall, openDotCall } from "./dotVoice";
 import { type AgentId, isDot } from "./model";
 import { inboxRequest } from "./useInbox";
@@ -593,11 +594,11 @@ async function start(agentId: string) {
       await startDot(agentId, stream, audio, token, abort.signal);
       return;
     }
-    const setup = await inboxRequest<Setup>(
-      "/api/grok/voice/session",
-      { agent: agentId },
-      abort.signal,
-    );
+    const prefs = loadVoicePrefs(agentId);
+    const voicePayload: Record<string, string> = { agent: agentId };
+    if (prefs.voice) voicePayload.voice = prefs.voice;
+    if (prefs.language && prefs.language !== "auto") voicePayload.language = prefs.language;
+    const setup = await inboxRequest<Setup>("/api/grok/voice/session", voicePayload, abort.signal);
     if (Number(setup.credential.expiresAtUnixSeconds) <= Date.now() / 1000 + 5) {
       throw new Error("Grok voice credentials expired. Try again.");
     }

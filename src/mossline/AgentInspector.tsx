@@ -53,14 +53,55 @@ type GrokInspectorPayload = {
   routines: GrokRoutine[];
   files: GrokLibraryFile[];
   computers: GrokComputerInfo[];
+  tasks?: Array<Record<string, unknown>>;
+  todos?: Array<Record<string, unknown>>;
+  skills?: Array<Record<string, unknown>>;
+  plugins?: Array<Record<string, unknown>>;
+  memories?: Array<Record<string, unknown>>;
+  meetings?: Array<Record<string, unknown>>;
+  subagents?: Array<Record<string, unknown>>;
+  emails?: Array<Record<string, unknown>>;
   settings?: Record<string, unknown>;
   analytics?: Record<string, unknown>;
 };
 
+type DotActivityItem = {
+  id: string;
+  title: string;
+  status: string;
+  detail: string;
+  at?: string;
+};
+
+type DotDeviceItem = {
+  id: string;
+  name: string;
+  status: string;
+};
+
 type DotInspectorPayload = {
   computerStatus: string;
-  profile?: { name?: string; description?: string };
+  paused?: boolean;
+  activityItems?: DotActivityItem[];
+  devices?: DotDeviceItem[];
+  profile?: { name?: string; instructions?: string };
 };
+
+function itemTitle(item: Record<string, unknown>, fallback: string): string {
+  for (const key of ["title", "name", "summary", "text", "content", "address", "email", "id"]) {
+    const val = item[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return fallback;
+}
+
+function itemDetail(item: Record<string, unknown>): string {
+  for (const key of ["status", "state", "description", "schedule", "role", "detail", "subtitle"]) {
+    const val = item[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return "";
+}
 
 export type VoicePrefs = {
   voice: string;
@@ -169,12 +210,13 @@ export function AgentInspector({
   onOpenSlack?: () => void;
   onOpenBotFile?: (entryId: string) => void;
 }) {
-  const [tab, setTab] = useState<"details" | "library">("details");
+  const [tab, setTab] = useState<"details" | "activity" | "library">("details");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [grokData, setGrokData] = useState<GrokInspectorPayload | null>(null);
   const [dotData, setDotData] = useState<DotInspectorPayload | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [pausingDot, setPausingDot] = useState(false);
   const [waking, setWaking] = useState(false);
   const [interrupting, setInterrupting] = useState(false);
   const [voicePrefs, setVoicePrefs] = useState<VoicePrefs>(() => loadVoicePrefs(agentId));
@@ -225,6 +267,51 @@ export function AgentInspector({
     const next = { ...voicePrefs, ...patch };
     setVoicePrefs(next);
     saveVoicePrefs(agentId, next);
+    if (grok && patch.voice && mode === "live") {
+      void inboxRequest("/api/grok/voice/set", { agent: agentId, voice: patch.voice }).catch(
+        () => {},
+      );
+    }
+  };
+
+  const deleteRoutine = async (routine: GrokRoutine) => {
+    setError("");
+    try {
+      await inboxRequest("/api/grok/routines/delete", {
+        agent: agentId,
+        automationId: routine.automationId,
+      });
+      setGrokData((prev) =>
+        prev
+          ? {
+              ...prev,
+              routines: prev.routines.filter((r) => r.automationId !== routine.automationId),
+            }
+          : prev,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not delete routine.");
+    }
+  };
+
+  const toggleDotPause = async () => {
+    if (!dot || pausingDot) return;
+    const nextPaused = !dotData?.paused;
+    setPausingDot(true);
+    setError("");
+    try {
+      const res = await inboxRequest<{ paused: boolean }>(`/api/${agentId}/pause`, {
+        paused: nextPaused,
+      });
+      setDotData((prev) => ({
+        ...(prev ?? { computerStatus: "unknown" }),
+        paused: res.paused,
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update Dot pause state.");
+    } finally {
+      setPausingDot(false);
+    }
   };
 
   const toggleRoutine = async (routine: GrokRoutine) => {
@@ -356,6 +443,41 @@ export function AgentInspector({
     return "Ready";
   }, [dotData]);
 
+  const threadActivity = useMemo(() => {
+    const out: DotActivityItem[] = [];
+    for (const entry of entries) {
+      if ("event" in entry && entry.event) {
+        if (entry.event.type === "call" || entry.event.type === "voice") {
+          out.push({
+            id: entry.id,
+            title: entry.text ? entry.text.slice(0, 72) : "Voice call",
+            status: "Call ended",
+            detail: entry.text || "",
+            at: entry.timestamp ?? undefined,
+          });
+        } else if (entry.event.type === "automation") {
+          out.push({
+            id: entry.id,
+            title: entry.event.name || "Automation",
+            status: entry.event.action || "Ran",
+            detail: entry.text || "",
+            at: entry.timestamp ?? undefined,
+          });
+        }
+      }
+    }
+    return out.reverse().slice(0, 20);
+  }, [entries]);
+
+  const totalActivityCount =
+    (dotData?.activityItems?.length ?? 0) +
+    (grokData?.tasks?.length ?? 0) +
+    (grokData?.todos?.length ?? 0) +
+    (grokData?.memories?.length ?? 0) +
+    (grokData?.meetings?.length ?? 0) +
+    (grokData?.subagents?.length ?? 0) +
+    threadActivity.length;
+
   const totalLibraryCount = (grokData?.files?.length ?? 0) + threadFiles.length;
 
   return (
@@ -441,7 +563,11 @@ export function AgentInspector({
           </div>
         )}
 
-        <div className="mossline-inspector-tabs" role="tablist" aria-label="Agent panel sections">
+        <div
+          className="mossline-inspector-tabs mossline-inspector-tabs-3"
+          role="tablist"
+          aria-label="Agent panel sections"
+        >
           <button
             type="button"
             role="tab"
@@ -450,6 +576,15 @@ export function AgentInspector({
             onClick={() => setTab("details")}
           >
             Details
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "activity"}
+            data-active={tab === "activity" || undefined}
+            onClick={() => setTab("activity")}
+          >
+            Activity{totalActivityCount > 0 ? ` (${totalActivityCount})` : ""}
           </button>
           <button
             type="button"
@@ -508,18 +643,29 @@ export function AgentInspector({
                           <strong>{routine.name || "Untitled routine"}</strong>
                           <span>{formatRoutineSubtitle(routine)}</span>
                         </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={routine.enabled}
-                          aria-label={`Toggle ${routine.name || "routine"}`}
-                          className="mossline-switch"
-                          data-checked={routine.enabled || undefined}
-                          disabled={togglingId === routine.automationId}
-                          onClick={() => void toggleRoutine(routine)}
-                        >
-                          <span className="mossline-switch-thumb" />
-                        </button>
+                        <div className="mossline-routine-actions">
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={routine.enabled}
+                            aria-label={`Toggle ${routine.name || "routine"}`}
+                            className="mossline-switch"
+                            data-checked={routine.enabled || undefined}
+                            disabled={togglingId === routine.automationId}
+                            onClick={() => void toggleRoutine(routine)}
+                          >
+                            <span className="mossline-switch-thumb" />
+                          </button>
+                          <button
+                            type="button"
+                            className="mossline-inspector-icon-btn"
+                            aria-label={`Delete ${routine.name || "routine"}`}
+                            title="Delete routine"
+                            onClick={() => void deleteRoutine(routine)}
+                          >
+                            <IconTrashCan size={13} />
+                          </button>
+                        </div>
                       </li>
                     ))}
                   </ul>
@@ -581,6 +727,15 @@ export function AgentInspector({
                       {waking ? "Waking computer…" : "Wake computer"}
                     </button>
                   )}
+                  {dotData?.devices?.map((dev) => (
+                    <div key={dev.id} className="mossline-dot-device-row">
+                      <IconMacbook size={16} aria-hidden />
+                      <div className="mossline-computer-card-text">
+                        <strong>{dev.name}</strong>
+                        <span>{dev.status}</span>
+                      </div>
+                    </div>
+                  ))}
                   <div className="mossline-dot-device-row">
                     <IconMacbook size={16} aria-hidden />
                     <div className="mossline-computer-card-text">
@@ -589,8 +744,51 @@ export function AgentInspector({
                     </div>
                   </div>
                 </div>
+                {mode === "live" && (
+                  <div className="mossline-inspector-card mossline-dot-pause-row">
+                    <span>{dotData?.paused ? "Dot is paused" : "Pause Dot"}</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(dotData?.paused)}
+                      aria-label="Pause Dot"
+                      className="mossline-switch"
+                      data-checked={dotData?.paused || undefined}
+                      disabled={pausingDot}
+                      onClick={() => void toggleDotPause()}
+                    >
+                      <span className="mossline-switch-thumb" />
+                    </button>
+                  </div>
+                )}
               </section>
             )}
+
+            {grok &&
+              ((grokData?.skills?.length ?? 0) > 0 ||
+                (grokData?.plugins?.length ?? 0) > 0 ||
+                (grokData?.emails?.length ?? 0) > 0) && (
+                <section className="mossline-inspector-section">
+                  <h3>Skills, Plugins &amp; Inboxes</h3>
+                  <div className="mossline-chip-list">
+                    {grokData?.skills?.map((s, idx) => (
+                      <span key={`skill-${itemTitle(s, String(idx))}`} className="mossline-chip">
+                        {itemTitle(s, "Skill")}
+                      </span>
+                    ))}
+                    {grokData?.plugins?.map((p, idx) => (
+                      <span key={`plugin-${itemTitle(p, String(idx))}`} className="mossline-chip">
+                        {itemTitle(p, "Plugin")}
+                      </span>
+                    ))}
+                    {grokData?.emails?.map((e, idx) => (
+                      <span key={`email-${itemTitle(e, String(idx))}`} className="mossline-chip">
+                        {itemTitle(e, "Inbox")}
+                      </span>
+                    ))}
+                  </div>
+                </section>
+              )}
 
             {grok && canComputer && (
               <section className="mossline-inspector-section">
@@ -710,6 +908,164 @@ export function AgentInspector({
                 </span>
               </button>
             </section>
+          </>
+        ) : tab === "activity" ? (
+          <>
+            {dot && (
+              <section className="mossline-inspector-section">
+                <div className="mossline-inspector-section-head">
+                  <h3>Dot Activity</h3>
+                  {loading && <Spinner size="sm" />}
+                </div>
+                {(dotData?.activityItems?.length ?? 0) > 0 || threadActivity.length > 0 ? (
+                  <ul className="mossline-activity-list">
+                    {dotData?.activityItems?.map((item) => (
+                      <li key={item.id} className="mossline-activity-card">
+                        <strong>{item.title}</strong>
+                        <span>
+                          {item.status}
+                          {item.detail ? ` · ${item.detail}` : ""}
+                        </span>
+                      </li>
+                    ))}
+                    {threadActivity.map((item) => (
+                      <li key={item.id} className="mossline-activity-card">
+                        <strong>{item.title}</strong>
+                        <span>{item.status}</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div className="mossline-inspector-card mossline-inspector-muted">
+                    {loading ? "Loading Dot activity…" : "No recent Dot tasks or call runs yet."}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {grok && (
+              <>
+                {(grokData?.tasks?.length ?? 0) > 0 && (
+                  <section className="mossline-inspector-section">
+                    <h3>Tasks</h3>
+                    <ul className="mossline-activity-list">
+                      {grokData?.tasks?.map((t, idx) => (
+                        <li
+                          key={`task-${itemTitle(t, String(idx))}`}
+                          className="mossline-activity-card"
+                        >
+                          <strong>{itemTitle(t, "Task")}</strong>
+                          {itemDetail(t) && <span>{itemDetail(t)}</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
+                {(grokData?.todos?.length ?? 0) > 0 && (
+                  <section className="mossline-inspector-section">
+                    <h3>Todos</h3>
+                    <ul className="mossline-activity-list">
+                      {grokData?.todos?.map((t, idx) => (
+                        <li
+                          key={`todo-${itemTitle(t, String(idx))}`}
+                          className="mossline-activity-card"
+                        >
+                          <strong>{itemTitle(t, "Todo")}</strong>
+                          {itemDetail(t) && <span>{itemDetail(t)}</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
+                {(grokData?.memories?.length ?? 0) > 0 && (
+                  <section className="mossline-inspector-section">
+                    <h3>Memories</h3>
+                    <ul className="mossline-activity-list">
+                      {grokData?.memories?.map((m, idx) => (
+                        <li
+                          key={`mem-${itemTitle(m, String(idx))}`}
+                          className="mossline-activity-card"
+                        >
+                          <strong>{itemTitle(m, "Memory")}</strong>
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
+                {(grokData?.meetings?.length ?? 0) > 0 && (
+                  <section className="mossline-inspector-section">
+                    <h3>Meetings</h3>
+                    <ul className="mossline-activity-list">
+                      {grokData?.meetings?.map((m, idx) => (
+                        <li
+                          key={`meet-${itemTitle(m, String(idx))}`}
+                          className="mossline-activity-card"
+                        >
+                          <strong>{itemTitle(m, "Meeting")}</strong>
+                          {itemDetail(m) && <span>{itemDetail(m)}</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
+                {(grokData?.subagents?.length ?? 0) > 0 && (
+                  <section className="mossline-inspector-section">
+                    <h3>Subagents</h3>
+                    <ul className="mossline-activity-list">
+                      {grokData?.subagents?.map((s, idx) => (
+                        <li
+                          key={`sub-${itemTitle(s, String(idx))}`}
+                          className="mossline-activity-card"
+                        >
+                          <strong>{itemTitle(s, "Subagent")}</strong>
+                          {itemDetail(s) && <span>{itemDetail(s)}</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
+                {totalActivityCount === 0 && (
+                  <div className="mossline-inspector-card mossline-inspector-muted">
+                    {loading
+                      ? "Loading tasks, memories, and meetings…"
+                      : "No active tasks, memories, or subagents yet."}
+                  </div>
+                )}
+              </>
+            )}
+
+            {!dot && !grok && (
+              <section className="mossline-inspector-section">
+                <h3>Recent Activity</h3>
+                {foChat && fo?.chats && fo.chats.filter((c) => c.pinned).length > 0 ? (
+                  <ul className="mossline-activity-list">
+                    {fo.chats
+                      .filter((c) => c.pinned)
+                      .map((chat) => (
+                        <li key={chat.id} className="mossline-activity-card">
+                          <strong>{chat.name}</strong>
+                          <span>
+                            Pinned Fo chat{chat.accountName ? ` · ${chat.accountName}` : ""}
+                          </span>
+                        </li>
+                      ))}
+                  </ul>
+                ) : threadActivity.length > 0 ? (
+                  <ul className="mossline-activity-list">
+                    {threadActivity.map((item) => (
+                      <li key={item.id} className="mossline-activity-card">
+                        <strong>{item.title}</strong>
+                        <span>{item.status}</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div className="mossline-inspector-card mossline-inspector-muted">
+                    No recent activity events yet.
+                  </div>
+                )}
+              </section>
+            )}
           </>
         ) : (
           <section className="mossline-inspector-section">

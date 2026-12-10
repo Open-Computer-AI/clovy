@@ -15,6 +15,7 @@ import {
   voiceLevels,
 } from "./grokVoice";
 import { type AgentId, isGrok } from "./model";
+import { inboxRequest } from "./useInbox";
 
 const BAR = 3;
 const GAP = 3;
@@ -169,6 +170,11 @@ export function CallPanel({
     const next = { ...prefs, ...patch };
     setPrefs(next);
     saveVoicePrefs(effectiveId, next);
+    if (grok && patch.voice) {
+      void inboxRequest("/api/grok/voice/set", { agent: effectiveId, voice: patch.voice }).catch(
+        () => {},
+      );
+    }
   };
 
   const connected = voice.status === "listening" || voice.status === "speaking";

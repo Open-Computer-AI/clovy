@@ -540,6 +540,95 @@ class DotChatGPT:
         except (Upstream, Failure):
             return {'status': 'unknown'}
 
+    def inspector(self, room_mxid):
+        """Collect Dot's full profile, activity log, environment status, and pause/device state."""
+        deadline = self.clock() + 12
+        session = self.session(room_mxid, deadline)
+        profile = session.profile
+        dot_id = quote(profile.get('id') or '', safe='')
+        if not dot_id:
+            return {'computerStatus': 'unknown', 'activityItems': [], 'paused': False, 'devices': [], 'profile': {}}
+        env_status = 'unknown'
+        try:
+            env = self.do(session, 'GET', f'/tbo/{dot_id}/environment/status', deadline=deadline)
+            if isinstance(env, dict) and isinstance(env.get('status'), str):
+                env_status = env['status']
+        except (Upstream, Failure):
+            pass
+
+        tbo = {}
+        try:
+            raw_tbo = self.do(session, 'GET', f'/tbo/{dot_id}', deadline=deadline)
+            if isinstance(raw_tbo, dict):
+                tbo = raw_tbo
+        except (Upstream, Failure):
+            pass
+
+        activity_items = []
+        for path in (f'/tbo/{dot_id}/activity', f'/tbo/{dot_id}/tasks'):
+            try:
+                raw_act = self.do(session, 'GET', path, deadline=deadline)
+                rows = None
+                if isinstance(raw_act, list):
+                    rows = raw_act
+                elif isinstance(raw_act, dict):
+                    for key in ('items', 'activities', 'tasks', 'runs', 'events'):
+                        if isinstance(raw_act.get(key), list):
+                            rows = raw_act[key]
+                            break
+                if rows:
+                    for item in rows[:25]:
+                        if isinstance(item, dict):
+                            activity_items.append({
+                                'id': str(item.get('id') or item.get('task_id') or len(activity_items)),
+                                'title': str(item.get('title') or item.get('name') or item.get('summary') or 'Task'),
+                                'status': str(item.get('status') or item.get('state') or 'Completed'),
+                                'detail': str(item.get('detail') or item.get('description') or item.get('subtitle') or ''),
+                                'at': item.get('updated_at') or item.get('created_at') or '',
+                            })
+                    break
+            except (Upstream, Failure):
+                continue
+
+        devices = []
+        raw_devices = tbo.get('devices') if isinstance(tbo.get('devices'), list) else []
+        for dev in raw_devices[:10]:
+            if isinstance(dev, dict):
+                devices.append({
+                    'id': str(dev.get('id') or len(devices)),
+                    'name': str(dev.get('name') or dev.get('hostname') or 'Device'),
+                    'status': str(dev.get('status') or ('Connected' if dev.get('connected') else 'No access')),
+                })
+
+        return {
+            'computerStatus': env_status,
+            'paused': bool(tbo.get('paused') or tbo.get('is_paused')),
+            'activityItems': activity_items,
+            'devices': devices,
+            'profile': {
+                'name': tbo.get('name') or profile.get('name') or 'Dot',
+                'instructions': tbo.get('instructions') or tbo.get('system_prompt') or '',
+            },
+        }
+
+    def set_paused(self, room_mxid, paused):
+        """Pause or resume Dot via ChatGPT's /tbo/{id} endpoint."""
+        deadline = self.clock() + 10
+        session = self.session(room_mxid, deadline)
+        dot_id = quote(session.profile.get('id') or '', safe='')
+        if not dot_id:
+            raise Failure('Dot profile ID unavailable')
+        action = 'pause' if paused else 'resume'
+        try:
+            self.do(session, 'POST', f'/tbo/{dot_id}/{action}', {}, deadline=deadline)
+            return {'paused': bool(paused)}
+        except (Upstream, Failure):
+            try:
+                self.do(session, 'PATCH', f'/tbo/{dot_id}', {'is_paused': bool(paused)}, deadline=deadline)
+                return {'paused': bool(paused)}
+            except (Upstream, Failure) as error:
+                raise Failure('Could not update Dot pause state') from error
+
     # Voice calls: POST /v3/clovy/voice/{room}/{start|attach|stop}.
 
     def voice(self, room_mxid, action, payload):

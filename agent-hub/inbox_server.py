@@ -345,7 +345,7 @@ class Inbox:
             self.status_cache = None
         self.hub.events.publish('status')
 
-    def start_grok_voice(self, route):
+    def start_grok_voice(self, route, *, voice=None, language=None):
         if not self.nuncio:
             raise InboxError('Set up the signed-in Nuncio CLI first.')
         # One call per Clovy session, and the newest start wins: a call whose
@@ -355,7 +355,12 @@ class Inbox:
             self.grok_voice_attempt += 1
             attempt = self.grok_voice_attempt
             self.grok_voice = None
-        prepared = self.nuncio.voice_session(route)
+        kwargs = {}
+        if voice:
+            kwargs['voice'] = voice
+        if language:
+            kwargs['language'] = language
+        prepared = self.nuncio.voice_session(route, **kwargs)
         credential = prepared['credential']
         session = prepared['session']
         agent = prepared['agentId']
@@ -1172,23 +1177,39 @@ class Handler(BaseHTTPRequestHandler):
                     raise InboxError('Unknown Grok bot.', 400)
                 self.json(nuncio.interrupt(agent))
                 return
-            dot_inspector = re.fullmatch(r'/api/(dot(?:-[a-f0-9]{24})?)/(inspector|computer/wake)', url.path)
+            if nuncio and self.command == 'POST' and url.path == '/api/grok/voice/set':
+                body = self.read_body()
+                agent = body.get('agent', 'grok')
+                voice = body.get('voice', '')
+                if not isinstance(voice, str) or not voice or (agent != 'grok' and not GROK_ROUTE.fullmatch(agent)):
+                    raise InboxError('Choose a valid Grok voice.', 400)
+                self.json(nuncio.set_voice(agent, voice))
+                return
+            dot_inspector = re.fullmatch(r'/api/(dot(?:-[a-f0-9]{24})?)/(inspector|computer/wake|pause)', url.path)
             if dot_inspector and self.inbox.dot:
                 dot_route, kind = dot_inspector[1], dot_inspector[2]
                 conv = self.inbox.dot.conversation(dot_route)
                 if self.command == 'GET' and kind == 'inspector':
-                    env = conv.environment_status(wake=False)
-                    profile = {}
-                    try:
-                        profile = conv.profile()
-                    except DotError:
-                        profile = {}
-                    self.json({'computerStatus': env.get('status', 'unknown'), 'profile': profile})
+                    self.json(conv.inspector())
                     return
                 if self.command == 'POST' and kind == 'computer/wake':
                     self.read_body()
                     self.json(conv.environment_status(wake=True))
                     return
+                if self.command == 'POST' and kind == 'pause':
+                    body = self.read_body()
+                    self.json(conv.set_paused(bool(body.get('paused'))))
+                    return
+            if self.inbox.fo and self.command == 'GET' and url.path == '/api/fo/inspector':
+                fo_state, _ = self.inbox.fo.state()
+                chats = fo_state.get('chats') or []
+                self.json({
+                    'route': fo_state.get('route', 'imessage'),
+                    'accounts': fo_state.get('accounts') or [],
+                    'pinnedChats': [c for c in chats if c.get('pinned')],
+                    'totalChats': len(chats),
+                })
+                return
             fo = self.inbox.fo
             if fo and self.command == 'POST' and url.path == '/api/fo/route':
                 fo.choose(self.read_body().get('route'))
@@ -1342,9 +1363,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.command == 'POST' and url.path == '/api/grok/voice/session' and self.inbox.nuncio:
                 body = self.read_body()
-                if set(body) != {'agent'} or not isinstance(body.get('agent'), str):
+                if (not set(body).issubset({'agent', 'voice', 'language'})
+                        or not isinstance(body.get('agent'), str)):
                     raise InboxError('Choose one Grok Bot for voice.', 400)
-                self.json(self.inbox.start_grok_voice(body['agent']))
+                voice = body.get('voice') if isinstance(body.get('voice'), str) else None
+                lang = body.get('language') if isinstance(body.get('language'), str) else None
+                kwargs = {}
+                if voice:
+                    kwargs['voice'] = voice
+                if lang:
+                    kwargs['language'] = lang
+                self.json(self.inbox.start_grok_voice(body['agent'], **kwargs))
                 return
             if self.command == 'POST' and url.path == '/api/grok/voice/tool' and self.inbox.nuncio:
                 body = self.read_body()
