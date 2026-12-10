@@ -14,7 +14,10 @@ export function voiceSessionPayload(session) {
   // Grok's own client has the bot open the call if the caller stays quiet
   // for userFirstGraceMs, steered by greeting.direction.
   const greeting = session.greeting?.direction;
-  const grace = Number(session.userFirstGraceMs);
+  const rawGrace = session.userFirstGraceMs;
+  const grace = (typeof rawGrace === "number" || (typeof rawGrace === "string" && rawGrace.trim() !== ""))
+    ? Number(rawGrace)
+    : Number.NaN;
   return {
     instructions: session.instructions,
     tools,
@@ -34,7 +37,10 @@ export function voiceCredentialPayload(credential) {
       || url.username || url.password || url.hash) {
     throw new TypeError("Grok returned an unsupported voice endpoint.");
   }
-  const expiresAtUnixSeconds = Number(credential.expiresAtUnixSeconds);
+  const rawExpires = credential.expiresAtUnixSeconds;
+  const expiresAtUnixSeconds = (typeof rawExpires === "number" || (typeof rawExpires === "string" && rawExpires.trim() !== ""))
+    ? Number(rawExpires)
+    : Number.NaN;
   if (!Number.isFinite(expiresAtUnixSeconds)) {
     throw new TypeError("The Grok voice credential had no expiry.");
   }

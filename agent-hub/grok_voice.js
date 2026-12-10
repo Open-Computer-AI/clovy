@@ -15,9 +15,12 @@
     window.dispatchEvent(new CustomEvent('grokvoicechange', {detail: {status, agentId, error}}));
   }
 
-  async function post(path, body) {
+  async function post(path, body, { keepalive = false } = {}) {
     const response = await fetch(path, {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+      ...(keepalive ? { keepalive: true } : {}),
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'Grok voice could not complete the request.');
@@ -53,7 +56,12 @@
     const startAt = Math.max(record.audio.currentTime + 0.025, record.playbackAt);
     record.playbackAt = startAt + buffer.duration;
     record.sources.add(source);
-    source.onended = () => record.sources.delete(source);
+    source.onended = () => {
+      record.sources.delete(source);
+      if (!record.closed && !record.responseActive && !record.sources.size && !record.endAfterResponse) {
+        publish('listening', record.agentId);
+      }
+    };
     source.start(startAt);
     publish('speaking', record.agentId);
   }
@@ -137,28 +145,33 @@
   }
 
   async function openAudio(record) {
-    if (record.capture) return;
-    if (record.audio.sampleRate !== 24000) throw new Error('This browser could not open 24 kHz audio.');
-    await record.audio.audioWorklet.addModule('/grok_voice_worklet.js');
-    if (record.closed) return;
-    const input = record.audio.createMediaStreamSource(record.stream);
-    const capture = new AudioWorkletNode(record.audio, 'grok-voice-capture', {
-      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
-    });
-    const muted = record.audio.createGain();
-    muted.gain.value = 0;
-    capture.port.onmessage = ({data}) => {
-      if (!record.closed && record.socket.readyState === WebSocket.OPEN) {
-        send(record, {type: 'input_audio_buffer.append', audio: bytesToBase64(data)});
-      }
-    };
-    input.connect(capture);
-    capture.connect(muted);
-    muted.connect(record.audio.destination);
-    record.capture = capture;
-    record.input = input;
-    record.muted = muted;
-    await record.audio.resume();
+    if (record.capture || record.audioOpening) return;
+    record.audioOpening = true;
+    try {
+      if (record.audio.sampleRate !== 24000) throw new Error('This browser could not open 24 kHz audio.');
+      await record.audio.audioWorklet.addModule('/grok_voice_worklet.js');
+      if (record.closed) return;
+      const input = record.audio.createMediaStreamSource(record.stream);
+      const capture = new AudioWorkletNode(record.audio, 'grok-voice-capture', {
+        numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+      });
+      const muted = record.audio.createGain();
+      muted.gain.value = 0;
+      capture.port.onmessage = ({data}) => {
+        if (!record.closed && record.socket.readyState === WebSocket.OPEN) {
+          send(record, {type: 'input_audio_buffer.append', audio: bytesToBase64(data)});
+        }
+      };
+      input.connect(capture);
+      capture.connect(muted);
+      muted.connect(record.audio.destination);
+      record.capture = capture;
+      record.input = input;
+      record.muted = muted;
+      await record.audio.resume();
+    } finally {
+      record.audioOpening = false;
+    }
   }
 
   function bytesToBase64(buffer) {
@@ -196,14 +209,14 @@
         record.responseActive = false;
         if (record.responseWanted) requestResponse(record);
         else if (record.endAfterResponse) finishAfterPlayback(record);
-        else if (!record.closed) publish('listening', record.agentId);
+        else if (!record.closed && !record.sources.size) publish('listening', record.agentId);
         break;
       case 'error':
         throw new Error('Grok voice returned an error. Check the connection and try again.');
     }
   }
 
-  async function closeRecord(record, notifyServer = true) {
+  async function closeRecord(record, notifyServer = true, { keepalive = false } = {}) {
     if (!record || record.closed) return;
     record.closed = true;
     clearPlayback(record);
@@ -214,7 +227,7 @@
     if (record.socket && record.socket.readyState < WebSocket.CLOSING) record.socket.close();
     await record.audio?.close().catch(() => {});
     if (notifyServer && record.callId) {
-      try { await post('/api/grok/voice/end', {callId: record.callId}); } catch {}
+      try { await post('/api/grok/voice/end', {callId: record.callId}, { keepalive }); } catch {}
     }
   }
 
@@ -257,38 +270,52 @@
       if (record.credential.model) url.searchParams.set('model', record.credential.model);
       const configured = new Promise((resolve, reject) => {
         let configuredSession = false;
-        const timeout = setTimeout(() => reject(new Error('Grok voice did not finish connecting.')), 15000);
+        let settled = false;
+        let queue = Promise.resolve();
+        const settleResolve = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeout);
+          resolve();
+        };
+        const settleReject = (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeout);
+          reject(err);
+        };
+        const timeout = setTimeout(() => settleReject(new Error('Grok voice did not finish connecting.')), 15000);
         record.socket = new WebSocket(url.toString(), [`xai-client-secret.${record.credential.clientSecret}`]);
         record.socket.addEventListener('open', () => {
           configure(record);
           record.credential.clientSecret = '';
         }, {once: true});
-        record.socket.addEventListener('message', async ({data}) => {
-          try {
+        record.socket.addEventListener('message', ({data}) => {
+          queue = queue.then(async () => {
+            if (record.closed) return;
             const event = JSON.parse(data);
             await handleEvent(record, event);
             if (event.type === 'session.updated') {
               configuredSession = true;
-              clearTimeout(timeout);
-              resolve();
+              settleResolve();
             }
-          } catch {
-            clearTimeout(timeout);
+          }).catch(() => {
             if (configuredSession) {
               if (active === record) active = null;
               void closeRecord(record);
               publish('error', agentId, 'Grok voice could not continue. Start a new call to reconnect.');
             } else {
-              reject(new Error('Grok voice could not configure its audio session.'));
+              settleReject(new Error('Grok voice could not configure its audio session.'));
             }
-          }
+          });
         });
         record.socket.addEventListener('error', () => {
-          clearTimeout(timeout);
-          reject(new Error('Grok voice could not connect. Check Nuncio sign-in and try again.'));
+          settleReject(new Error('Grok voice could not connect. Check Nuncio sign-in and try again.'));
         }, {once: true});
         record.socket.addEventListener('close', () => {
-          clearTimeout(timeout);
+          if (!configuredSession) {
+            settleReject(new Error('Grok voice disconnected before connecting.'));
+          }
           if (!record.closed && token === generation) {
             void stop();
             publish('error', agentId, 'Grok voice disconnected. Start a new call to reconnect.');
@@ -309,11 +336,11 @@
     }
   }
 
-  async function stop() {
+  async function stop({ keepalive = false } = {}) {
     generation++;
     const record = active;
     active = null;
-    if (record) await closeRecord(record);
+    if (record) await closeRecord(record, true, { keepalive });
     if (status !== 'error') publish('idle', null);
   }
 
@@ -337,5 +364,5 @@
     },
     get starting() { return starting; },
   };
-  window.addEventListener('pagehide', () => { void stop(); });
+  window.addEventListener('pagehide', () => { void stop({ keepalive: true }); });
 })();

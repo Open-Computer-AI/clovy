@@ -4,10 +4,10 @@ import { IconEmail1 } from "central-icons/IconEmail1";
 import { IconImessage } from "central-icons/IconImessage";
 import { IconMagnifyingGlass } from "central-icons/IconMagnifyingGlass";
 import { IconPin } from "central-icons/IconPin";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Spinner } from "../components/ui/Spinner";
 import { foHistoryDate, foHistoryGroups, foKindLabels } from "./foHistoryDates";
-import type { FoChat, FoChatId, FoChatKind } from "./model";
+import type { AgentId, FoChat, FoChatId, FoChatKind } from "./model";
 import { inboxRequest } from "./useInbox";
 
 const kindIcons: Record<FoChatKind, typeof IconBubble2> = {
@@ -21,26 +21,41 @@ const kindIcons: Record<FoChatKind, typeof IconBubble2> = {
 export function FoHistory({
   open,
   changed,
+  aliases,
 }: {
-  open: (id: FoChatId) => void;
+  open: (chat: FoChat) => void;
   /** A pin changed: the sidebar should look again. */
   changed: () => void;
+  aliases?: Partial<Record<AgentId, string>>;
 }) {
   const [chats, setChats] = useState<FoChat[] | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState<FoChatId | null>(null);
+  const loadCtrl = useRef<AbortController>();
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = false) => {
+    loadCtrl.current?.abort();
+    const ctrl = new AbortController();
+    loadCtrl.current = ctrl;
     setError("");
+    if (force) setRefreshing(true);
     try {
-      setChats((await inboxRequest<{ chats: FoChat[] }>("/api/fo/history")).chats);
+      const path = force ? "/api/fo/history?refresh=1" : "/api/fo/history";
+      const result = await inboxRequest<{ chats: FoChat[] }>(path, undefined, ctrl.signal);
+      if (!ctrl.signal.aborted) setChats(result.chats);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not load your Fo chats.");
+      if (!ctrl.signal.aborted) {
+        setError(reason instanceof Error ? reason.message : "Could not load your Fo chats.");
+      }
+    } finally {
+      if (!ctrl.signal.aborted) setRefreshing(false);
     }
   }, []);
   useEffect(() => {
-    void load();
+    void load(false);
+    return () => loadCtrl.current?.abort();
   }, [load]);
 
   async function pin(chat: FoChat) {
@@ -61,13 +76,19 @@ export function FoHistory({
     }
   }
 
+  const labelOf = useCallback((chat: FoChat) => aliases?.[chat.id]?.trim() || chat.name, [aliases]);
   const needle = query.trim().toLowerCase();
   const groups = useMemo(
     () =>
       foHistoryGroups(
-        (chats ?? []).filter((chat) => !needle || chat.name.toLowerCase().includes(needle)),
+        (chats ?? []).filter(
+          (chat) =>
+            !needle ||
+            labelOf(chat).toLowerCase().includes(needle) ||
+            chat.name.toLowerCase().includes(needle),
+        ),
       ),
-    [chats, needle],
+    [chats, needle, labelOf],
   );
 
   return (
@@ -76,6 +97,14 @@ export function FoHistory({
         <div className="folders-heading">
           <h1>Chat history</h1>
         </div>
+        <button
+          type="button"
+          className="mossline-subtle"
+          disabled={refreshing}
+          onClick={() => void load(true)}
+        >
+          {refreshing ? "Refreshing…" : "Refresh"}
+        </button>
       </header>
       <div className="folders-controls">
         <label className="folders-search">
@@ -95,7 +124,7 @@ export function FoHistory({
             {error}
           </p>
           {chats === null && (
-            <button type="button" className="primary-action" onClick={() => void load()}>
+            <button type="button" className="primary-action" onClick={() => void load(false)}>
               Try again
             </button>
           )}
@@ -115,21 +144,22 @@ export function FoHistory({
               <ul className="folder-notes all-notes-list">
                 {group.chats.map((chat) => {
                   const kind = chat.kind ?? "chat";
-                  const Icon = kindIcons[kind];
+                  const Icon = kindIcons[kind] ?? IconBubble2;
+                  const title = labelOf(chat);
                   return (
                     <li key={chat.id}>
                       <div className="folder-note-row all-notes-row" data-has-actions="true">
                         <button
                           type="button"
                           className="folder-note-main"
-                          onClick={() => open(chat.id)}
+                          onClick={() => open(chat)}
                         >
                           <span className="folder-note-icon" aria-hidden>
                             <Icon size={15} />
                           </span>
                           <span className="folder-note-body">
                             <span className="folder-note-title">
-                              {chat.name}
+                              {title}
                               {chat.pinned && (
                                 <IconPin
                                   size={12}
@@ -138,7 +168,10 @@ export function FoHistory({
                                 />
                               )}
                             </span>
-                            <span className="folder-note-subtitle">{foKindLabels[kind]}</span>
+                            <span className="folder-note-subtitle">
+                              {foKindLabels[kind] ?? "Chat"}
+                              {chat.accountName ? ` · ${chat.accountName}` : ""}
+                            </span>
                           </span>
                         </button>
                         <span className="folder-note-time">{foHistoryDate(chat.at)}</span>
@@ -146,7 +179,7 @@ export function FoHistory({
                           <button
                             type="button"
                             className="folder-note-menu"
-                            aria-label={`${chat.pinned ? "Unpin" : "Pin"} ${chat.name}`}
+                            aria-label={`${chat.pinned ? "Unpin" : "Pin"} ${title}`}
                             aria-pressed={chat.pinned}
                             disabled={busy === chat.id}
                             onClick={() => void pin(chat)}

@@ -658,9 +658,13 @@ class MacMessagesTests(unittest.TestCase):
         sample = 'A fresh reply 🌿' * 24
         encoded = sample.encode()
         header = b'\x04\x0bstreamtyped\x81\x84\x08NSString\x01+'
-        self.assertEqual(attributed_text(header + b'\x82' + len(encoded).to_bytes(2, 'little') + encoded),
+        # Real macOS NSArchiver streamtyped uses 0x81 + uint16 LE for 128..65535 bytes, 0x82 + uint32 LE above.
+        self.assertEqual(attributed_text(header + b'\x81' + len(encoded).to_bytes(2, 'little') + encoded),
                          sample)
-        self.assertEqual(attributed_text(header + b'\x82\x01'), '')
+        self.assertEqual(attributed_text(header + b'\x82' + len(encoded).to_bytes(4, 'little') + encoded),
+                         sample)
+        self.assertEqual(attributed_text(header + b'\x81\x01'), '')
+        self.assertEqual(attributed_text(header + b'\x82\x01\x00'), '')
 
 
 class NewConnectorTests(unittest.TestCase):
@@ -907,7 +911,8 @@ class NewConnectorTests(unittest.TestCase):
         )
         url = inbox.open_grok_computer()
         parsed = urlsplit(url)
-        self.assertEqual(parsed.netloc, '')
+        self.assertEqual(parsed.scheme, 'http')
+        self.assertEqual(parsed.netloc, 'localhost:4391')
         self.assertTrue(parsed.path.startswith('/grok-viewer/'))
         self.assertFalse(parsed.query)
         self.assertNotIn('test-only', url)

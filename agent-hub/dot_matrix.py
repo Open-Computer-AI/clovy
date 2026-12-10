@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import tempfile
 import threading
 import time
 from urllib.error import HTTPError
@@ -89,7 +90,8 @@ TASK_STATUSES = frozenset({
     'Loading task details…', 'Starting…', 'Working…', 'Waiting for input', 'Completed', 'Failed',
     'Interrupted', 'Task details temporarily unavailable', 'Status unavailable',
 })
-MEDIA = re.compile(r'mxc://([A-Za-z0-9.:-]+)/([A-Za-z0-9_-]+)')
+MEDIA = re.compile(r'mxc://([A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?)/([A-Za-z0-9_-]+)')
+MAX_LOG_BYTES = 5 * 1024 * 1024
 FILES = SUPPORT / 'dot' / 'files'
 FILE_LIMIT = 50 << 20
 # Version 2 pages keep older questions and confirmations; earlier ones are read again.
@@ -129,14 +131,27 @@ def download(url, *, token, limit):
     return data
 
 
+def _close_http_error(error):
+    if isinstance(error, HTTPError):
+        error.close()
+
+
 def write_private(path, data, *, compact=False):
-    temporary = path.with_suffix('.new')
-    with open(temporary, 'w', opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
-        if compact:
-            json.dump(data, out, separators=(',', ':'), ensure_ascii=False)
-        else:
-            json.dump(data, out, indent=2)
-    temporary.replace(path)
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent)
+    temporary = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            if compact:
+                json.dump(data, out, separators=(',', ':'), ensure_ascii=False)
+            else:
+                json.dump(data, out, indent=2)
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def fresh_sync(homeserver):
@@ -270,7 +285,8 @@ class DotConversation:
                 return {}
             try:
                 events = self.matrix('/rooms/' + quote(self.room, safe='') + '/state')
-            except (OSError, ValueError):
+            except (OSError, ValueError) as error:
+                _close_http_error(error)
                 return {}
             channel = self.bridge_channel(events)
             name = channel.get('displayname')
@@ -650,6 +666,10 @@ class DotConversation:
             return True
         with self.lock:
             media = self.profile_media
+        if media is None:
+            self.profile()
+            with self.lock:
+                media = self.profile_media
         picture = self.avatar(media[0]) if media else None
         if not picture or picture[0] != 'image/png':
             return False
@@ -774,7 +794,8 @@ class DotConversation:
         content = source.get('content') or {}
         media = MEDIA.fullmatch(content.get('url') or '') if isinstance(content.get('url'), str) else None
         name = content.get('filename') or content.get('body')
-        if source.get('type') != 'm.room.message' or not media or not isinstance(name, str) or not name.strip():
+        if (source.get('type') != 'm.room.message' or not media or media[1] in {'.', '..'}
+                or '..' in media[1] or not isinstance(name, str) or not name.strip()):
             raise DotError('Clovy cannot open this file. Open it in ChatGPT.')
         size = (content.get('info') or {}).get('size')
         if isinstance(size, int) and size > FILE_LIMIT:
@@ -783,9 +804,15 @@ class DotConversation:
         try:
             data = download(MATRIX + '/_matrix/client/v1/media/download' + path, token=token, limit=FILE_LIMIT)
         except HTTPError as error:
-            if error.code not in (404, 405):
+            code = error.code
+            error.close()
+            if code not in (404, 405):
                 raise DotError('The local Matrix server did not send the file. Try again.') from error
-            data = download(MATRIX + '/_matrix/media/v3/download' + path, token=token, limit=FILE_LIMIT)
+            try:
+                data = download(MATRIX + '/_matrix/media/v3/download' + path, token=token, limit=FILE_LIMIT)
+            except (HTTPError, OSError) as fallback_error:
+                _close_http_error(fallback_error)
+                raise DotError('The local Matrix server did not send the file. Try again.') from fallback_error
         except OSError as error:
             raise DotError('The local Matrix server did not send the file. Try again.') from error
         return open_private_file(FILES, f'{self.route}/{entry_id}', name.strip(), data, opener=opener)
@@ -805,7 +832,9 @@ class DotConversation:
                 if not isinstance(mxc, str) or not mxc.startswith('mxc://'):
                     raise ValueError('Invalid Matrix media URI')
             except HTTPError as error:
-                if error.code == 413:
+                code = error.code
+                error.close()
+                if code == 413:
                     raise DotError('The Matrix server rejected this file size. Try a smaller file.') from error
                 raise DotError('Could not upload the attachment to the local Matrix server.') from error
             except (OSError, KeyError, ValueError) as error:
@@ -883,6 +912,7 @@ class DotMatrix(DotConversation):
         super().__init__(data)
         self.runtime = Path(runtime) if runtime is not None else _runtime_dir()
         self.processes = []
+        self.proc_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.failure = ''
         self.login = None
@@ -914,14 +944,16 @@ class DotMatrix(DotConversation):
         try:
             with self.accounts_lock:
                 return self.refresh_accounts()
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError) as error:
+            _close_http_error(error)
             return {'dot': (self, ('Service unavailable', 'The local Dots bridge did not respond.', False))}
 
     def refresh_accounts(self):
         logins = self.provision('/whoami')['logins']
         try:
-            primary = json.loads(self.primary_path.read_text())['id']
-        except FileNotFoundError:
+            saved_primary = json.loads(self.primary_path.read_text())
+            primary = saved_primary['id'] if isinstance(saved_primary, dict) and isinstance(saved_primary.get('id'), str) else None
+        except (OSError, ValueError, KeyError, TypeError):
             primary = None
         if not primary and logins:
             primary = logins[0]['id']
@@ -974,22 +1006,28 @@ class DotMatrix(DotConversation):
         with self.login_lock, self.accounts_lock:
             try:
                 logins = self.provision('/whoami')['logins']
-                primary = json.loads(self.primary_path.read_text())['id'] if self.primary_path.exists() else None
             except (OSError, ValueError, KeyError) as error:
+                _close_http_error(error)
                 raise DotError('The local Dots bridge did not respond.') from error
+            try:
+                saved_primary = json.loads(self.primary_path.read_text()) if self.primary_path.exists() else {}
+                primary = saved_primary.get('id') if isinstance(saved_primary, dict) else None
+            except (OSError, ValueError, TypeError):
+                primary = None
             account = next((login['id'] for login in logins if route_of(login['id'], primary) == route), None)
             if account is None:
                 raise DotError('That ChatGPT account is not signed in here.')
             try:
                 self.provision('/logout/' + quote(account, safe=''), body={}, method='POST', timeout=30)
             except (OSError, ValueError) as error:
+                _close_http_error(error)
                 raise DotError('The Dots bridge could not sign out of that account.') from error
             target = self.accounts.pop(route, None) if route != 'dot' else self
             if target is not None:
                 target.select_account(None)
             self.login_routes.discard(route)
             self.attention.pop(account, None)
-            self.on_removed(account)
+        self.on_removed(account)
         return {'removed': True}
 
     def account_numbers(self, routes):
@@ -1042,6 +1080,7 @@ class DotMatrix(DotConversation):
             result = self.matrix('/sync?' + urlencode(params), timeout=20)
             updates = {'cursor': result['next_batch'], 'changed': [], 'typing': {}}
         except (OSError, ValueError, KeyError) as error:
+            _close_http_error(error)
             raise DotError('Dot live sync paused. Clovy will try again.') from error
         joined = result.get('rooms', {}).get('join', {})
         for room, (route, target, account, member) in watched.items():
@@ -1130,8 +1169,15 @@ class DotMatrix(DotConversation):
         self.wait_for(MATRIX + '/_matrix/client/versions')
         token = credentials.get('token')
         if token:
-            request(MATRIX + '/_matrix/client/v3/account/whoami', token=token)
-        else:
+            try:
+                request(MATRIX + '/_matrix/client/v3/account/whoami', token=token)
+            except HTTPError as error:
+                code = error.code
+                error.close()
+                if code != 401:
+                    raise
+                token = None
+        if not token:
             token = self.register_owner(credentials)
             write_private(owner, {**credentials, 'token': token})
         self.launch([binary, '-c', config, '-n'], 'bridge')
@@ -1141,20 +1187,30 @@ class DotMatrix(DotConversation):
         self.token = token
 
     def launch(self, argv, label):
-        if self.stop_event.is_set():
-            raise DotError('The local Dot service stopped.')
-        with (self.data / f'{label}.log').open('a') as log:
-            self.processes.append(subprocess.Popen(argv, cwd=self.data, stdout=log, stderr=log))
+        with self.proc_lock:
+            if self.stop_event.is_set():
+                raise DotError('The local Dot service stopped.')
+            log_path = self.data / f'{label}.log'
+            try:
+                if log_path.exists() and log_path.stat().st_size > MAX_LOG_BYTES:
+                    log_path.write_text('')
+            except OSError:
+                pass
+            with log_path.open('a') as log:
+                self.processes.append(subprocess.Popen(argv, cwd=self.data, stdout=log, stderr=log))
 
     def wait_for(self, url, token=None):
         deadline = time.monotonic() + 25
         while not self.stop_event.is_set() and time.monotonic() < deadline:
-            if any(process.poll() is not None for process in self.processes):
+            with self.proc_lock:
+                exited = any(process.poll() is not None for process in self.processes)
+            if exited:
                 break
             try:
                 request(url, token=token, timeout=1)
                 return
-            except OSError:
+            except OSError as error:
+                _close_http_error(error)
                 self.stop_event.wait(0.25)
         raise DotError('The local Dot service did not become ready. Check its startup logs.')
 
@@ -1170,7 +1226,9 @@ class DotMatrix(DotConversation):
             return request(registration, body={'nonce': nonce, 'username': username, 'password': password,
                                                'admin': False, 'mac': signature})['access_token']
         except HTTPError as error:
-            if error.code != 400:
+            code = error.code
+            error.close()
+            if code != 400:
                 raise
             return request(MATRIX + '/_matrix/client/v3/login', body={
                 'type': 'm.login.password', 'identifier': {'type': 'm.id.user', 'user': username},
@@ -1178,16 +1236,25 @@ class DotMatrix(DotConversation):
             })['access_token']
 
     def stop(self):
-        self.stop_event.set()
-        for process in reversed(self.processes):
+        with self.proc_lock:
+            self.stop_event.set()
+            processes = list(self.processes)
+            self.processes.clear()
+        for process in reversed(processes):
             if process.poll() is None:
-                process.terminate()
-        for process in reversed(self.processes):
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+        for process in reversed(processes):
             try:
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+                try:
+                    process.kill()
+                    process.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
 
     def begin_login(self):
         if not self.token:
@@ -1199,8 +1266,9 @@ class DotMatrix(DotConversation):
     def window_open(self):
         """Whether Clovy's ChatGPT window has a sign-in open. One left open longer
         than WINDOW_HOLD is taken as abandoned, so it cannot block re-linking forever."""
-        started = self.login_started
-        return bool(self.login) and started is not None and self.clock() - started < WINDOW_HOLD
+        with self.login_lock:
+            started = self.login_started
+            return bool(self.login) and started is not None and self.clock() - started < WINDOW_HOLD
 
     def end_window(self):
         """Clovy's ChatGPT window closed. A sign-in it left open is dropped."""
@@ -1220,7 +1288,7 @@ class DotMatrix(DotConversation):
         if not account:
             raise DotError('ChatGPT did not return a renewable sign-in.')
         with self.login_lock:
-            if self.window_open():
+            if self.login and self.login_started is not None and self.clock() - self.login_started < WINDOW_HOLD:
                 raise DotError('Finish or close the ChatGPT sign-in window first.')
             if still_wanted is not None and not still_wanted():
                 raise DotError('That ChatGPT account was removed from Clovy.')
@@ -1231,6 +1299,7 @@ class DotMatrix(DotConversation):
                     raise DotError('The Dots bridge returned an unexpected sign-in step.')
                 login = step['login_id']
             except (OSError, KeyError, ValueError, TypeError) as error:
+                _close_http_error(error)
                 raise DotError('Could not start ChatGPT sign-in.') from error
             self._complete(login, access, session)
         self.watch_for_invite()
@@ -1244,6 +1313,7 @@ class DotMatrix(DotConversation):
                 raise DotError('The Dots bridge returned an unexpected sign-in step.')
             self.login = step['login_id']
         except (OSError, KeyError, ValueError) as error:
+            _close_http_error(error)
             raise DotError('Could not start ChatGPT sign-in.') from error
 
     def finish_login(self, access, session):
@@ -1272,7 +1342,9 @@ class DotMatrix(DotConversation):
         try:
             result = self.provision(endpoint, body={'access_token': access, 'session_token': session}, timeout=55)
         except HTTPError as error:
-            raise DotError(login_problem(error)) from None
+            message = login_problem(error)
+            error.close()
+            raise DotError(message) from None
         except (OSError, ValueError, KeyError):
             raise DotError('The bridge could not link your Dot. Check the ChatGPT account and try again.') from None
         if not isinstance(result, dict) or result.get('type') != 'complete':
@@ -1291,7 +1363,8 @@ class DotMatrix(DotConversation):
         while not self.stop_event.is_set() and time.monotonic() < deadline:
             try:
                 found = self.accept_invites()
-            except (OSError, ValueError, KeyError):
+            except (OSError, ValueError, KeyError) as error:
+                _close_http_error(error)
                 found = []
             if found:
                 joined = True

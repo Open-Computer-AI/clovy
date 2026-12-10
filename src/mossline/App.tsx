@@ -9,6 +9,7 @@ import { IconChevronDownSmall } from "central-icons/IconChevronDownSmall";
 import { IconChevronLeftSmall } from "central-icons/IconChevronLeftSmall";
 import { IconCrossSmall } from "central-icons/IconCrossSmall";
 import { IconGlobe } from "central-icons/IconGlobe";
+import { IconMagnifyingGlass } from "central-icons/IconMagnifyingGlass";
 import { IconPencil } from "central-icons/IconPencil";
 import { IconPlusSmall } from "central-icons/IconPlusSmall";
 import { IconPin } from "central-icons/IconPin";
@@ -17,9 +18,12 @@ import { IconSettingsGear4 } from "central-icons/IconSettingsGear4";
 import { IconStudioDisplay } from "central-icons/IconStudioDisplay";
 import { IconTrashCan } from "central-icons/IconTrashCan";
 import {
+  type ClipboardEvent,
   type CSSProperties,
+  type DragEvent,
   Fragment,
   type FormEvent,
+  type MutableRefObject,
   type PointerEvent,
   useCallback,
   useEffect,
@@ -28,13 +32,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { handleTitlebarPointerDown, SidebarToggleGlyph } from "../app/app-helpers";
-import {
-  SIDEBAR_COLLAPSE_WIDTH,
-  SIDEBAR_DEFAULT_WIDTH,
-  SIDEBAR_MIN_WIDTH,
-  sidebarMaxWidth,
-} from "../app/app-shell";
 import { handleSidebarResizeStart } from "../app/sidebar-resize";
 import { AgentThinking } from "../components/agent/AgentThinking";
 import { AgentChatTurnRow } from "../components/agent/chat-turns/AgentChatTurnRow";
@@ -44,19 +41,38 @@ import {
   AgentComposerAttachFiles,
 } from "../components/agent/composer/AgentComposerAttachmentControls";
 import { ClovyWordmark } from "../components/brand/ClovyLogo";
-import { SidebarContextMenu } from "../components/sidebar/Sidebar";
-import { CommandPrompt, SidebarSearch } from "../components/sidebar/SidebarSearch";
+import {
+  CommandPrompt,
+  type CommandPromptGroup,
+  type CommandPromptItem,
+  SidebarSearch,
+} from "../components/sidebar/SidebarSearch";
+import {
+  handleTitlebarPointerDown,
+  SIDEBAR_COLLAPSE_WIDTH,
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  SidebarContextMenu,
+  SidebarToggleGlyph,
+  sidebarMaxWidth,
+} from "./shellChrome";
 import { HoverTip } from "../components/ui/HoverTip";
 import { Spinner } from "../components/ui/Spinner";
 import type { AgentChatTurn } from "../lib/agent-chat-runtime";
 import { clovyHomeDayKey, clovyHomeDayLabel } from "../lib/clovy-home";
-import { isMacLikePlatform, isPrimaryShortcut } from "../lib/platform";
+import { isMacLikePlatform, isPrimaryShortcut, primaryShortcutLabel } from "../lib/platform";
 import { useDismiss } from "../lib/use-dismiss";
 import { useScrollFade } from "../lib/use-scroll-fade";
-import { AgentEditor, type AvatarPreview, type EditorTarget } from "./AgentEditor";
+import {
+  AgentEditor,
+  type AvatarPreview,
+  clearEditorProfileCache,
+  type EditorTarget,
+} from "./AgentEditor";
 import { BrowserResizeHandle } from "./BrowserResizeHandle";
 import { CallPanel } from "./CallPanel";
 import { DotCharacter } from "./DotCharacter";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { GrokAvatar } from "./GrokAvatar";
 import { MessageMedia, ReplyQuoteRow } from "./MessageMedia";
 import {
@@ -142,7 +158,7 @@ import {
   VoiceRun,
 } from "./TranscriptRows";
 import { type DropTarget, useAgentDrag } from "./useAgentDrag";
-import { inboxRequest, useInbox } from "./useInbox";
+import { type FailedSend, inboxRequest, useInbox } from "./useInbox";
 import { UnreadCount, unreadLabel } from "./UnreadCount";
 import { useSlackInbox } from "./useSlackInbox";
 
@@ -232,9 +248,9 @@ function Avatar({
 
 const noSubmission = {};
 
-/** Your sent message is matched by its text: its ID changes once the provider confirms it. */
+/** Key every transcript entry by its unique ID so duplicate messages never collide. */
 function keyOf(entry: Entry) {
-  return "self" in entry && entry.self && !entry.event ? `self:${entry.text}` : entry.id;
+  return entry.id;
 }
 
 function toConversationTurn(
@@ -290,6 +306,14 @@ function toConversationTurn(
   };
 }
 
+const COMPOSER_MAX_HEIGHT = 220;
+const COMPOSER_MAX_CHARS = 10000;
+const COMPOSER_WARN_CHARS = 8500;
+
+function formatMiB(bytes: number) {
+  return Number((bytes / (1024 * 1024)).toFixed(1));
+}
+
 function Composer({
   name,
   value,
@@ -304,6 +328,7 @@ function Composer({
   attachmentHelp,
   setAttachment,
   voiceStatus,
+  cancelSending,
 }: {
   name: string;
   value: string;
@@ -318,15 +343,49 @@ function Composer({
   attachmentHelp?: string;
   setAttachment: (file?: File) => void;
   voiceStatus?: VoiceStatus;
+  cancelSending?: () => void;
 }) {
   const field = useRef<HTMLTextAreaElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
+  const dragDepth = useRef(0);
   const [attachOpen, setAttachOpen] = useState(false);
   const [attachmentError, setAttachmentError] = useState("");
+  const [dragOver, setDragOver] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const closeAttach = useCallback(() => setAttachOpen(false), []);
   const showAttach = Boolean(attachmentLimit || attachmentHelp);
   useDismiss(box, attachOpen, closeAttach);
+
+  useEffect(() => {
+    if (!attachment?.type.startsWith("image/")) {
+      setPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(attachment);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [attachment]);
+
+  const acceptFile = useCallback(
+    (file?: File | null) => {
+      if (!file) return false;
+      if (!attachmentLimit) {
+        if (attachmentHelp) setAttachmentError(attachmentHelp);
+        return false;
+      }
+      if (!file.size || file.size > attachmentLimit) {
+        setAttachmentError(`Choose a non-empty file up to ${formatMiB(attachmentLimit)} MiB.`);
+        return false;
+      }
+      setAttachmentError("");
+      setAttachment(file);
+      field.current?.focus();
+      return true;
+    },
+    [attachmentHelp, attachmentLimit, setAttachment],
+  );
+
   const measure = useCallback(() => {
     const input = field.current;
     const frame = box.current;
@@ -345,7 +404,9 @@ function Composer({
       ),
     );
     frame.toggleAttribute("data-multiline", input.scrollHeight > singleLine + 1);
-    input.style.height = `${input.scrollHeight}px`;
+    const clamped = Math.min(input.scrollHeight, COMPOSER_MAX_HEIGHT);
+    input.style.height = `${clamped}px`;
+    input.style.overflowY = input.scrollHeight > COMPOSER_MAX_HEIGHT ? "auto" : "hidden";
   }, []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: Measure the DOM after React updates the draft.
   useLayoutEffect(() => {
@@ -363,18 +424,86 @@ function Composer({
     observer.observe(frame);
     return () => observer.disconnect();
   }, [measure]);
+
+  const onDragEnter = (event: DragEvent<HTMLFormElement>) => {
+    if (!attachmentLimit || !event.dataTransfer?.types.includes("Files")) return;
+    event.preventDefault();
+    dragDepth.current += 1;
+    setDragOver(true);
+  };
+  const onDragOver = (event: DragEvent<HTMLFormElement>) => {
+    if (!attachmentLimit || !event.dataTransfer?.types.includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  };
+  const onDragLeave = (event: DragEvent<HTMLFormElement>) => {
+    if (!attachmentLimit) return;
+    event.preventDefault();
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragOver(false);
+  };
+  const onDrop = (event: DragEvent<HTMLFormElement>) => {
+    if (!attachmentLimit) return;
+    event.preventDefault();
+    dragDepth.current = 0;
+    setDragOver(false);
+    const file = event.dataTransfer?.files?.[0];
+    if (file) acceptFile(file);
+  };
+  const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!attachmentLimit) return;
+    const directFile = event.clipboardData?.files?.[0];
+    if (directFile) {
+      event.preventDefault();
+      acceptFile(directFile);
+      return;
+    }
+    const items = event.clipboardData?.items;
+    if (!items) return;
+    for (const item of Array.from(items)) {
+      if (item.kind === "file") {
+        const pasted = item.getAsFile();
+        if (pasted) {
+          event.preventDefault();
+          acceptFile(pasted);
+          return;
+        }
+      }
+    }
+  };
+
   return (
     <form
       className="agent-composer mossline-compose"
+      data-drag-over={dragOver || undefined}
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
       onSubmit={(event) => {
         closeAttach();
         setAttachmentError("");
         submit(event);
       }}
     >
-      {(attachmentError || notice) && (
+      {dragOver && (
+        <div className="mossline-drop-overlay" aria-hidden="true">
+          <span>Drop file to attach</span>
+        </div>
+      )}
+      {attachmentError && (
         <div className="agent-composer-notice" role="status">
-          {attachmentError || notice}
+          {attachmentError}
+        </div>
+      )}
+      {notice && (
+        <div className="agent-composer-notice" role="status">
+          <span>{notice}</span>
+          {cancelSending && (
+            <button type="button" className="mossline-inline-action" onClick={cancelSending}>
+              Cancel
+            </button>
+          )}
         </div>
       )}
       <div
@@ -385,6 +514,9 @@ function Composer({
       >
         {attachment && (
           <div className="agent-composer-attachments">
+            {previewUrl && (
+              <img className="mossline-composer-preview" src={previewUrl} alt={attachment.name} />
+            )}
             <AgentAttachmentTile
               name={attachment.name}
               onRemove={() => {
@@ -411,9 +543,10 @@ function Composer({
             className="agent-composer-editor"
             value={value}
             rows={1}
-            maxLength={10000}
+            maxLength={COMPOSER_MAX_CHARS}
             placeholder={placeholder}
             onChange={(event) => setValue(event.currentTarget.value)}
+            onPaste={onPaste}
             onKeyDown={(event) => {
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
@@ -423,6 +556,15 @@ function Composer({
           />
         </div>
         <div className="agent-composer-actions">
+          {value.length >= COMPOSER_WARN_CHARS && (
+            <span
+              className="mossline-char-count"
+              data-limit={value.length >= COMPOSER_MAX_CHARS || undefined}
+              aria-live="polite"
+            >
+              {value.length.toLocaleString()} / {COMPOSER_MAX_CHARS.toLocaleString()}
+            </span>
+          )}
           <button
             type="submit"
             className="agent-composer-send"
@@ -463,16 +605,7 @@ function Composer({
             const input = event.currentTarget;
             const file = input.files?.[0];
             input.value = "";
-            if (!file) return;
-            if (!file.size || file.size > attachmentLimit) {
-              setAttachmentError(
-                `Choose a non-empty file up to ${attachmentLimit / (1024 * 1024)} MiB.`,
-              );
-              return;
-            }
-            setAttachmentError("");
-            setAttachment(file);
-            field.current?.focus();
+            acceptFile(file);
           }}
         />
       )}
@@ -507,6 +640,16 @@ function Thread({
   bots,
   actions,
   working,
+  scrollPositions,
+  scrollKey,
+  initialJumpId,
+  onJumped,
+  unreadStartId,
+  failed,
+  onRetryFailed,
+  onDismissFailed,
+  findOpen,
+  onCloseFind,
 }: {
   id: AgentId;
   name: string;
@@ -531,23 +674,109 @@ function Thread({
   };
   syncError?: string;
   retry: () => void;
+  scrollPositions?: MutableRefObject<Map<string, number>>;
+  scrollKey?: string;
+  initialJumpId?: string | null;
+  onJumped?: () => void;
+  unreadStartId?: string;
+  failed?: FailedSend[];
+  onRetryFailed?: (failedId: string) => void;
+  onDismissFailed?: (failedId: string) => void;
+  findOpen?: boolean;
+  onCloseFind?: () => void;
 }) {
   const scroll = useRef<HTMLDivElement>(null);
   const fade = useScrollFade(scroll);
   const [unseen, setUnseen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findIndex, setFindIndex] = useState(0);
+  const findInput = useRef<HTMLInputElement>(null);
+  const flashTimer = useRef<number | null>(null);
+  const flashRow = useRef<HTMLElement | null>(null);
+  const restoredScroll = useRef(false);
   const items = useMemo(() => groupTranscript(entries), [entries]);
   const quoted = useMemo(() => quotedReplies(entries), [entries]);
   const loaded = useMemo(() => new Set(entries.map((entry) => entry.id)), [entries]);
-  /** Bring a message into view and flash it, for a reply's quote. */
-  const jumpTo = (id: string) => {
-    const row = scroll.current?.querySelector(`[data-entry="${CSS.escape(id)}"]`);
-    if (!(row instanceof HTMLElement)) return;
+
+  const entryItems = useMemo(
+    () => items.flatMap((item) => (item.kind === "entry" ? [item.entry] : [])),
+    [items],
+  );
+
+  const findNeedle = findOpen ? findQuery.trim().toLowerCase() : "";
+  const findMatches = useMemo(() => {
+    if (!findNeedle) return [];
+    const matched: string[] = [];
+    for (const entry of entryItems) {
+      const text =
+        "text" in entry
+          ? (entry.displayText ?? entry.text)
+          : "approval" in entry
+            ? entry.approval
+            : "";
+      if (text.toLowerCase().includes(findNeedle)) matched.push(entry.id);
+    }
+    return matched;
+  }, [entryItems, findNeedle]);
+
+  /** Bring a message into view and flash it, for a reply's quote, search, or find. */
+  const jumpTo = useCallback((targetId: string) => {
+    const row = scroll.current?.querySelector(`[data-entry="${CSS.escape(targetId)}"]`);
+    if (!(row instanceof HTMLElement)) return false;
     row.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+    if (flashTimer.current !== null) window.clearTimeout(flashTimer.current);
+    flashRow.current?.removeAttribute("data-flash");
     row.removeAttribute("data-flash");
     void row.offsetWidth;
     row.setAttribute("data-flash", "");
-    window.setTimeout(() => row.removeAttribute("data-flash"), 1600);
-  };
+    flashRow.current = row;
+    flashTimer.current = window.setTimeout(() => {
+      row.removeAttribute("data-flash");
+      if (flashRow.current === row) flashRow.current = null;
+      flashTimer.current = null;
+    }, 1600);
+    return true;
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (flashTimer.current !== null) window.clearTimeout(flashTimer.current);
+      const viewport = scroll.current;
+      if (viewport && scrollPositions && scrollKey) {
+        const atBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 24;
+        if (atBottom) scrollPositions.current.delete(scrollKey);
+        else scrollPositions.current.set(scrollKey, viewport.scrollTop);
+      }
+    },
+    [scrollKey, scrollPositions],
+  );
+
+  useEffect(() => {
+    if (!findOpen) {
+      setFindQuery("");
+      setFindIndex(0);
+      return;
+    }
+    findInput.current?.focus();
+    findInput.current?.select();
+  }, [findOpen]);
+
+  useEffect(() => {
+    if (!findNeedle || !findMatches.length) return;
+    const clamped = Math.min(findIndex, findMatches.length - 1);
+    if (clamped !== findIndex) {
+      setFindIndex(clamped);
+      return;
+    }
+    jumpTo(findMatches[clamped]);
+  }, [findIndex, findMatches, findNeedle, jumpTo]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: retry jump once target entry renders in transcript.
+  useEffect(() => {
+    if (!initialJumpId) return;
+    if (jumpTo(initialJumpId)) onJumped?.();
+  }, [initialJumpId, jumpTo, onJumped, entryItems]);
+
   const [fileError, setFileError] = useState<{ id: string; text: string }>();
   const botAvatar = useCallback((bot: AgentId) => <Avatar id={bot} grok={bots?.[bot]} />, [bots]);
   const follow = useRef(true);
@@ -565,24 +794,19 @@ function Thread({
   // What the thread held last render, to tell messages that just came in (they
   // ease in) from older pages loaded above (which must not move your place).
   const seen = useRef<{ keys: Set<string>; first?: string; last?: string; height: number }>();
-  const entryItems = useMemo(
-    () => items.flatMap((item) => (item.kind === "entry" ? [item.entry] : [])),
-    [items],
-  );
   const lastSeen = seen.current?.last;
   const lastSeenAt = lastSeen ? entryItems.findIndex((entry) => entry.id === lastSeen) : -1;
   // Once a message is marked as arrived it stays marked, so a re-render
   // mid-animation cannot cut its ease-in short.
   const arrived = useRef(new Set<string>()).current;
-  const fresh = new Set(
+  const freshEntries =
     seen.current && lastSeenAt >= 0
-      ? entryItems
-          .slice(lastSeenAt + 1)
-          .filter((entry) => !seen.current?.keys.has(keyOf(entry)))
-          .map((entry) => entry.id)
-      : [],
-  );
-  for (const id of fresh) arrived.add(id);
+      ? entryItems.slice(lastSeenAt + 1).filter((entry) => !seen.current?.keys.has(keyOf(entry)))
+      : [];
+  const freshSelf = freshEntries.some((entry) => "self" in entry && entry.self);
+  const freshOther = freshEntries.some((entry) => !("self" in entry && entry.self));
+  for (const entry of freshEntries) arrived.add(entry.id);
+  const failedCount = failed?.length ?? 0;
   useLayoutEffect(() => {
     const viewport = scroll.current;
     const previous = seen.current;
@@ -592,26 +816,116 @@ function Thread({
       last: entryItems.at(-1)?.id,
       height: viewport?.scrollHeight ?? 0,
     };
-    if (!items.length && !pending?.id) return;
+    if (!items.length && !pending?.id && !failedCount) return;
     if (!viewport) return;
+    if (!previous && !restoredScroll.current) {
+      restoredScroll.current = true;
+      const saved = scrollKey ? scrollPositions?.current.get(scrollKey) : undefined;
+      if (saved !== undefined) {
+        viewport.scrollTop = saved;
+        return;
+      }
+      viewport.scrollTop = viewport.scrollHeight;
+      return;
+    }
     const prepended =
       previous?.first !== undefined &&
       previous.first !== entryItems[0]?.id &&
-      entryItems.some((entry) => entry.id === previous.first) &&
-      previous.last === entryItems.at(-1)?.id;
+      entryItems.some((entry) => entry.id === previous.first);
     if (prepended) {
       // Older messages went in above: hold what you were reading in place.
       viewport.scrollTop += viewport.scrollHeight - previous.height;
       return;
     }
-    if (follow.current) viewport.scrollTop = viewport.scrollHeight;
-    else setUnseen(true);
-  }, [items, entryItems, pending?.id]);
+    if (follow.current || freshSelf) {
+      viewport.scrollTop = viewport.scrollHeight;
+      if (freshSelf) setUnseen(false);
+    } else if (freshOther) {
+      setUnseen(true);
+    }
+  }, [
+    items,
+    entryItems,
+    pending?.id,
+    failedCount,
+    freshSelf,
+    freshOther,
+    scrollKey,
+    scrollPositions,
+  ]);
   useEffect(() => {
     if (!fade.bottom) setUnseen(false);
   }, [fade.bottom]);
   return (
     <div className="mossline-thread-stage">
+      {findOpen && (
+        <search className="mossline-find-bar" aria-label="Find in conversation">
+          <IconMagnifyingGlass size={14} aria-hidden />
+          <input
+            ref={findInput}
+            type="search"
+            className="mossline-find-input"
+            value={findQuery}
+            placeholder="Find in thread…"
+            aria-label="Find in thread"
+            onChange={(event) => {
+              setFindQuery(event.currentTarget.value);
+              setFindIndex(0);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                onCloseFind?.();
+                return;
+              }
+              if (event.key === "Enter" && findMatches.length) {
+                event.preventDefault();
+                setFindIndex((current) =>
+                  event.shiftKey
+                    ? (current - 1 + findMatches.length) % findMatches.length
+                    : (current + 1) % findMatches.length,
+                );
+              }
+            }}
+          />
+          {findNeedle && (
+            <span className="mossline-find-count" aria-live="polite">
+              {findMatches.length
+                ? `${Math.min(findIndex + 1, findMatches.length)} / ${findMatches.length}`
+                : "No matches"}
+            </span>
+          )}
+          <button
+            type="button"
+            className="icon-button mossline-find-step"
+            aria-label="Previous match"
+            disabled={!findMatches.length}
+            onClick={() =>
+              setFindIndex((current) => (current - 1 + findMatches.length) % findMatches.length)
+            }
+          >
+            <IconArrowUp size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-button mossline-find-step"
+            aria-label="Next match"
+            disabled={!findMatches.length}
+            onClick={() => setFindIndex((current) => (current + 1) % findMatches.length)}
+          >
+            <IconArrowDown size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-button mossline-find-step"
+            aria-label="Close find"
+            onClick={() => onCloseFind?.()}
+          >
+            <IconCrossSmall size={13} />
+          </button>
+        </search>
+      )}
       <div className="mossline-thread scroll-fade-mask" {...fade.props} ref={scroll}>
         <section className="agent-main" aria-label={`${name} conversation`}>
           <div className="agent-timeline" data-home="true">
@@ -723,6 +1037,7 @@ function Thread({
                     <AgentChatTurnRow
                       turn={turn}
                       entryId={entry.id}
+                      highlight={findNeedle ? findQuery.trim() : undefined}
                       arrived={arrived.has(entry.id)}
                       quote={
                         "self" in entry && entry.replyTo && quoted.has(entry.id)
@@ -794,13 +1109,51 @@ function Thread({
                   </>
                 );
               })();
+              const unreadDivider =
+                unreadStartId && item.kind === "entry" && item.entry.id === unreadStartId ? (
+                  <div className="mossline-unread-divider">
+                    <span>New messages</span>
+                  </div>
+                ) : null;
               return (
                 <Fragment key={item.kind === "entry" ? item.entry.id : item.id}>
                   {separator}
+                  {unreadDivider}
                   {row}
                 </Fragment>
               );
             })}
+            {failed?.map((item) => (
+              <div key={item.id} className="mossline-failed-send" role="alert">
+                <div className="mossline-failed-send-bubble">
+                  {item.text && <p>{item.text}</p>}
+                  {item.attachmentName && (
+                    <span className="mossline-failed-send-file">{item.attachmentName}</span>
+                  )}
+                </div>
+                <div className="mossline-failed-send-meta">
+                  <span>{item.error || "Message not delivered"}</span>
+                  {onRetryFailed && (
+                    <button
+                      type="button"
+                      className="mossline-inline-action"
+                      onClick={() => onRetryFailed(item.id)}
+                    >
+                      Retry
+                    </button>
+                  )}
+                  {onDismissFailed && (
+                    <button
+                      type="button"
+                      className="mossline-inline-action mossline-inline-dismiss"
+                      onClick={() => onDismissFailed(item.id)}
+                    >
+                      Dismiss
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
             <AgentThinking
               variant="typing-bubble"
               visible={Boolean(pending || working)}
@@ -847,7 +1200,15 @@ export function Mossline() {
   const [sidebarTransition, setSidebarTransition] = useState<"none" | "smooth">("none");
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [jumpTarget, setJumpTarget] = useState<{ agent: AgentId; entryId: string } | null>(null);
+  const [unreadDivider, setUnreadDivider] = useState<{ agent: AgentId; entryId: string } | null>(
+    null,
+  );
   const [activeResult, setActiveResult] = useState(0);
+  const scrollPositions = useRef(new Map<string, number>());
+  const recheckTimer = useRef<number | null>(null);
   const [aliases, setAliases] = useState<Partial<Record<AgentId, string>>>(() =>
     localValue("agentAliases", {}),
   );
@@ -894,13 +1255,26 @@ export function Mossline() {
   const openSearch = useCallback(() => {
     setQuery("");
     setActiveResult(0);
+    setShortcutsOpen(false);
     setSearchOpen(true);
   }, []);
-  const closeSearch = useCallback(() => {
-    setQuery("");
-    setSearchOpen(false);
-    (sidebarCollapsed ? sidebarButton.current : search.current)?.focus();
-  }, [sidebarCollapsed]);
+  const closeSearch = useCallback(
+    (restoreSearchFocus = true) => {
+      setQuery("");
+      setSearchOpen(false);
+      if (restoreSearchFocus) {
+        (sidebarCollapsed ? sidebarButton.current : search.current)?.focus();
+      }
+    },
+    [sidebarCollapsed],
+  );
+  useEffect(
+    () => () => {
+      clearTimeout(peekTimer.current);
+      if (recheckTimer.current !== null) window.clearTimeout(recheckTimer.current);
+    },
+    [],
+  );
   const inbox = useInbox(
     active,
     pages.includes(view) || (narrowLayout && !narrowChat) ? null : (view as AgentId),
@@ -940,22 +1314,16 @@ export function Mossline() {
   }, [searchOpen]);
 
   useEffect(() => {
-    const handle = (event: KeyboardEvent) => {
-      const primarySearch = event.key.toLowerCase() === "k" && isPrimaryShortcut(event);
-      const quickSearch =
-        event.key === "/" &&
-        !(
-          event.target instanceof Element &&
-          event.target.closest("input, textarea, [contenteditable]")
-        );
-      if (primarySearch || quickSearch) {
+    if (!shortcutsOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
         event.preventDefault();
-        openSearch();
+        setShortcutsOpen(false);
       }
     };
-    window.addEventListener("keydown", handle);
-    return () => window.removeEventListener("keydown", handle);
-  }, [openSearch]);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [shortcutsOpen]);
 
   function draft(value: string, key = draftKey) {
     setDrafts((current) => {
@@ -965,21 +1333,43 @@ export function Mossline() {
     });
   }
 
-  function open(id: AgentId) {
+  function open(id: AgentId, focusDraft = false) {
+    // Capture the first unread reply before markRead clears the marker.
+    const marker = inbox.mode === "live" ? inbox.readMarkers[id] : undefined;
+    if (marker?.unread && marker.read) {
+      const entries = inbox.messages(id);
+      const readId = marker.read.id;
+      const readAt = entries.findIndex((entry) => entry.id === readId);
+      const firstUnread =
+        readAt >= 0
+          ? entries.slice(readAt + 1).find((entry) => "self" in entry && !entry.self)
+          : undefined;
+      setUnreadDivider(firstUnread ? { agent: id, entryId: firstUnread.id } : null);
+    } else {
+      setUnreadDivider(null);
+    }
+    setFindOpen(false);
     setAgentPanel(null);
     setLastAgent(id);
     setView(id);
     setNarrowChat(true);
     setProvider(null);
     setSampleUnread((current) => current.filter((value) => value !== id));
+    if (focusDraft) {
+      window.requestAnimationFrame(() => {
+        const input = document.getElementById("mossline-draft");
+        if (input instanceof HTMLTextAreaElement) input.focus();
+      });
+    }
   }
 
   async function newFoChat() {
     setFoNotice("");
     try {
       const chat = await inboxRequest<FoChat>("/api/fo/chats", {});
+      inbox.openFoChat(chat);
+      open(chat.id, true);
       inbox.recheck();
-      open(chat.id);
     } catch (error) {
       setFoNotice(error instanceof Error ? error.message : "Fo did not start a new chat.");
     }
@@ -1101,6 +1491,7 @@ export function Mossline() {
   const goneDot = isDot(lastAgent) && !shownDots.includes(lastAgent) ? shownDots[0] : undefined;
   useEffect(() => {
     if (!goneDot) return;
+    clearEditorProfileCache();
     setLastAgent(goneDot);
     setView((current) => (isDot(current as AgentId) ? goneDot : current));
   }, [goneDot]);
@@ -1172,27 +1563,6 @@ export function Mossline() {
     drop: dropAgent,
   });
 
-  // MOCK GROUPS, for review only: the first time your Dots are here, split
-  // them into two sample groups (Grok bots join the first). Remove this block
-  // when the review is over; the groups it saved can be deleted from the
-  // sidebar.
-  const mockDots = usingLive ? dotIds(inbox.connections) : [];
-  const mockKey = mockDots.join(",");
-  // biome-ignore lint/correctness/useExhaustiveDependencies: seeds once, keyed on which Dots are here.
-  useEffect(() => {
-    if (mockDots.length < 2 || localValue<unknown>("agentGroups", null) !== null) return;
-    const split = Math.min(2, mockDots.length - 1);
-    const seeded: AgentGroup[] = [
-      {
-        id: "mock-technical",
-        name: "Technical",
-        members: [...mockDots.slice(0, split), ...bots.map((bot) => bot.id)],
-      },
-      { id: "mock-content", name: "Content", members: mockDots.slice(split) },
-    ];
-    updateGroups(seeded);
-  }, [mockKey]);
-
   /** What an agent is doing now, from the signals each service gives. */
   const activityOf = (id: AgentId): AgentActivity => {
     if (!usingLive) return "idle";
@@ -1211,6 +1581,9 @@ export function Mossline() {
       : undefined;
   const viewing = agentPanel === "computer" && Boolean(viewerLabel);
   const editorPresence = usePresence(agentPanel === "editor");
+  const editorAgentRef = useRef<AgentId>(active);
+  if (agentPanel === "editor") editorAgentRef.current = active;
+  const editorAgent = editorPresence.closing ? editorAgentRef.current : active;
   const viewerPresence = usePresence(viewing, VIEWER_MS);
   // Columns ease only while the view opens or closes, never while you drag
   // its edge, so resizing stays glued to the pointer.
@@ -1241,47 +1614,261 @@ export function Mossline() {
   }, [viewing, searchOpen, closeViewer]);
   const identity = (id: AgentId) =>
     agentInfo(id, named, usingLive ? inbox.connections[id]?.dotProfile : undefined);
-  const searchItems = searchOpen
-    ? allIds
-        .filter((id) => {
-          const needle = query.trim().toLowerCase();
-          return (
-            Boolean(aliases[id]?.toLowerCase().includes(needle)) ||
-            matchesAgent(
-              id,
-              query,
-              inbox.messages(id),
-              named,
-              usingLive ? inbox.connections[id]?.dotProfile : undefined,
-            )
-          );
-        })
-        .map((id) => ({
-          id,
-          label: aliases[id] || identity(id).name,
-          meta: identity(id).channel,
+
+  const toggleSidebar = useCallback(() => {
+    setSidebarTransition("smooth");
+    setSidebarCollapsed((collapsed) => {
+      if (collapsed) {
+        setSidebarWidth((width) =>
+          Math.min(sidebarMaxWidth(), Math.max(width, SIDEBAR_DEFAULT_WIDTH)),
+        );
+      }
+      return !collapsed;
+    });
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    const darkNow = document.documentElement.dataset.theme === "dark";
+    const next: Appearance = darkNow ? "light" : "dark";
+    setAppearance(next);
+    saveValue("appearance", next);
+  }, []);
+
+  const openInstinctSlack = useCallback(() => {
+    setFindOpen(false);
+    setAgentPanel(null);
+    setView("instinctSlack");
+    setNarrowChat(true);
+  }, []);
+
+  const { searchGroups, searchItems } = (() => {
+    if (!searchOpen)
+      return { searchGroups: [] as CommandPromptGroup[], searchItems: [] as CommandPromptItem[] };
+    const needle = query.trim().toLowerCase();
+    const groupsOut: CommandPromptGroup[] = [];
+
+    const agentItems: CommandPromptItem[] = allIds
+      .filter(
+        (id) =>
+          !needle ||
+          Boolean(aliases[id]?.toLowerCase().includes(needle)) ||
+          matchesAgent(
+            id,
+            query,
+            inbox.messages(id),
+            named,
+            usingLive ? inbox.connections[id]?.dotProfile : undefined,
+          ),
+      )
+      .map((id) => ({
+        id: `agent:${id}`,
+        label: aliases[id] || identity(id).name,
+        meta: identity(id).channel,
+        searchText: "",
+        icon: <Avatar id={id} dot={inbox.connections[id]?.dotProfile} grok={grok[id]} />,
+        action: () => open(id, true),
+      }));
+    if (!needle || "instinct slack threads".includes(needle)) {
+      agentItems.push({
+        id: "agent:instinctSlack",
+        label: "Instinct · Slack",
+        meta: slack.unreadTotal > 0 ? `${slack.unreadTotal} unread` : "Slack",
+        searchText: "",
+        icon: <Avatar id="instinct" />,
+        action: openInstinctSlack,
+      });
+    }
+    if (agentItems.length) groupsOut.push({ title: "Agents", items: agentItems });
+
+    if (needle.length >= 2) {
+      const messageItems: CommandPromptItem[] = [];
+      for (const id of allIds) {
+        const list = inbox.messages(id);
+        for (let i = list.length - 1; i >= 0 && messageItems.length < 8; i -= 1) {
+          const entry = list[i];
+          const text =
+            "text" in entry
+              ? (entry.displayText ?? entry.text)
+              : "approval" in entry
+                ? entry.approval
+                : "";
+          if (!text) continue;
+          const lower = text.toLowerCase();
+          const at = lower.indexOf(needle);
+          if (at < 0) continue;
+          const start = Math.max(0, at - 24);
+          const snippet = `${start > 0 ? "…" : ""}${text.slice(start, start + 96).replace(/\s+/g, " ")}${start + 96 < text.length ? "…" : ""}`;
+          messageItems.push({
+            id: `msg:${id}:${entry.id}`,
+            label: snippet,
+            meta: aliases[id] || identity(id).name,
+            searchText: "",
+            icon: <Avatar id={id} dot={inbox.connections[id]?.dotProfile} grok={grok[id]} />,
+            action: () => {
+              setJumpTarget({ agent: id, entryId: entry.id });
+              open(id);
+            },
+          });
+        }
+        if (messageItems.length >= 8) break;
+      }
+      if (messageItems.length) groupsOut.push({ title: "Messages", items: messageItems });
+
+      const slackMatches = slack.threads
+        .filter((thread) => thread.text.toLowerCase().includes(needle))
+        .slice(0, 5)
+        .map((thread) => ({
+          id: `slack:${thread.id}`,
+          label: thread.text.replace(/\s+/g, " ").slice(0, 96) || "Slack thread",
+          meta: thread.replies > 0 ? `${thread.replies} replies` : "Slack",
           searchText: "",
-          icon: <Avatar id={id} dot={inbox.connections[id]?.dotProfile} grok={grok[id]} />,
-          action: () => open(id),
-        }))
-    : [];
-  const searchGroups = searchItems.length ? [{ title: "Agents", items: searchItems }] : [];
+          icon: <Avatar id="instinct" />,
+          action: () => {
+            openInstinctSlack();
+            slack.select(thread.id);
+          },
+        }));
+      if (slackMatches.length) groupsOut.push({ title: "Slack threads", items: slackMatches });
+    }
+
+    const actions: CommandPromptItem[] = [
+      ...(foAccount
+        ? [
+            {
+              id: "action:new-fo",
+              label: "New Fo chat",
+              meta: "Fo",
+              searchText: "new fo chat start conversation",
+              icon: <IconPlusSmall size={16} />,
+              action: () => void newFoChat(),
+            },
+            {
+              id: "action:fo-history",
+              label: "View all Fo chats",
+              meta: "Fo",
+              searchText: "view all fo history chats",
+              icon: <IconDotGrid1x3Horizontal size={16} />,
+              action: foHistory,
+            },
+          ]
+        : []),
+      {
+        id: "action:add-dot",
+        label: "Add Dot account",
+        meta: "ChatGPT",
+        searchText: "add dot account chatgpt connect new",
+        icon: <IconPlusSmall size={16} />,
+        action: () => connect("dot"),
+      },
+      {
+        id: "action:add-grok",
+        label: "Add Grok account",
+        meta: "Grok Bot",
+        searchText: "add grok bot account connect new",
+        icon: <IconPlusSmall size={16} />,
+        action: () => connect("grok"),
+      },
+      {
+        id: "action:add-fo",
+        label: "Add Fo account",
+        meta: "Fo",
+        searchText: "add fo wajo account connect new",
+        icon: <IconPlusSmall size={16} />,
+        action: () => connect("fo"),
+      },
+      {
+        id: "action:new-group",
+        label: "New group",
+        meta: "Sidebar",
+        searchText: "new group folder organize agents",
+        icon: <IconPlusSmall size={16} />,
+        action: () => rearrange(() => newGroup()),
+      },
+      {
+        id: "action:settings",
+        label: "Settings",
+        meta: primaryShortcutLabel(","),
+        searchText: "settings preferences connections accounts",
+        icon: <IconSettingsGear4 size={16} />,
+        action: settings,
+      },
+      {
+        id: "action:theme",
+        label:
+          document.documentElement.dataset.theme === "dark"
+            ? "Switch to light theme"
+            : "Switch to dark theme",
+        meta: "Appearance",
+        searchText: "theme dark light appearance mode",
+        icon: <IconSettingsGear4 size={16} />,
+        action: toggleTheme,
+      },
+      {
+        id: "action:sidebar",
+        label: sidebarCollapsed ? "Show sidebar" : "Hide sidebar",
+        meta: primaryShortcutLabel("B"),
+        searchText: "sidebar toggle show hide collapse",
+        icon: <SidebarToggleGlyph />,
+        action: toggleSidebar,
+      },
+      ...(viewerLabel
+        ? [
+            {
+              id: "action:computer",
+              label: viewing ? "Close computer view" : `Open ${viewerLabel}`,
+              meta: `${primaryShortcutLabel("⇧B")}`,
+              searchText: "computer browser viewer screen",
+              icon: <IconStudioDisplay size={16} />,
+              action: viewing ? closeViewer : showViewer,
+            },
+          ]
+        : []),
+      {
+        id: "action:shortcuts",
+        label: "Keyboard shortcuts",
+        meta: primaryShortcutLabel("/"),
+        searchText: "keyboard shortcuts hotkeys help keys",
+        icon: <IconMagnifyingGlass size={15} />,
+        action: () => setShortcutsOpen(true),
+      },
+    ].filter(
+      (item) =>
+        !needle || item.label.toLowerCase().includes(needle) || item.searchText.includes(needle),
+    );
+    if (actions.length) groupsOut.push({ title: "Actions", items: actions });
+
+    return {
+      searchGroups: groupsOut,
+      searchItems: groupsOut.flatMap((group) => group.items),
+    };
+  })();
+
   const rename = (label: string) => {
-    const next = { ...aliases, [active]: label || undefined };
+    const next = { ...aliases, [editorAgent]: label || undefined };
     setAliases(next);
     saveValue("agentAliases", next);
   };
+  const editorConnection = inbox.connections[editorAgent];
+  const editorDot = usingLive ? editorConnection?.dotProfile : undefined;
+  const editorInfo = agentInfo(editorAgent, named, editorDot);
+  const editorName = aliases[editorAgent] || editorInfo.name;
   // Dot and Grok rename at the provider; iMessage and Slack agents only in Clovy.
   const editorTarget: EditorTarget =
-    usingLive && isDot(active) && connection?.dotComputer
-      ? { kind: "dot", route: active }
-      : usingLive && isGrok(active) && connection?.ready && connection.feed
-        ? { kind: "grok", route: active }
+    usingLive && isDot(editorAgent) && editorConnection?.dotComputer
+      ? { kind: "dot", route: editorAgent }
+      : usingLive && isGrok(editorAgent) && editorConnection?.ready && editorConnection.feed
+        ? { kind: "grok", route: editorAgent }
         : { kind: "local" };
   const profileSaved = () => {
     inbox.recheck();
     // Agent Hub reads Dot's new name and picture from ChatGPT again in the background.
-    if (isDot(active)) window.setTimeout(inbox.recheck, 4000);
+    if (isDot(editorAgent)) {
+      if (recheckTimer.current !== null) window.clearTimeout(recheckTimer.current);
+      recheckTimer.current = window.setTimeout(() => {
+        recheckTimer.current = null;
+        inbox.recheck();
+      }, 4000);
+    }
   };
   const phase = usingLive ? conversationPhase(connection, sync, inbox.serviceNotice) : "ready";
   const ready = !usingLive || Boolean(connection?.ready && sync?.messages && !inbox.serviceNotice);
@@ -1297,7 +1884,7 @@ export function Mossline() {
   const canVoice =
     usingLive &&
     ready &&
-    voiceSupported() &&
+    voiceSupported(active) &&
     (isGrok(active) || (isDot(active) && Boolean(connection?.dotComputer)));
   const voiceStatus: VoiceStatus = voice.agentId === active ? voice.status : "idle";
   const blocked =
@@ -1310,6 +1897,113 @@ export function Mossline() {
     const marker = inbox.readMarkers[id];
     return marker?.unread ? Math.max(1, unreadCount(inbox.messages(id), marker.read)) : 0;
   };
+
+  // Global keyboard shortcuts (Cmd+K, Cmd+F, Cmd+1..9, Alt+Up/Down, Cmd+Shift+U, Cmd+B, Cmd+Shift+B, Cmd+,, Cmd+/).
+  useEffect(() => {
+    const handle = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      const key = event.key.toLowerCase();
+      const inEditable =
+        event.target instanceof Element &&
+        Boolean(event.target.closest("input, textarea, [contenteditable]"));
+
+      if (
+        (key === "k" && isPrimaryShortcut(event)) ||
+        (event.key === "/" && !inEditable && !isPrimaryShortcut(event))
+      ) {
+        event.preventDefault();
+        openSearch();
+        return;
+      }
+      if ((event.key === "/" && isPrimaryShortcut(event)) || (event.key === "?" && !inEditable)) {
+        event.preventDefault();
+        setShortcutsOpen((prev) => !prev);
+        return;
+      }
+      if (
+        key === "f" &&
+        isPrimaryShortcut(event) &&
+        (!pages.includes(view) || view === "instinctSlack")
+      ) {
+        event.preventDefault();
+        setFindOpen(true);
+        return;
+      }
+      if (key === "," && isPrimaryShortcut(event)) {
+        event.preventDefault();
+        settings();
+        return;
+      }
+      if (key === "b" && isPrimaryShortcut(event) && !event.shiftKey) {
+        event.preventDefault();
+        toggleSidebar();
+        return;
+      }
+      if (key === "b" && isPrimaryShortcut(event) && event.shiftKey && viewerLabel) {
+        event.preventDefault();
+        if (viewing) closeViewer();
+        else showViewer();
+        return;
+      }
+      if (key === "u" && isPrimaryShortcut(event) && event.shiftKey) {
+        event.preventDefault();
+        const nextUnread = allIds.find((id) => id !== view && unreadCountFor(id) > 0);
+        if (nextUnread) {
+          open(nextUnread, true);
+        } else if (slack.unreadTotal > 0 && view !== "instinctSlack") {
+          openInstinctSlack();
+        }
+        return;
+      }
+      if (
+        isPrimaryShortcut(event) &&
+        !event.shiftKey &&
+        !event.altKey &&
+        /^[1-9]$/.test(event.key)
+      ) {
+        const index = Number(event.key) - 1;
+        if (index < allIds.length) {
+          event.preventDefault();
+          open(allIds[index], true);
+        }
+        return;
+      }
+      if (
+        event.altKey &&
+        !isPrimaryShortcut(event) &&
+        (event.key === "ArrowUp" || event.key === "ArrowDown")
+      ) {
+        if (!allIds.length) return;
+        event.preventDefault();
+        const current = allIds.indexOf(active);
+        const delta = event.key === "ArrowDown" ? 1 : -1;
+        const nextIndex = current < 0 ? 0 : (current + delta + allIds.length) % allIds.length;
+        open(allIds[nextIndex], true);
+      }
+    };
+    window.addEventListener("keydown", handle);
+    return () => window.removeEventListener("keydown", handle);
+  });
+
+  const slackChildRow = (
+    <button
+      type="button"
+      className="sidebar-nav-item mossline-nav-child"
+      data-active={view === "instinctSlack" || undefined}
+      aria-current={view === "instinctSlack" ? "page" : undefined}
+      aria-label="Instinct · Slack"
+      onClick={openInstinctSlack}
+    >
+      <span className="mossline-nav-thread" aria-hidden="true" />
+      <span className="sidebar-nav-label">Slack</span>
+      {slack.unreadTotal > 0 && (
+        <>
+          <UnreadCount count={slack.unreadTotal} />
+          <span className="mossline-sr">{unreadLabel(slack.unreadTotal)}</span>
+        </>
+      )}
+    </button>
+  );
   /** One agent's sidebar row. Inside a family the family name is the header, so
    * a Dot row names just the Dot and puts its account beside it. */
   const agentRow = (id: AgentId, inFamily = false) => {
@@ -1378,6 +2072,9 @@ export function Mossline() {
           {label}
           {account && <span className="mossline-nav-detail"> {account}</span>}
         </span>
+        {view !== id && Boolean(drafts[`${inbox.mode}:${id}`]?.trim()) && (
+          <span className="mossline-draft-dot" title="Unsent draft" aria-hidden="true" />
+        )}
         {hasUnread ? (
           <>
             <UnreadCount count={unread} />
@@ -1400,6 +2097,7 @@ export function Mossline() {
   const onboardingInput: ConnectInput = {
     connections: inbox.connections,
     fo: inbox.fo,
+    grokAccounts: inbox.grokAccounts,
     slackReady: Boolean(slack.status?.ready),
   };
   const onboarding = useOnboardingGate({
@@ -1409,7 +2107,7 @@ export function Mossline() {
     statusState: inbox.statusState,
     anyConnected: onboardingAgents.some((id) => agentConnected(id, onboardingInput)),
     inProgress: localValue<string | null>("onboardingStep", null) === "agents",
-    settling: statusSettling(inbox.connections, slack.status !== undefined),
+    settling: statusSettling(inbox.connections, slack.status !== undefined || Boolean(slack.error)),
   });
   // While the gate waits, the inbox shows its own loading state underneath.
   if (onboarding.phase === "show") {
@@ -1433,9 +2131,9 @@ export function Mossline() {
           onFinish={(target) => {
             onboarding.finish();
             if (target === "instinctSlack") {
-              setAgentPanel(null);
-              setView("instinctSlack");
-              setNarrowChat(true);
+              openInstinctSlack();
+            } else if (target === "foHistory") {
+              foHistory();
             } else open(target ?? lastAgent);
           }}
         />
@@ -1475,15 +2173,7 @@ export function Mossline() {
         aria-pressed={sidebarCollapsed}
         aria-controls="mossline-sidebar"
         ref={sidebarButton}
-        onClick={() => {
-          setSidebarTransition("smooth");
-          if (sidebarCollapsed) {
-            setSidebarWidth((width) =>
-              Math.min(sidebarMaxWidth(), Math.max(width, SIDEBAR_DEFAULT_WIDTH)),
-            );
-          }
-          setSidebarCollapsed(!sidebarCollapsed);
-        }}
+        onClick={toggleSidebar}
       >
         <SidebarToggleGlyph />
       </button>
@@ -1525,6 +2215,10 @@ export function Mossline() {
           className="sidebar-nav mossline-agents scroll-fade-mask"
           aria-label="Inbox"
           data-dragging={dragging ? "" : undefined}
+          onScroll={() => {
+            clearTimeout(peekTimer.current);
+            setPeek(null);
+          }}
           {...agentFade.props}
         >
           {sidebarLayout(allIds, foAccount ? ["fo"] : [], groups).map((item) => {
@@ -1532,29 +2226,7 @@ export function Mossline() {
               return (
                 <Fragment key={item.id}>
                   {agentRow(item.id)}
-                  {item.id === "instinct" && (
-                    <button
-                      type="button"
-                      className="sidebar-nav-item mossline-nav-child"
-                      data-active={view === "instinctSlack" || undefined}
-                      aria-current={view === "instinctSlack" ? "page" : undefined}
-                      aria-label="Instinct · Slack"
-                      onClick={() => {
-                        setAgentPanel(null);
-                        setView("instinctSlack");
-                        setNarrowChat(true);
-                      }}
-                    >
-                      <span className="mossline-nav-thread" aria-hidden="true" />
-                      <span className="sidebar-nav-label">Slack</span>
-                      {slack.unreadTotal > 0 && (
-                        <>
-                          <UnreadCount count={slack.unreadTotal} />
-                          <span className="mossline-sr">{unreadLabel(slack.unreadTotal)}</span>
-                        </>
-                      )}
-                    </button>
-                  )}
+                  {item.id === "instinct" && slackChildRow}
                 </Fragment>
               );
             const { ids } = item;
@@ -1563,7 +2235,8 @@ export function Mossline() {
             const key = custom ? groupFoldKey(custom.id) : (family as SidebarFamily);
             const label = custom ? custom.name : familyLabels[family as SidebarFamily];
             const isFolded = folds[key] ?? ids.length >= foldFrom;
-            const shows = (id: AgentId) => !isFolded || id === view;
+            const shows = (id: AgentId) =>
+              !isFolded || id === view || (id === "instinct" && view === "instinctSlack");
             // Whoever is busy or needs you goes to the front of the folded stack.
             const faceIds =
               family === "fo"
@@ -1775,7 +2448,10 @@ export function Mossline() {
                         string | undefined
                       >)}
                     >
-                      <div>{agentRow(id, true)}</div>
+                      <div>
+                        {agentRow(id, true)}
+                        {id === "instinct" && slackChildRow}
+                      </div>
                     </div>
                   ))}
                   {family === "fo" && (
@@ -1841,7 +2517,7 @@ export function Mossline() {
                 </button>
                 {current && (
                   <>
-                    <div className="context-menu-separator" role="separator" />
+                    <hr className="context-menu-separator" />
                     <button
                       type="button"
                       role="menuitem"
@@ -1887,7 +2563,7 @@ export function Mossline() {
               <IconPencil size={14} />
               Rename
             </button>
-            <div className="context-menu-separator" role="separator" />
+            <hr className="context-menu-separator" />
             <button
               type="button"
               role="menuitem"
@@ -1938,41 +2614,63 @@ export function Mossline() {
         }}
       />
       <main className="mossline-panel">
+        {usingLive && inbox.serviceNotice && view !== "settings" && (
+          <div className="mossline-health-banner" role="status">
+            <span>{inbox.serviceNotice}</span>
+            <button
+              type="button"
+              className="mossline-inline-action"
+              onClick={() => {
+                inbox.recheck();
+                slack.retryStatus();
+              }}
+            >
+              Retry now
+            </button>
+          </div>
+        )}
         {view === "instinctSlack" ? (
-          <SlackInbox
-            slack={slack}
-            avatar={<Avatar id="instinct" />}
-            back={() => setNarrowChat(false)}
-            conversation={
-              <>
-                <Thread
-                  key={slack.selected}
-                  id="instinct"
-                  name="Instinct · Slack"
-                  entries={slack.messages}
-                  animate={false}
-                  connect={() => {}}
-                  phase={slack.loading && !slack.messages.length ? "syncing" : "ready"}
-                  retry={() => {}}
-                />
-                <Composer
-                  key={slack.selected}
-                  name="Instinct on Slack"
-                  value={slack.value}
-                  setValue={slack.setDraft}
-                  submit={(event) => {
-                    event.preventDefault();
-                    void slack.send();
-                  }}
-                  blocked={slack.sample || slack.sending || slack.loading}
-                  placeholder="Reply in thread…"
-                  mode="live"
-                  notice={slack.error}
-                  setAttachment={() => {}}
-                />
-              </>
-            }
-          />
+          <ErrorBoundary compact fallbackTitle="Slack view hit an error">
+            <SlackInbox
+              slack={slack}
+              avatar={<Avatar id="instinct" />}
+              back={() => setNarrowChat(false)}
+              conversation={
+                <>
+                  <Thread
+                    key={`slack-thread:${slack.selected ?? ""}`}
+                    id="instinct"
+                    name="Instinct · Slack"
+                    entries={slack.messages}
+                    animate={false}
+                    connect={() => {}}
+                    phase={slack.loading && !slack.messages.length ? "syncing" : "ready"}
+                    retry={() => {}}
+                    scrollPositions={scrollPositions}
+                    scrollKey={`slack:${slack.selected ?? ""}`}
+                    findOpen={findOpen}
+                    onCloseFind={() => setFindOpen(false)}
+                  />
+                  <Composer
+                    key={`slack-composer:${slack.selected ?? ""}`}
+                    name="Instinct on Slack"
+                    value={slack.value}
+                    setValue={slack.setDraft}
+                    submit={(event) => {
+                      event.preventDefault();
+                      void slack.send();
+                    }}
+                    blocked={slack.sample || slack.sending || slack.loading}
+                    placeholder="Reply in thread…"
+                    mode="live"
+                    notice={slack.sending ? "Sending to Slack…" : slack.error}
+                    cancelSending={slack.sending ? slack.cancelSending : undefined}
+                    setAttachment={() => {}}
+                  />
+                </>
+              }
+            />
+          </ErrorBoundary>
         ) : view === "foHistory" ? (
           <>
             <button
@@ -1983,7 +2681,16 @@ export function Mossline() {
             >
               <IconChevronLeftSmall size={16} />
             </button>
-            <FoHistory open={open} changed={inbox.recheck} />
+            <ErrorBoundary compact fallbackTitle="Fo chat history hit an error">
+              <FoHistory
+                open={(chat) => {
+                  inbox.openFoChat(chat);
+                  open(chat.id, true);
+                }}
+                changed={inbox.recheck}
+                aliases={aliases}
+              />
+            </ErrorBoundary>
           </>
         ) : view === "settings" ? (
           <>
@@ -1995,43 +2702,47 @@ export function Mossline() {
             >
               <IconChevronLeftSmall size={16} />
             </button>
-            <Settings
-              groups={groups}
-              setGroups={updateGroups}
-              appearance={appearance}
-              setAppearance={(value) => {
-                setAppearance(value);
-                saveValue("appearance", value);
-              }}
-              showOrb={showOrb}
-              setShowOrb={(value) => {
-                setShowOrb(value);
-                saveValue("showOrb", value);
-              }}
-              mode={inbox.mode}
-              setMode={(next) => {
-                if (next === "sample" && !isBuiltinAgent(lastAgent)) setLastAgent("grok");
-                return inbox.changeMode(next);
-              }}
-              connections={inbox.connections}
-              sync={inbox.sync}
-              beeper={inbox.beeper}
-              linked={linked}
-              confirm={(ids) => {
-                const next = [...new Set([...linked, ...ids])];
-                setLinked(next);
-                saveValue("sampleLinked", next);
-              }}
-              open={open}
-              recheck={inbox.recheck}
-              serviceNotice={inbox.serviceNotice}
-              checking={inbox.checking}
-              provider={provider}
-              selectProvider={setProvider}
-              fo={inbox.fo}
-              avatar={(id) => <Avatar id={id} grok={grok[id]} />}
-              replayOnboarding={inbox.mode === "live" ? onboarding.replay : undefined}
-            />
+            <ErrorBoundary compact fallbackTitle="Settings hit an error">
+              <Settings
+                groups={groups}
+                setGroups={updateGroups}
+                appearance={appearance}
+                setAppearance={(value) => {
+                  setAppearance(value);
+                  saveValue("appearance", value);
+                }}
+                showOrb={showOrb}
+                setShowOrb={(value) => {
+                  setShowOrb(value);
+                  saveValue("showOrb", value);
+                }}
+                mode={inbox.mode}
+                setMode={(next) => {
+                  clearEditorProfileCache();
+                  if (next === "sample" && !isBuiltinAgent(lastAgent)) setLastAgent("grok");
+                  return inbox.changeMode(next);
+                }}
+                connections={inbox.connections}
+                sync={inbox.sync}
+                beeper={inbox.beeper}
+                linked={linked}
+                confirm={(ids) => {
+                  const next = [...new Set([...linked, ...ids])];
+                  setLinked(next);
+                  saveValue("sampleLinked", next);
+                }}
+                open={open}
+                recheck={inbox.recheck}
+                serviceNotice={inbox.serviceNotice}
+                checking={inbox.checking}
+                provider={provider}
+                selectProvider={setProvider}
+                fo={inbox.fo}
+                grokAccounts={inbox.grokAccounts}
+                avatar={(id) => <Avatar id={id} grok={grok[id]} />}
+                replayOnboarding={inbox.mode === "live" ? onboarding.replay : undefined}
+              />
+            </ErrorBoundary>
           </>
         ) : (
           <div
@@ -2100,7 +2811,7 @@ export function Mossline() {
                 voiceStatus === "speaking") && (
                 <CallPanel
                   name={name}
-                  avatar={<Avatar id={active} grok={grok[active]} />}
+                  avatar={<Avatar id={active} dot={dot} grok={grok[active]} />}
                   onEnd={() => void toggleGrokVoice(active)}
                 />
               )}
@@ -2171,34 +2882,40 @@ export function Mossline() {
                 </span>
                 {editorPresence.mounted && (
                   <AgentEditor
-                    key={active}
+                    key={editorAgent}
                     closing={editorPresence.closing}
                     target={editorTarget}
-                    name={name}
+                    name={editorName}
                     providerName={
                       // Dot's own name, without the "· Account 2" tag Clovy adds.
-                      editorTarget.kind === "dot" ? dot?.name || "Dot" : info.name
+                      editorTarget.kind === "dot" ? editorDot?.name || "Dot" : editorInfo.name
                     }
-                    channel={info.channel}
-                    alias={aliases[active] || ""}
-                    grokHint={isGrok(active) ? grok[active]?.profile : undefined}
-                    dotHint={isDot(active) ? dot : undefined}
+                    channel={editorInfo.channel}
+                    alias={aliases[editorAgent] || ""}
+                    grokHint={isGrok(editorAgent) ? grok[editorAgent]?.profile : undefined}
+                    dotHint={isDot(editorAgent) ? editorDot : undefined}
                     renderAvatar={(preview) => (
                       <Avatar
-                        id={active}
-                        dot={dot}
+                        id={editorAgent}
+                        dot={editorDot}
                         dotPreview={preview?.kind === "dot" ? preview : undefined}
                         grok={
-                          preview?.kind === "grok" ? { profile: preview.profile } : grok[active]
+                          preview?.kind === "grok"
+                            ? { profile: preview.profile }
+                            : grok[editorAgent]
                         }
                         animate={
-                          isGrok(active) && !(preview?.kind === "grok" && preview.static) && showOrb
+                          isGrok(editorAgent) &&
+                          !(preview?.kind === "grok" && preview.static) &&
+                          showOrb
                         }
                         interactive={
-                          isGrok(active) && !(preview?.kind === "grok" && preview.static) && showOrb
+                          isGrok(editorAgent) &&
+                          !(preview?.kind === "grok" && preview.static) &&
+                          showOrb
                         }
-                        live3d={isDot(active)}
-                        presentation={isDot(active) ? "editor" : "avatar"}
+                        live3d={isDot(editorAgent)}
+                        presentation={isDot(editorAgent) ? "editor" : "avatar"}
                       />
                     )}
                     onRename={rename}
@@ -2207,34 +2924,46 @@ export function Mossline() {
                   />
                 )}
               </header>
-              <Thread
-                key={view + inbox.mode}
-                id={view}
-                name={name}
-                entries={inbox.messages(view)}
-                pending={currentPending}
-                animate={showOrb}
-                connection={usingLive ? connection : undefined}
-                grok={grok[view]}
-                connect={() => connect(view)}
-                phase={phase}
-                olderDot={isDot(view) ? inbox.olderDot : inbox.olderGrok(view)}
-                syncError={syncError}
-                retry={inbox.recheck}
-                working={
-                  isDot(view) && inbox.dotTyping[view] ? { status: workingText(view) } : undefined
-                }
-                bots={grok}
-                actions={
-                  usingLive && (isGrok(view) || isDot(view))
-                    ? {
-                        answer: (entryId, action, value) =>
-                          inbox.answerCard(view, entryId, action, value),
-                        openFile: (entryId) => inbox.openBotFile(view, entryId),
-                      }
-                    : undefined
-                }
-              />
+              <ErrorBoundary compact fallbackTitle={`${name} conversation hit an error`}>
+                <Thread
+                  key={view + inbox.mode}
+                  id={view}
+                  name={name}
+                  entries={inbox.messages(view)}
+                  pending={currentPending}
+                  animate={showOrb}
+                  connection={usingLive ? connection : undefined}
+                  grok={grok[view]}
+                  connect={() => connect(view)}
+                  phase={phase}
+                  olderDot={isDot(view) ? inbox.olderDot : inbox.olderGrok(view)}
+                  syncError={syncError}
+                  retry={inbox.recheck}
+                  scrollPositions={scrollPositions}
+                  scrollKey={`${inbox.mode}:${view}`}
+                  initialJumpId={jumpTarget?.agent === view ? jumpTarget.entryId : null}
+                  onJumped={() => setJumpTarget(null)}
+                  unreadStartId={unreadDivider?.agent === view ? unreadDivider.entryId : undefined}
+                  failed={inbox.failedOutbox[view]}
+                  onRetryFailed={(failedId) => void inbox.retryFailed(view, failedId)}
+                  onDismissFailed={(failedId) => inbox.dismissFailed(view, failedId)}
+                  findOpen={findOpen}
+                  onCloseFind={() => setFindOpen(false)}
+                  working={
+                    isDot(view) && inbox.dotTyping[view] ? { status: workingText(view) } : undefined
+                  }
+                  bots={grok}
+                  actions={
+                    usingLive && (isGrok(view) || isDot(view))
+                      ? {
+                          answer: (entryId, action, value) =>
+                            inbox.answerCard(view, entryId, action, value),
+                          openFile: (entryId) => inbox.openBotFile(view, entryId),
+                        }
+                      : undefined
+                  }
+                />
+              </ErrorBoundary>
               <Composer
                 key={draftKey}
                 name={name}
@@ -2275,11 +3004,16 @@ export function Mossline() {
                     <IconGlobe size={16} />
                     <strong>{viewerLabel}</strong>
                   </div>
-                  {canWatchDot && isDot(active) ? (
-                    <DotComputer key={active} route={active} />
-                  ) : canWatchGrok ? (
-                    <GrokComputer />
-                  ) : null}
+                  <ErrorBoundary
+                    compact
+                    fallbackTitle={`${viewerLabel ?? "Computer view"} hit an error`}
+                  >
+                    {canWatchDot && isDot(active) ? (
+                      <DotComputer key={active} route={active} />
+                    ) : canWatchGrok ? (
+                      <GrokComputer />
+                    ) : null}
+                  </ErrorBoundary>
                 </aside>
               </>
             )}
@@ -2289,7 +3023,7 @@ export function Mossline() {
       {searchOpen && (
         <CommandPrompt
           inputRef={searchInput}
-          placeholder="Search agents or messages…"
+          placeholder="Search agents, messages, or actions…"
           query={query}
           groups={searchGroups}
           items={searchItems}
@@ -2299,12 +3033,79 @@ export function Mossline() {
             setActiveResult(0);
           }}
           onActiveIndexChange={setActiveResult}
-          onClose={closeSearch}
+          onClose={() => closeSearch(true)}
           onSelect={(item) => {
+            closeSearch(false);
             item.action();
-            closeSearch();
           }}
         />
+      )}
+      {shortcutsOpen && (
+        // biome-ignore lint/a11y/noStaticElementInteractions: backdrop dismisses dialog on pointer click; Escape closes via keyboard listener.
+        <div
+          className="mossline-shortcuts-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setShortcutsOpen(false);
+          }}
+        >
+          <div
+            className="mossline-shortcuts-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Keyboard shortcuts"
+          >
+            <header className="mossline-shortcuts-header">
+              <h2>Keyboard shortcuts</h2>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Close shortcuts"
+                onClick={() => setShortcutsOpen(false)}
+              >
+                <IconCrossSmall size={16} />
+              </button>
+            </header>
+            <dl className="mossline-shortcuts-list">
+              <div>
+                <dt>Command palette &amp; message search</dt>
+                <dd>{primaryShortcutLabel("K")} or /</dd>
+              </div>
+              <div>
+                <dt>Find in current conversation</dt>
+                <dd>{primaryShortcutLabel("F")}</dd>
+              </div>
+              <div>
+                <dt>Switch to agent 1–9</dt>
+                <dd>{primaryShortcutLabel("1")}–9</dd>
+              </div>
+              <div>
+                <dt>Previous / next agent</dt>
+                <dd>⌥↑ / ⌥↓</dd>
+              </div>
+              <div>
+                <dt>Next unread conversation</dt>
+                <dd>{primaryShortcutLabel("⇧U")}</dd>
+              </div>
+              <div>
+                <dt>Toggle sidebar</dt>
+                <dd>{primaryShortcutLabel("B")}</dd>
+              </div>
+              <div>
+                <dt>Toggle computer view</dt>
+                <dd>{primaryShortcutLabel("⇧B")}</dd>
+              </div>
+              <div>
+                <dt>Open settings</dt>
+                <dd>{primaryShortcutLabel(",")}</dd>
+              </div>
+              <div>
+                <dt>Show keyboard shortcuts</dt>
+                <dd>{primaryShortcutLabel("/")} or ?</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
       )}
     </div>
   );

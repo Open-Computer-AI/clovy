@@ -59,9 +59,11 @@ export function AgentsStep(props: Props) {
   ];
   const anyConnected = onboardingAgents.some((id) => agentConnected(id, input));
   const dotCount = dotIds(input.connections).filter((id) => input.connections[id]?.ready).length;
+  const foAccountCount = input.fo?.accounts?.length ?? (input.fo?.signedIn ? 1 : 0);
+  const grokAccountCount = input.grokAccounts?.length ?? (agentConnected("grok", input) ? 1 : 0);
 
   function expanded(id: OnboardingAgent) {
-    const { connections, fo } = input;
+    const { connections, fo, grokAccounts } = input;
     switch (id) {
       case "fo":
         return (
@@ -77,7 +79,14 @@ export function AgentsStep(props: Props) {
           <DotAccounts ids={dotIds(connections)} connections={connections} recheck={recheck} />
         );
       case "grok":
-        return <GrokSignIn connections={connections} recheck={recheck} face={props.face("grok")} />;
+        return (
+          <GrokSignIn
+            connections={connections}
+            grokAccounts={grokAccounts}
+            recheck={recheck}
+            face={props.face("grok")}
+          />
+        );
       case "instinct":
         return (
           <>
@@ -129,17 +138,31 @@ export function AgentsStep(props: Props) {
         {onboardingAgents.map((id) => {
           const name = agentInfo(id, []).name;
           const route = connectedRoute(id, input);
-          // Dot can have one ChatGPT account per Dot, so its row stays open
-          // for adding the next one; every other agent is connect-only.
-          const addsMore = id === "dot";
+          // Dot, Grok, and Fo all support unlimited accounts, so their rows stay
+          // expandable to add as many accounts as you want right in onboarding.
+          const addsMore = id === "dot" || id === "grok" || id === "fo";
           const isOpen = opened === id && (!route || addsMore);
+          const connectedDetail =
+            id === "dot" && dotCount > 1
+              ? `${dotCount} ChatGPT accounts`
+              : id === "grok" && grokAccountCount > 1
+                ? `${grokAccountCount} Grok accounts`
+                : id === "fo" && route === "Fo account" && foAccountCount > 1
+                  ? `${foAccountCount} Fo accounts`
+                  : route;
           const status = route
-            ? `Connected · ${id === "dot" && dotCount > 1 ? `${dotCount} ChatGPT accounts` : route}`
+            ? `Connected · ${connectedDetail}`
             : id === "instinct" && props.slackDeferred
               ? "Slack after setup"
               : "Not connected";
           const bodyId = `mossline-onboarding-${id}-body`;
           const action = isOpen ? "Close" : route ? "Add account" : "Connect";
+          const addAriaLabel =
+            id === "dot"
+              ? "Add a ChatGPT account"
+              : id === "grok"
+                ? "Add a Grok account"
+                : "Add a Fo account";
           return (
             <li key={id} className="mossline-onboarding-agent" data-open={isOpen || undefined}>
               <div className="mossline-onboarding-agent-head">
@@ -161,9 +184,7 @@ export function AgentsStep(props: Props) {
                     className="primary-action mossline-onboarding-agent-action"
                     aria-expanded={isOpen}
                     aria-controls={bodyId}
-                    aria-label={
-                      action === "Add account" ? "Add a ChatGPT account" : `${action} ${name}`
-                    }
+                    aria-label={action === "Add account" ? addAriaLabel : `${action} ${name}`}
                     onClick={() => setOpened(isOpen ? null : id)}
                   >
                     {action}

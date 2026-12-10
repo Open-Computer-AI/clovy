@@ -107,7 +107,11 @@ describe("Fo chat history page", () => {
   it("lists every chat with how it reached Fo", async () => {
     await shown();
     expect(screen.getByRole("heading", { name: "Chat history" })).toBeTruthy();
-    expect(mocks.request).toHaveBeenCalledWith("/api/fo/history");
+    expect(mocks.request).toHaveBeenCalledWith(
+      "/api/fo/history",
+      undefined,
+      expect.any(AbortSignal),
+    );
     const row = screen.getByRole("button", { name: /^Term change request/ });
     expect(within(row).getByText("Email")).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Casual acknowledgment/ }).textContent).toContain(
@@ -132,7 +136,7 @@ describe("Fo chat history page", () => {
   it("opens a chat", async () => {
     const { open } = await shown();
     fireEvent.click(screen.getByRole("button", { name: /^Term change request/ }));
-    expect(open).toHaveBeenCalledWith("fo-mail");
+    expect(open).toHaveBeenCalledWith(listed[0]);
   });
 
   it("pins and unpins through Fo", async () => {

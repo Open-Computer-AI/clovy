@@ -30,7 +30,25 @@ function managed(command, args, env = process.env) {
 
 function cleanup() {
   ending = true;
-  for (const child of children) child.kill("SIGTERM");
+  for (const child of children) {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      /* Child already exited. */
+    }
+  }
+  if (children.size > 0) {
+    const force = setTimeout(() => {
+      for (const child of children) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* Child already exited. */
+        }
+      }
+    }, 2500);
+    force.unref();
+  }
 }
 
 async function checkPort(port) {

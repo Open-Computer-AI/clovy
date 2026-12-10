@@ -28,40 +28,91 @@ export type DotCallEvents = {
   onSpeaking: (speaking: boolean) => void;
   /** The connection dropped on its own (not a hang-up). */
   onLost: () => void;
+  /** Playback was blocked or failed. */
+  onAudioError?: (message: string) => void;
 };
 
-function post<T>(agentId: string, action: "start" | "attach" | "stop", body: object) {
-  return inboxRequest<T>(`/api/${agentId}/voice/${action}`, body);
+function post<T>(
+  agentId: string,
+  action: "start" | "attach" | "stop",
+  body: object,
+  signal?: AbortSignal,
+) {
+  return inboxRequest<T>(`/api/${agentId}/voice/${action}`, body, signal);
+}
+
+function postKeepalive(agentId: string, action: "stop", body: object) {
+  return fetch(`/api/${agentId}/voice/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    keepalive: true,
+  }).catch(() => {});
 }
 
 /** Resolve once ICE gathering finishes, or after a short wait (ChatGPT
  * takes one offer, so it should carry the candidates we have). */
-function gathered(peer: RTCPeerConnection) {
+function gathered(peer: RTCPeerConnection, signal?: AbortSignal) {
   if (peer.iceGatheringState === "complete") return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const timer = window.setTimeout(resolve, 2500);
-    peer.addEventListener("icegatheringstatechange", () => {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("Voice call was cancelled."));
+      return;
+    }
+    const onAbort = () => {
+      cleanup();
+      reject(new Error("Voice call was cancelled."));
+    };
+    const onChange = () => {
       if (peer.iceGatheringState !== "complete") return;
-      window.clearTimeout(timer);
+      cleanup();
       resolve();
-    });
+    };
+    const timer = window.setTimeout(() => {
+      cleanup();
+      resolve();
+    }, 2500);
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      peer.removeEventListener("icegatheringstatechange", onChange);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    peer.addEventListener("icegatheringstatechange", onChange);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
 /** Wait for the media connection, failing if it can't be made. */
-function connected(peer: RTCPeerConnection) {
+function connected(peer: RTCPeerConnection, signal?: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
-    const timer = window.setTimeout(() => reject(new Error("Dot did not answer the call.")), 20000);
+    if (signal?.aborted) {
+      reject(new Error("Voice call was cancelled."));
+      return;
+    }
+    const onAbort = () => {
+      cleanup();
+      reject(new Error("Voice call was cancelled."));
+    };
     const check = () => {
       if (peer.connectionState === "connected") {
-        window.clearTimeout(timer);
+        cleanup();
         resolve();
       } else if (peer.connectionState === "failed" || peer.connectionState === "closed") {
-        window.clearTimeout(timer);
+        cleanup();
         reject(new Error("The call to Dot could not connect."));
       }
     };
+    const timer = window.setTimeout(() => {
+      cleanup();
+      reject(new Error("Dot did not answer the call."));
+    }, 20000);
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      peer.removeEventListener("connectionstatechange", check);
+      signal?.removeEventListener("abort", onAbort);
+    };
     peer.addEventListener("connectionstatechange", check);
+    signal?.addEventListener("abort", onAbort, { once: true });
     check();
   });
 }
@@ -71,6 +122,7 @@ export async function openDotCall(
   stream: MediaStream,
   audio: AudioContext,
   events: DotCallEvents,
+  signal?: AbortSignal,
 ): Promise<DotCall> {
   const peer = new RTCPeerConnection();
   const player = new Audio();
@@ -87,6 +139,7 @@ export async function openDotCall(
     closed: false,
   };
   try {
+    if (signal?.aborted) throw new Error("Voice call was cancelled.");
     for (const track of stream.getAudioTracks()) peer.addTrack(track, stream);
     const input = audio.createMediaStreamSource(stream);
     call.inputLevel = audio.createAnalyser();
@@ -96,7 +149,13 @@ export async function openDotCall(
     peer.addEventListener("track", ({ streams: [remote] }) => {
       if (!remote || call.closed) return;
       player.srcObject = remote;
-      void player.play().catch(() => {});
+      void player.play().catch(() => {
+        if (!call.closed) {
+          events.onAudioError?.(
+            "Clovy could not play Dot's audio. Click anywhere or check sound output.",
+          );
+        }
+      });
       // Only for the loudness meter; the element does the playing.
       call.outputLevel = audio.createAnalyser();
       call.outputLevel.fftSize = 512;
@@ -117,19 +176,19 @@ export async function openDotCall(
     });
 
     await peer.setLocalDescription(await peer.createOffer());
-    await gathered(peer);
+    await gathered(peer, signal);
     const offer = peer.localDescription?.sdp;
     if (!offer) throw new Error("Clovy could not prepare the call.");
-    const started = await post<Started>(agentId, "start", { offer });
+    const started = await post<Started>(agentId, "start", { offer }, signal);
     call.callId = started.callId;
-    if (call.closed) throw new Error("Voice call was cancelled.");
+    if (call.closed || signal?.aborted) throw new Error("Voice call was cancelled.");
     await peer.setRemoteDescription({ type: "answer", sdp: started.answer });
-    await connected(peer);
+    await connected(peer, signal);
     call.startedAt = Date.now();
     // Bring Dot itself into the call unless ChatGPT already did. Dot can
     // already talk before this finishes, so the call doesn't wait for it.
     if (started.attachmentOwner !== "voice-backend") {
-      void post(agentId, "attach", { callId: call.callId }).catch(() => {});
+      void post(agentId, "attach", { callId: call.callId }, signal).catch(() => {});
     }
     peer.addEventListener("connectionstatechange", () => {
       if (
@@ -146,7 +205,7 @@ export async function openDotCall(
   }
 }
 
-export async function closeDotCall(call: DotCall) {
+export async function closeDotCall(call: DotCall, keepalive = false) {
   if (call.closed) return;
   call.closed = true;
   call.player.pause();
@@ -160,6 +219,10 @@ export async function closeDotCall(call: DotCall) {
     const durationMs = call.startedAt ? Date.now() - call.startedAt : 0;
     // ChatGPT may still be bringing Dot into the call; the hang-up is
     // already done here, so don't make the caller wait for ChatGPT to agree.
-    void post(call.agentId, "stop", { callId: call.callId, durationMs }).catch(() => {});
+    if (keepalive) {
+      void postKeepalive(call.agentId, "stop", { callId: call.callId, durationMs });
+    } else {
+      void post(call.agentId, "stop", { callId: call.callId, durationMs }).catch(() => {});
+    }
   }
 }

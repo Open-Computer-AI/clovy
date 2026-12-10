@@ -60,12 +60,23 @@ ENGINE_MIME = {
 
 
 def _files(header, prefix=''):
-    for name, entry in header.get('files', {}).items():
+    if not isinstance(header, dict):
+        return
+    files = header.get('files')
+    if not isinstance(files, dict):
+        return
+    for name, entry in files.items():
+        if not isinstance(name, str) or not isinstance(entry, dict):
+            continue
         path = f'{prefix}/{name}' if prefix else name
         if 'files' in entry:
             yield from _files(entry, path)
-        elif 'offset' in entry and not entry.get('unpacked'):
-            yield path, int(entry['offset']), int(entry['size'])
+        elif 'offset' in entry and 'size' in entry and not entry.get('unpacked'):
+            offset = int(entry['offset'])
+            size = int(entry['size'])
+            if offset < 0 or size < 0:
+                continue
+            yield path, offset, size
 
 
 def _open_asar_header(archive):
@@ -105,10 +116,13 @@ def read_catalog(asar=ASAR):
         data_start, header = _open_asar_header(archive)
 
         def read(offset, size, limit):
-            if size > limit:
+            if offset < 0 or size < 0 or size > limit:
                 raise ValueError('ChatGPT app bundle entry is too large')
             archive.seek(data_start + offset)
-            return archive.read(size)
+            data = archive.read(size)
+            if len(data) != size:
+                raise ValueError('ChatGPT app bundle entry is truncated')
+            return data
 
         catalog, portraits, bundles = None, {}, set()
         for path, offset, size in _files(header):
@@ -163,11 +177,11 @@ class Characters:
             if self.stamp != stamp:
                 try:
                     self.catalog = read_catalog(path)
-                except (OSError, ValueError, KeyError, struct.error):
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, struct.error):
                     self.catalog = ([], {}, None)
                 try:
                     self.engine = read_engine_index(path)
-                except (OSError, ValueError, KeyError, struct.error):
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, struct.error):
                     self.engine = (0, None, {})
                 self.active_asar = path
                 self.stamp = stamp

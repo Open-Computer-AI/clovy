@@ -120,6 +120,10 @@ export function flyFamily(
       if (!target) return [];
       const clone = source.element.cloneNode(true) as HTMLElement;
       clone.removeAttribute("data-responding");
+      // Strip live WebGL iframes (show fallback img) and duplicate SVG IDs from clones.
+      for (const frameNode of clone.querySelectorAll("iframe")) frameNode.remove();
+      for (const withId of clone.querySelectorAll("[id]")) withId.removeAttribute("id");
+      clone.removeAttribute("data-ready");
       Object.assign(clone.style, {
         position: "absolute",
         margin: "0",

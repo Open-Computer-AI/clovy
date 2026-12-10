@@ -7,10 +7,12 @@ the bridge's own cookie sign-in. Tokens never appear in errors or logs.
 """
 
 import base64
+from contextlib import nullcontext
 from http.client import HTTPException
 import http.cookiejar
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -163,7 +165,11 @@ class CodexOAuth:
 
 
 def _website_opener():
-    return build_opener(ProxyHandler(getproxies_environment()), HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    return build_opener(
+        ProxyHandler(getproxies_environment()),
+        NoRedirect(),
+        HTTPCookieProcessor(http.cookiejar.CookieJar()),
+    )
 
 
 def website_session(access_token, opener_factory=None, clock=time.time):
@@ -217,10 +223,17 @@ class Vault:
 
     LINE_LIMIT = 4000
     NOT_FOUND = 44  # errSecItemNotFound, as `security` exits
+    SAFE_LOGIN = re.compile(r'[A-Za-z0-9._-]{1,128}')
 
     def __init__(self, run=subprocess.run, fallback_path=None):
         self.run = run
         self.fallback_path = Path(fallback_path) if fallback_path else SUPPORT / 'dot' / 'tokens.json'
+        self.lock = threading.Lock()
+
+    @classmethod
+    def _validate_login(cls, login):
+        if not isinstance(login, str) or not cls.SAFE_LOGIN.fullmatch(login):
+            raise SignInError(KEYCHAIN)
 
     def _read_fallback(self):
         try:
@@ -231,8 +244,11 @@ class Vault:
 
     def load(self, login):
         """The saved tokens, None when there is no item, SignInError when Keychain cannot be read."""
+        if not isinstance(login, str) or not self.SAFE_LOGIN.fullmatch(login):
+            return None
         if sys.platform != 'darwin':
-            entry = self._read_fallback().get(login)
+            with self.lock:
+                entry = self._read_fallback().get(login)
             return entry if isinstance(entry, dict) else None
         try:
             found = self.run(['/usr/bin/security', 'find-generic-password', '-a', login, '-s', KEYCHAIN_SERVICE,
@@ -250,15 +266,17 @@ class Vault:
         return tokens if isinstance(tokens, dict) else None
 
     def save(self, login, tokens):
+        self._validate_login(login)
         kept = {'refresh_token': tokens.get('refresh_token')}
         if not kept['refresh_token']:
             raise SignInError(KEYCHAIN)
         if sys.platform != 'darwin':
             try:
-                saved = self._read_fallback()
-                saved[login] = kept
-                self.fallback_path.parent.mkdir(parents=True, exist_ok=True)
-                write_private(self.fallback_path, saved)
+                with self.lock:
+                    saved = self._read_fallback()
+                    saved[login] = kept
+                    self.fallback_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    write_private(self.fallback_path, saved)
             except OSError:
                 raise SignInError(KEYCHAIN) from None
             return
@@ -274,13 +292,16 @@ class Vault:
             raise SignInError(KEYCHAIN) from None
 
     def clear(self, login):
+        if not isinstance(login, str) or not self.SAFE_LOGIN.fullmatch(login):
+            return
         if sys.platform != 'darwin':
-            saved = self._read_fallback()
-            if saved.pop(login, None) is not None:
-                try:
-                    write_private(self.fallback_path, saved)
-                except OSError:
-                    pass
+            with self.lock:
+                saved = self._read_fallback()
+                if saved.pop(login, None) is not None:
+                    try:
+                        write_private(self.fallback_path, saved)
+                    except OSError:
+                        pass
             return
         try:
             self.run(['/usr/bin/security', 'delete-generic-password', '-a', login, '-s', KEYCHAIN_SERVICE],
@@ -389,17 +410,25 @@ class DotSignIn:
         return {login['id']: (login.get('state') or {}).get('state_event')
                 for login in self.matrix.provision('/whoami')['logins']}
 
+    def _attention_lock(self):
+        return getattr(self.matrix, 'accounts_lock', None) or nullcontext()
+
     def _gone(self, login):
         with self.lock:
             return login in self.removed
 
-    def _link(self, access, source, relinking=False):
+    def _link(self, access, source, relinking=False, still_wanted=None):
         """Sign the bridge in with this token. A re-link checks, under the bridge's
         sign-in lock, that the account was not removed meanwhile; a sign-in the
         person started on purpose brings a removed account back."""
         login = login_id(access)
         session = self.website(access)
-        wanted = (lambda: not self._gone(login)) if relinking else None
+        if still_wanted is not None:
+            wanted = still_wanted
+        elif relinking:
+            wanted = lambda: not self._gone(login)
+        else:
+            wanted = None
         result = self.matrix.sign_in(session['access_token'], session['session_token'], still_wanted=wanted)
         login = result['loginId']
         with self.lock:
@@ -412,7 +441,8 @@ class DotSignIn:
             self.retry.pop(login, None)
             if source == 'mac':
                 self.unsaved.pop(login, None)
-        self.matrix.attention.pop(login, None)
+        with self._attention_lock():
+            self.matrix.attention.pop(login, None)
         return {'loginId': login, 'added': bool(result.get('added'))}
 
     def _refuse_while_window_open(self):
@@ -486,12 +516,21 @@ class DotSignIn:
             if not login or not tokens.get('refresh_token'):
                 raise SignInError(REFUSED)
             self._keep(login, tokens)
-            result = self._link(tokens['access_token'], 'device')
+            result = self._link(
+                tokens['access_token'], 'device',
+                still_wanted=lambda: self._device_active(turn),
+            )
         except Exception as error:  # noqa: BLE001 - every failure becomes the row's message
+            if not self._device_active(turn):
+                return
             detail = str(error) if isinstance(error, (SignInError, DotError)) else NETWORK
             self._settle(turn, {'state': 'failed', 'detail': detail})
             return
         self._settle(turn, {'state': 'linked', 'added': result['added']})
+
+    def _device_active(self, turn):
+        with self.lock:
+            return turn == self.device_turn
 
     def device_status(self):
         with self.lock:
@@ -526,7 +565,11 @@ class DotSignIn:
             self.vault.save(login, tokens)
         except SignInError:
             with self.lock:
-                self.unsaved[login] = tokens
+                if login not in self.removed:
+                    self.unsaved[login] = tokens
+            return False
+        if self._gone(login):
+            self.vault.clear(login)
             return False
         with self.lock:
             self.unsaved.pop(login, None)
@@ -541,7 +584,16 @@ class DotSignIn:
                 states = self._bridge_logins()
             except (OSError, ValueError, KeyError, TypeError):
                 return
-            for login, record in self.links.all().items():
+            links = self.links.all()
+            active = set(states) & set(links)
+            with self.lock:
+                for stale in list(self.retry):
+                    if stale not in active:
+                        self.retry.pop(stale, None)
+                for stale in list(self.unsaved):
+                    if stale not in active:
+                        self.unsaved.pop(stale, None)
+            for login, record in links.items():
                 if login in states:
                     self._check(login, record, states[login])
 
@@ -562,15 +614,21 @@ class DotSignIn:
         try:
             self.relink(login, record)
         except (Revoked, NeedsSignIn):
+            if self._gone(login):
+                return
             with self.lock:
                 self.retry[login] = {'at': float('inf'), 'wait': BACKOFF_MOST}
-            self.matrix.attention[login] = ATTENTION
+            with self._attention_lock():
+                self.matrix.attention[login] = ATTENTION
         except (SignInError, DotError, OSError, ValueError, KeyError):
+            if self._gone(login):
+                return
             wait = min(retry['wait'] * 2, BACKOFF_MOST) if retry else BACKOFF_FIRST
             with self.lock:
                 self.retry[login] = {'at': now + wait, 'wait': wait}
             if left < WARN_WITHIN:
-                self.matrix.attention[login] = ATTENTION
+                with self._attention_lock():
+                    self.matrix.attention[login] = ATTENTION
 
     def relink(self, login, record=None):
         """Sign the bridge in again for one linked account, with a newer token of the same account."""

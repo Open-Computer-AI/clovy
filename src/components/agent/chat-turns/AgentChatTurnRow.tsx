@@ -90,6 +90,7 @@ export function AgentChatTurnRow({
   media,
   quote,
   entryId,
+  highlight,
   turn,
 }: {
   activeThinkingKey?: string;
@@ -147,6 +148,8 @@ export function AgentChatTurnRow({
   quote?: ReactNode;
   /** Marks the turn's element so another turn can bring it into view. */
   entryId?: string;
+  /** Case-insensitive find-in-thread highlight query. */
+  highlight?: string;
   turn: AgentChatTurn;
 }) {
   const textParts = turn.parts.filter(
@@ -501,6 +504,7 @@ export function AgentChatTurnRow({
                   // Issue-report sessions open with the wrapped investigation
                   // prompt; the transcript shows only what the user typed.
                   markdown={markdown}
+                  highlight={highlight}
                 />
               ) : null;
             })}
@@ -563,6 +567,7 @@ export function AgentChatTurnRow({
                 {stripBrowserAccessRequest(stripAgentCliAccessRequest(part.text)) ? (
                   <MarkdownContent
                     markdown={stripBrowserAccessRequest(stripAgentCliAccessRequest(part.text))}
+                    highlight={highlight}
                     repairProse
                   />
                 ) : null}
@@ -593,6 +598,7 @@ export function AgentChatTurnRow({
                 <SmoothedStreamingMarkdown
                   markdown={stripRenderedMediaReferences(part.text, part.status === "running")}
                   running={part.status === "running"}
+                  highlight={highlight}
                   repairProse
                   onVisibleMarkdownChange={onVisibleMarkdownChange}
                 />

@@ -174,9 +174,13 @@ def identity(token):
         account, user, expires = auth.get('chatgpt_account_id'), auth.get('chatgpt_user_id'), claims.get('exp')
     except (ValueError, TypeError, AttributeError, binascii.Error):
         return None
-    if not account or not user or not expires:
+    if (not isinstance(account, str) or not account
+            or not isinstance(user, str) or not user
+            or not isinstance(expires, (int, float)) or isinstance(expires, bool) or expires <= 0):
         return None
-    return {'account': account, 'user': user, 'account_user': auth.get('chatgpt_account_user_id') or '',
+    account_user = auth.get('chatgpt_account_user_id')
+    return {'account': account, 'user': user,
+            'account_user': account_user if isinstance(account_user, str) else '',
             'expires': expires}
 
 
@@ -242,7 +246,7 @@ class DotChatGPT:
     def _read(self, room_mxid):
         """The ChatGPT room, its saved state and the sign-in behind a Matrix room."""
         try:
-            db = sqlite3.connect(self.database.as_uri() + '?mode=ro', uri=True, timeout=5)
+            db = sqlite3.connect(self.database.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)
         except sqlite3.Error as error:
             raise Refusal(404, 'Dot room not found') from error
         try:
@@ -265,7 +269,7 @@ class DotChatGPT:
 
     def _credentials(self, login):
         try:
-            db = sqlite3.connect(self.database.as_uri() + '?mode=ro', uri=True, timeout=5)
+            db = sqlite3.connect(self.database.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)
             try:
                 row = db.execute('SELECT metadata FROM user_login WHERE id = ? AND user_mxid = ?',
                                  (login, self.owner)).fetchone()
@@ -472,10 +476,14 @@ class DotChatGPT:
         payload = payload if isinstance(payload, dict) else {}
         if set(payload) - {'offer', 'callId', 'durationMs'}:
             raise Refusal(400, 'Invalid Dot voice request')
-        offer, call_id = payload.get('offer') or '', payload.get('callId') or ''
-        duration = payload.get('durationMs') or 0
+        raw_offer = payload.get('offer')
+        raw_call_id = payload.get('callId')
+        raw_duration = payload.get('durationMs')
+        offer = '' if raw_offer is None else raw_offer
+        call_id = '' if raw_call_id is None else raw_call_id
+        duration = 0 if raw_duration is None else raw_duration
         if (not isinstance(offer, str) or not isinstance(call_id, str)
-                or not isinstance(duration, int) or isinstance(duration, bool)):
+                or not isinstance(duration, int) or isinstance(duration, bool) or duration < 0):
             raise Refusal(400, 'Invalid Dot voice request')
         if action == 'start':
             if not offer or call_id:
@@ -583,21 +591,25 @@ class DotChatGPT:
     def read_history(self, session, before, deadline):
         state, room = session.state, session.profile.get('messaging_room_id') or ''
         initial = before == ''
+        baseline = state.get('baseline') or ''
         if initial:
-            before = state.get('baseline') or ''
-        try:
-            page = self.messages(session, room, 'before', before, deadline)
-        except (Upstream, Missing) as error:
-            if not initial or not missing(error):
-                raise
-            # ChatGPT can forget the message the Dot was linked at; start from the
-            # newest page instead and walk back from there.
+            before = baseline
+        if initial and not before:
             page = self.messages(session, room, 'after', '', deadline)
+        else:
+            try:
+                page = self.messages(session, room, 'before', before, deadline)
+            except (Upstream, Missing) as error:
+                if not initial or not missing(error):
+                    raise
+                # ChatGPT can forget the message the Dot was linked at; start from the
+                # newest page instead and walk back from there.
+                page = self.messages(session, room, 'after', '', deadline)
         items = list(page['items'])
         result = {'messages': [], 'before': older_cursor(page, before)}
-        if initial:
+        if initial and baseline:
             try:
-                message = self.message(session, room, state.get('baseline') or '', deadline)
+                message = self.message(session, room, baseline, deadline)
             except (Upstream, Missing) as error:
                 if not missing(error):
                     raise
@@ -649,6 +661,9 @@ class DotChatGPT:
         try:
             with self.opener.open(Request(url, headers={'User-Agent': USER_AGENT}), timeout=REQUEST_TIMEOUT) as response:
                 data = response.read(AVATAR_LIMIT + 1)
+        except HTTPError as error:
+            error.close()
+            raise Failure('Dot avatar download failed') from error
         except (OSError, ValueError, HTTPException) as error:
             raise Failure('Dot avatar download failed') from error
         if len(data) > AVATAR_LIMIT:
@@ -695,7 +710,7 @@ def older_cursor(page, before):
 
 
 def project_history(state, rows):
-    linked = instant(state.get('linked'))
+    linked = instant(state.get('linked') or None)
     linked_key = (linked[0], linked[1]) if linked else (-1 << 62, 0)
     dot, human = state.get('dot_member'), state.get('human_member')
     result, seen = [], set()
@@ -1156,13 +1171,26 @@ def image_kind(data):
         return 'image/gif', width, height
     if data[:2] == b'\xff\xd8':
         at = 2
-        while at + 4 <= len(data) and data[at] == 0xFF:
-            marker = data[at + 1]
-            length = struct.unpack('>H', data[at + 2:at + 4])[0]
-            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC) and at + 9 <= len(data):
-                height, width = struct.unpack('>HH', data[at + 5:at + 9])
+        while at + 1 < len(data):
+            while at < len(data) and data[at] != 0xFF:
+                at += 1
+            while at < len(data) and data[at] == 0xFF:
+                at += 1
+            if at >= len(data):
+                break
+            marker = data[at]
+            at += 1
+            if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+                continue
+            if at + 2 > len(data):
+                break
+            length = struct.unpack('>H', data[at:at + 2])[0]
+            if length < 2 or at + length > len(data):
+                break
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC) and at + 7 <= len(data):
+                height, width = struct.unpack('>HH', data[at + 3:at + 7])
                 return 'image/jpeg', width, height
-            at += 2 + length
+            at += length
     return None, 0, 0
 
 
@@ -1228,9 +1256,15 @@ def _decode_png(data):
             if color == 6:
                 pixels[out:out + 4] = line[p:p + 4]
             elif color == 2:
-                pixels[out:out + 4] = bytes((line[p], line[p + 1], line[p + 2], 255))
+                r, g, b = line[p], line[p + 1], line[p + 2]
+                alpha = 0 if (transparency and len(transparency) >= 6
+                              and struct.unpack('>HHH', transparency[:6]) == (r, g, b)) else 255
+                pixels[out:out + 4] = bytes((r, g, b, alpha))
             elif color == 0:
-                pixels[out:out + 4] = bytes((line[p], line[p], line[p], 255))
+                v = line[p]
+                alpha = 0 if (transparency and len(transparency) >= 2
+                              and struct.unpack('>H', transparency[:2])[0] == v) else 255
+                pixels[out:out + 4] = bytes((v, v, v, alpha))
             elif color == 4:
                 pixels[out:out + 4] = bytes((line[p], line[p], line[p], line[p + 1]))
             else:
@@ -1393,7 +1427,11 @@ def screen_answer(response):
 def voice_call(response):
     kind = response.headers.get_content_type()
     data = response.read(MAX_SDP + 1)
-    if len(data) > MAX_SDP or not data.decode(errors='replace').strip(GO_WS).startswith('v=0'):
+    try:
+        answer = data.decode('utf-8')
+    except UnicodeDecodeError as error:
+        raise Failure(f'invalid Dot voice answer ({kind})') from error
+    if len(data) > MAX_SDP or not answer.strip(GO_WS).startswith('v=0'):
         raise Failure(f'invalid Dot voice answer ({kind})')
     location = urlsplit(response.headers.get('Location') or '')
     if location.query or location.fragment or location.username or location.password:
@@ -1406,7 +1444,7 @@ def voice_call(response):
     call = unquote(location.path[len(prefix):])
     if not CALL_ID.fullmatch(call):
         raise Failure('invalid Dot voice call ID')
-    return {'answer': data.decode(), 'callId': call,
+    return {'answer': answer, 'callId': call,
             'attachmentOwner': response.headers.get('OpenAI-Voice-Attachment-Owner') or 'client'}
 
 

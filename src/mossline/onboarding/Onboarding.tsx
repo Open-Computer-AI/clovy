@@ -11,7 +11,7 @@ import {
 } from "./connected";
 
 type Step = "welcome" | "agents" | "ready";
-type Target = AgentId | "instinctSlack" | null;
+type Target = AgentId | "instinctSlack" | "foHistory" | null;
 const FACE_STAGGER_MS = 120;
 
 function reducedMotion() {
@@ -115,7 +115,14 @@ export function Onboarding({
           recheck={recheck}
           slackDeferred={slackDeferred}
           onDeferSlack={() => setSlackDeferred(true)}
-          onBack={() => setStep("welcome")}
+          onBack={() => {
+            try {
+              localStorage.removeItem("mossline:onboardingStep");
+            } catch {
+              // Storage unavailable.
+            }
+            setStep("welcome");
+          }}
           onContinue={() => setStep("ready")}
         />
       )}

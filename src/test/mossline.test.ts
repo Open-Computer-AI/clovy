@@ -2,6 +2,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Mossline } from "../mossline/App";
+import { ErrorBoundary } from "../mossline/ErrorBoundary";
+import { GrokAvatar } from "../mossline/GrokAvatar";
 import { linkify, slackMarkdown, slackPlain } from "../mossline/slackFormat";
 import {
   matchesAgent,
@@ -1382,5 +1384,168 @@ describe("Fo account chats in the sidebar", () => {
     );
     fireEvent.contextMenu(within(inbox).getByRole("button", { name: /Pinned plan/ }));
     expect(screen.getByRole("menuitem", { name: "Unpin" })).toBeVisible();
+  });
+
+  it("opens an older Fo chat from Chat history without hijacking it away", async () => {
+    const olderChat = {
+      id: "fo-old" as const,
+      name: "Archived taxes",
+      kind: "chat" as const,
+      pinned: false,
+      at: "2026-04-01T12:00:00Z",
+    };
+    const topChats = [
+      {
+        id: "fo-a" as const,
+        name: "Groceries",
+        kind: "chat" as const,
+        pinned: false,
+        at: "2026-04-12T12:00:00Z",
+      },
+      {
+        id: "fo-b" as const,
+        name: "Flights",
+        kind: "chat" as const,
+        pinned: false,
+        at: "2026-04-11T12:00:00Z",
+      },
+      {
+        id: "fo-c" as const,
+        name: "Dentist",
+        kind: "chat" as const,
+        pinned: false,
+        at: "2026-04-10T12:00:00Z",
+      },
+    ];
+    localStorage.removeItem("mossline:mode");
+    const ready = { label: "Connected", ready: true };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path.startsWith("/api/status")) {
+          return Response.json({
+            statuses: Object.fromEntries(topChats.map((row) => [row.id, ready])),
+            fo: { route: "account", signedIn: true, account: "Sam", chats: topChats },
+          });
+        }
+        if (path === "/api/fo/history") return Response.json({ chats: [...topChats, olderChat] });
+        if (path === "/api/messages/fo-old") {
+          return Response.json([
+            {
+              id: "m1",
+              self: false,
+              text: "Found your archived tax return",
+              timestamp: "2026-04-01T12:01:00Z",
+            },
+          ]);
+        }
+        return Response.json([]);
+      }),
+    );
+    render(createElement(Mossline));
+    const inbox = screen.getByRole("navigation", { name: "Inbox" });
+    fireEvent.click(await within(inbox).findByRole("button", { name: "View all Fo chats" }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Archived taxes/ }));
+    expect(await screen.findByText("Found your archived tax return")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Edit Archived taxes" })).toBeVisible();
+  });
+});
+
+describe("Clovy stability and UX upgrades", () => {
+  it("keeps Instinct · Slack accessible when Instinct is inside a custom sidebar group", () => {
+    localStorage.setItem(
+      "mossline:agentGroups",
+      JSON.stringify([{ id: "g-work", name: "Work", members: ["instinct"] }]),
+    );
+    localStorage.setItem("mossline:sidebarFolds", JSON.stringify({ "group:g-work": false }));
+    render(createElement(Mossline));
+    const slackBtn = screen.getByRole("button", { name: "Instinct · Slack" });
+    expect(slackBtn).toBeVisible();
+    fireEvent.click(slackBtn);
+    expect(screen.getByRole("navigation", { name: "Slack threads" })).toBeVisible();
+  });
+
+  it("preserves inline and fenced code in slackMarkdown and linkify, and splits labels on first pipe", () => {
+    const md = slackMarkdown(
+      "Check `*not-bold*` and ```\n_keep_literal_\n``` and <https://example.com|Docs | v2>",
+    );
+    expect(md).toContain("`*not-bold*`");
+    expect(md).toContain("_keep_literal_");
+    expect(md).toContain("[Docs | v2](https://example.com)");
+
+    const linked = linkify("Visit https://example.com and `https://code.example.com`");
+    expect(linked).toContain("[example.com](https://example.com)");
+    expect(linked).toContain("`https://code.example.com`");
+  });
+
+  it("recovers from a component render crash inside ErrorBoundary", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    let shouldThrow = true;
+    function Flaky() {
+      if (shouldThrow) throw new Error("Simulated panel crash");
+      return createElement("p", null, "Recovered cleanly");
+    }
+    try {
+      render(
+        createElement(
+          ErrorBoundary,
+          { compact: true, fallbackTitle: "Panel error" },
+          createElement(Flaky),
+        ),
+      );
+      expect(screen.getByRole("alert")).toHaveTextContent("Simulated panel crash");
+      shouldThrow = false;
+      fireEvent.click(screen.getByRole("button", { name: /Try again/i }));
+      expect(screen.getByText("Recovered cleanly")).toBeVisible();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("opens Cmd+K command palette with Actions and Cmd+F in-thread find bar", () => {
+    render(createElement(Mossline));
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const palette = screen.getByRole("dialog", { name: "Search" });
+    expect(palette).toBeVisible();
+    expect(within(palette).getByText("Actions")).toBeVisible();
+    expect(within(palette).getByRole("button", { name: /Keyboard shortcuts/ })).toBeVisible();
+    expect(within(palette).getByRole("button", { name: /Add Dot account/ })).toBeVisible();
+    expect(within(palette).getByRole("button", { name: /Add Grok account/ })).toBeVisible();
+    expect(within(palette).getByRole("button", { name: /Add Fo account/ })).toBeVisible();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    const findInput = screen.getByRole("searchbox", { name: "Find in thread" });
+    expect(findInput).toBeVisible();
+    fireEvent.keyDown(findInput, { key: "Escape" });
+    expect(screen.queryByRole("searchbox", { name: "Find in thread" })).toBeNull();
+  });
+
+  it("renders GrokAvatar with visible silver-white ink in dark mode instead of pitch black", async () => {
+    const prevTheme = document.documentElement.dataset.theme;
+    try {
+      document.documentElement.dataset.theme = "dark";
+      const { container } = render(
+        createElement(GrokAvatar, {
+          shape: "blob",
+          color: "black",
+        }),
+      );
+      const wrap = container.querySelector('[data-shape="blob"]') as HTMLElement;
+      expect(wrap).toBeTruthy();
+      expect(wrap).toHaveStyle({ color: "rgb(228, 228, 231)" });
+
+      // Switching back to light mode restores black ink reactively.
+      await act(async () => {
+        document.documentElement.dataset.theme = "light";
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(wrap).toHaveStyle({ color: "rgb(0, 0, 0)" });
+      });
+    } finally {
+      if (prevTheme === undefined) delete document.documentElement.dataset.theme;
+      else document.documentElement.dataset.theme = prevTheme;
+    }
   });
 });

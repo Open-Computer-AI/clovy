@@ -75,6 +75,9 @@ export function DotAccounts({
   recheckRef.current = recheck;
   const choosingRef = useRef(choosing);
   choosingRef.current = choosing;
+  const copyTimer = useRef<ReturnType<typeof setTimeout>>();
+
+  useEffect(() => () => clearTimeout(copyTimer.current), []);
 
   // The account on this Mac, asked again whenever the list of accounts changes
   // or an account's "Sign in again" choices open (it may have just signed out).
@@ -94,10 +97,15 @@ export function DotAccounts({
   useEffect(() => {
     if (device.state !== "pending") return;
     let live = true;
-    const timer = window.setInterval(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = () => {
       void deviceStatus()
         .then((next) => {
-          if (!live || next.state === "pending") return;
+          if (!live) return;
+          if (next.state === "pending") {
+            timer = setTimeout(poll, 2000);
+            return;
+          }
           setDevice({ state: "idle" });
           if (next.state === "linked") {
             setInfo(choosingRef.current && next.added ? ADDED_ELSEWHERE : "");
@@ -112,10 +120,11 @@ export function DotAccounts({
           setDevice({ state: "idle" });
           setNotice(error instanceof Error ? error.message : "ChatGPT sign-in did not finish.");
         });
-    }, 2000);
+    };
+    timer = setTimeout(poll, 2000);
     return () => {
       live = false;
-      window.clearInterval(timer);
+      clearTimeout(timer);
     };
   }, [device.state]);
 
@@ -166,7 +175,8 @@ export function DotAccounts({
     try {
       await navigator.clipboard.writeText(device.code);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
+      clearTimeout(copyTimer.current);
+      copyTimer.current = setTimeout(() => setCopied(false), 1600);
     } catch {
       setNotice("Could not copy the code. Type it on the OpenAI page instead.");
     }
@@ -223,29 +233,34 @@ export function DotAccounts({
       )}
       {device.state === "pending" ? (
         <li key={`${key}-code`} className="mossline-account mossline-account-code">
-          <span className="mossline-account-face" aria-hidden="true">
-            <IconPlusSmall size={18} />
-          </span>
-          <div className="mossline-account-text">
-            <strong className="mossline-account-code-text">{device.code}</strong>
-            <span className="mossline-account-detail">{deviceLine(device)}</span>
-          </div>
-          <div className="mossline-account-actions">
+          <div className="mossline-code-header">
+            <strong className="mossline-account-code-text" title={device.code}>
+              {device.code}
+            </strong>
             <HoverTip tip={copied ? "Copied" : "Copy code"} compact>
               <button
-                className="mossline-account-remove mossline-account-copy"
+                className="primary-action mossline-account-copy"
                 type="button"
                 aria-label="Copy code"
                 onClick={copyCode}
               >
                 {copied ? (
-                  <IconCheckmark1Small size={16} aria-hidden />
+                  <>
+                    <IconCheckmark1Small size={14} aria-hidden />
+                    <span>Copied</span>
+                  </>
                 ) : (
-                  <IconSquareBehindSquare1 size={16} aria-hidden />
+                  <>
+                    <IconSquareBehindSquare1 size={14} aria-hidden />
+                    <span>Copy</span>
+                  </>
                 )}
               </button>
             </HoverTip>
-            <button className="primary-action" type="button" onClick={reopen}>
+          </div>
+          <p className="mossline-account-detail mossline-code-detail">{deviceLine(device)}</p>
+          <div className="mossline-code-actions">
+            <button className="primary-action primary-solid" type="button" onClick={reopen}>
               Open the page again
             </button>
             <button className="primary-action" type="button" onClick={stopCode}>
@@ -302,6 +317,8 @@ export function DotAccounts({
                 className="mossline-account-face"
                 src={connection?.dotProfile?.avatar || "/agent-icons/dot.png"}
                 onError={(event) => {
+                  if (event.currentTarget.dataset.fallback) return;
+                  event.currentTarget.dataset.fallback = "1";
                   event.currentTarget.src = "/agent-icons/dot.png";
                 }}
                 alt=""

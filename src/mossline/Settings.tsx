@@ -10,6 +10,7 @@ import {
   conversationPhase,
   dotIds,
   type FoState,
+  type GrokAccountInfo,
   type InboxSync,
   type Mode,
   type Provider,
@@ -43,6 +44,7 @@ type Props = {
   provider: Provider | null;
   selectProvider: (value: Provider | null) => void;
   fo?: FoState;
+  grokAccounts?: GrokAccountInfo[];
   /** An agent's avatar as the sidebar draws it. */
   avatar?: (id: AgentId) => ReactNode;
   /** Settings' "Show onboarding again"; live connections only. */
@@ -165,9 +167,11 @@ function LiveSetup({
   recheck,
   back,
   fo,
+  grokAccounts,
   avatar,
 }: {
   fo?: FoState;
+  grokAccounts?: GrokAccountInfo[];
   avatar?: (id: AgentId) => ReactNode;
   id: Provider;
   beeper: string;
@@ -192,17 +196,22 @@ function LiveSetup({
         title={providers[id].label}
         subtitle={
           id === "grok"
-            ? "Uses the Grok sign-in already on this Mac, or sign in here."
+            ? "Connect as many Grok accounts as you want — every bot appears in Clovy."
             : id === "imessage"
               ? "Link the chats you already use in Apple Messages on this Mac."
               : id === "fo"
-                ? "Choose how Fo reaches Clovy."
-                : "One Dot for each ChatGPT account you sign in with."
+                ? "Connect one or many Fo accounts, or use iMessage."
+                : "One Dot for each ChatGPT account you sign in with — add as many as you want."
         }
       >
         {id === "fo" && <FoAccount fo={fo} recheck={recheck} />}
         {id === "grok" && (
-          <GrokSignIn connections={connections} recheck={recheck} face={avatar?.("grok")} />
+          <GrokSignIn
+            connections={connections}
+            grokAccounts={grokAccounts}
+            recheck={recheck}
+            face={avatar?.("grok")}
+          />
         )}
         {id === "dot" && (
           <DotAccounts ids={targets} connections={connections} open={open} recheck={recheck} />
@@ -282,6 +291,7 @@ export function Settings(props: Props) {
         recheck={props.recheck}
         back={back}
         fo={props.fo}
+        grokAccounts={props.grokAccounts}
         avatar={props.avatar}
       />
     );
@@ -333,20 +343,24 @@ export function Settings(props: Props) {
                     <p className="settings-row-description">
                       {id === "fo" && live
                         ? foAccount
-                          ? `Fo account${props.fo?.account ? ` · ${props.fo.account}` : ""}`
+                          ? (props.fo?.accounts?.length ?? 0) > 1
+                            ? `${props.fo?.accounts?.length} Fo accounts`
+                            : `Fo account${props.fo?.account ? ` · ${props.fo.account}` : ""}`
                           : "Through iMessage"
-                        : targets
-                            .map(
-                              (agent) =>
-                                agentInfo(
-                                  agent,
-                                  [],
-                                  props.mode === "live"
-                                    ? props.connections[agent]?.dotProfile
-                                    : undefined,
-                                ).name,
-                            )
-                            .join(" and ")}
+                        : id === "grok" && live && (props.grokAccounts?.length ?? 0) > 1
+                          ? `${props.grokAccounts?.length} Grok accounts`
+                          : targets
+                              .map(
+                                (agent) =>
+                                  agentInfo(
+                                    agent,
+                                    [],
+                                    props.mode === "live"
+                                      ? props.connections[agent]?.dotProfile
+                                      : undefined,
+                                  ).name,
+                              )
+                              .join(" and ")}
                       {connectionSummary ? ` · ${connectionSummary}` : ""}
                     </p>
                   </div>
@@ -437,7 +451,9 @@ export function Settings(props: Props) {
             <div className="settings-row">
               <div className="settings-row-info">
                 <h3 className="settings-row-title">Reply animation</h3>
-                <p className="settings-row-description">Show an orb while waiting for an agent.</p>
+                <p className="settings-row-description">
+                  Animate avatars and typing indicators while waiting for an agent.
+                </p>
               </div>
               <div className="settings-row-control">
                 <button

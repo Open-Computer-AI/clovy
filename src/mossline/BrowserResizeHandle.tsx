@@ -72,7 +72,9 @@ export function BrowserResizeHandle({
     if (!active || active.pointer !== pointer) return;
     drag.current = undefined;
     setDragging(false);
-    if (active.width !== active.startWidth) saveValue(widthPreference, `${active.width}px`);
+    if (active.width !== active.startWidth) {
+      saveValue(widthPreference, `${Math.round(active.width)}px`);
+    }
   }
 
   return (

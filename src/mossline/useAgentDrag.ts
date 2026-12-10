@@ -203,6 +203,8 @@ export function useAgentDrag({
         ghost.removeAttribute("data-agent-row");
         ghost.removeAttribute("data-flip");
         ghost.removeAttribute("id");
+        for (const frameNode of ghost.querySelectorAll("iframe")) frameNode.remove();
+        for (const withId of ghost.querySelectorAll("[id]")) withId.removeAttribute("id");
         ghost.classList.add("mossline-drag-ghost");
         ghost.setAttribute("aria-hidden", "true");
         Object.assign(ghost.style, {
@@ -246,15 +248,25 @@ export function useAgentDrag({
         finish(false);
       }
     }
+    function blur() {
+      if (drag.current) finish(false);
+    }
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
     window.addEventListener("pointercancel", cancel);
+    window.addEventListener("blur", blur);
     window.addEventListener("keydown", key, true);
     return () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("blur", blur);
       window.removeEventListener("keydown", key, true);
+      if (drag.current) {
+        drag.current.ghost?.remove();
+        drag.current = null;
+        document.documentElement.removeAttribute("data-mossline-dragging");
+      }
     };
   }, [aim, finish, list]);
 

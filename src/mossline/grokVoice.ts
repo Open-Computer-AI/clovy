@@ -89,6 +89,7 @@ function isDotCall(call: Call | DotCall): call is DotCall {
 }
 let starting = false;
 let generation = 0;
+let startAbort: AbortController | null = null;
 
 function notify() {
   for (const listener of listeners) listener();
@@ -152,13 +153,15 @@ export function useGrokVoice() {
   return useSyncExternalStore(subscribe, () => state);
 }
 
-export function voiceSupported() {
-  return Boolean(
-    typeof navigator !== "undefined" &&
-      typeof navigator.mediaDevices?.getUserMedia === "function" &&
-      typeof window !== "undefined" &&
-      "AudioWorkletNode" in window,
-  );
+export function voiceSupported(agentId?: AgentId) {
+  if (
+    typeof navigator === "undefined" ||
+    typeof navigator.mediaDevices?.getUserMedia !== "function"
+  )
+    return false;
+  if (typeof window === "undefined") return false;
+  if (agentId && isDot(agentId)) return "RTCPeerConnection" in window;
+  return "AudioWorkletNode" in window;
 }
 
 function send(call: Call, event: object) {
@@ -279,9 +282,26 @@ function bytesToBase64(buffer: ArrayBuffer) {
   return btoa(binary);
 }
 
+/** Linearly resample PCM16 little-endian audio when the host AudioContext isn't at 24 kHz. */
+function resamplePcm16(buffer: ArrayBuffer, fromRate: number, toRate: number): ArrayBuffer {
+  if (fromRate === toRate) return buffer;
+  const input = new Int16Array(buffer);
+  if (!input.length) return buffer;
+  const ratio = fromRate / toRate;
+  const outLength = Math.max(1, Math.round(input.length / ratio));
+  const out = new Int16Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const pos = i * ratio;
+    const lo = Math.floor(pos);
+    const hi = Math.min(lo + 1, input.length - 1);
+    const frac = pos - lo;
+    out[i] = Math.round(input[lo] * (1 - frac) + input[hi] * frac);
+  }
+  return out.buffer;
+}
+
 async function openAudio(call: Call) {
   if (call.capture) return;
-  if (call.audio.sampleRate !== RATE) throw new Error("Clovy could not open 24 kHz audio.");
   await call.audio.audioWorklet.addModule("/grok-voice-worklet.js");
   if (call.closed) return;
   const input = call.audio.createMediaStreamSource(call.stream);
@@ -295,7 +315,9 @@ async function openAudio(call: Call) {
   const muted = call.audio.createGain();
   muted.gain.value = 0;
   capture.port.onmessage = ({ data }: MessageEvent<ArrayBuffer>) => {
-    if (!call.closed) send(call, { type: "input_audio_buffer.append", audio: bytesToBase64(data) });
+    if (call.closed) return;
+    const pcm = resamplePcm16(data, call.audio.sampleRate, RATE);
+    send(call, { type: "input_audio_buffer.append", audio: bytesToBase64(pcm) });
   };
   input.connect(capture);
   const inputLevel = call.audio.createAnalyser();
@@ -359,7 +381,7 @@ async function handleEvent(call: Call, event: RealtimeEvent) {
   }
 }
 
-async function closeCall(call: Call) {
+async function closeCall(call: Call, keepalive = false) {
   if (call.closed) return;
   call.closed = true;
   window.clearTimeout(call.greetTimer);
@@ -372,7 +394,16 @@ async function closeCall(call: Call) {
   for (const track of call.stream.getTracks()) track.stop();
   if (call.socket && call.socket.readyState < WebSocket.CLOSING) call.socket.close();
   await call.audio.close().catch(() => {});
-  await inboxRequest("/api/grok/voice/end", { callId: call.callId }).catch(() => {});
+  if (keepalive) {
+    void fetch("/api/grok/voice/end", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ callId: call.callId }),
+      keepalive: true,
+    }).catch(() => {});
+  } else {
+    await inboxRequest("/api/grok/voice/end", { callId: call.callId }).catch(() => {});
+  }
 }
 
 function connect(call: Call, setup: Setup, token: number) {
@@ -383,8 +414,22 @@ function connect(call: Call, setup: Setup, token: number) {
   if (setup.credential.model) url.searchParams.set("model", setup.credential.model);
   return new Promise<void>((resolve, reject) => {
     let configured = false;
+    let settled = false;
+    let queue = Promise.resolve();
+    const settleResolve = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeout);
+      resolve();
+    };
+    const settleReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeout);
+      reject(err);
+    };
     const timeout = window.setTimeout(
-      () => reject(new Error("Grok voice did not finish connecting.")),
+      () => settleReject(new Error("Grok voice did not finish connecting.")),
       15000,
     );
     const socket = new WebSocket(url.toString(), [
@@ -415,41 +460,47 @@ function connect(call: Call, setup: Setup, token: number) {
       },
       { once: true },
     );
-    socket.addEventListener("message", async ({ data }) => {
-      try {
-        const event = JSON.parse(String(data)) as RealtimeEvent;
-        await handleEvent(call, event);
-        if (event.type === "error" && !configured) {
-          throw new Error(call.lastError || "Grok voice rejected the session.");
-        }
-        if (event.type === "session.updated" && !configured) {
-          configured = true;
-          window.clearTimeout(timeout);
-          resolve();
-        }
-      } catch {
-        window.clearTimeout(timeout);
-        if (!configured) {
-          reject(new Error("Grok voice could not configure its audio session."));
-          return;
-        }
-        if (active === call) active = null;
-        void closeCall(call);
-        publish("error", call.agentId, "Grok voice could not continue. Start a new call.");
-      }
+    socket.addEventListener("message", ({ data }) => {
+      queue = queue
+        .then(async () => {
+          if (call.closed) return;
+          const event = JSON.parse(String(data)) as RealtimeEvent;
+          await handleEvent(call, event);
+          if (event.type === "error" && !configured) {
+            throw new Error(call.lastError || "Grok voice rejected the session.");
+          }
+          if (event.type === "session.updated" && !configured) {
+            configured = true;
+            settleResolve();
+          }
+        })
+        .catch(() => {
+          if (!configured) {
+            settleReject(new Error("Grok voice could not configure its audio session."));
+            return;
+          }
+          if (active === call) active = null;
+          void closeCall(call);
+          publish("error", call.agentId, "Grok voice could not continue. Start a new call.");
+        });
     });
     socket.addEventListener(
       "error",
       () => {
-        window.clearTimeout(timeout);
-        reject(new Error("Grok voice could not connect. Check the Nuncio sign-in and try again."));
+        settleReject(
+          new Error("Grok voice could not connect. Check the Nuncio sign-in and try again."),
+        );
       },
       { once: true },
     );
     socket.addEventListener(
       "close",
       () => {
-        window.clearTimeout(timeout);
+        if (!configured) {
+          const reason = call.lastError ? ` (${call.lastError})` : "";
+          settleReject(new Error(`Grok voice disconnected${reason}. Start a new call.`));
+          return;
+        }
         if (!call.closed && token === generation) {
           const reason = call.lastError ? ` (${call.lastError})` : "";
           void stopGrokVoice().then(() =>
@@ -462,17 +513,31 @@ function connect(call: Call, setup: Setup, token: number) {
   });
 }
 
+function createVoiceAudioContext(forDot: boolean): AudioContext {
+  if (forDot) return new AudioContext();
+  try {
+    return new AudioContext({ sampleRate: RATE });
+  } catch {
+    return new AudioContext();
+  }
+}
+
 async function start(agentId: string) {
   if (starting) return;
   starting = true;
   const token = ++generation;
+  const abort = new AbortController();
+  startAbort = abort;
   let call: Call | undefined;
   let stream: MediaStream | undefined;
   let audio: AudioContext | undefined;
   publish("connecting", agentId);
   try {
-    if (!voiceSupported()) throw new Error("This window does not support microphone calls.");
-    audio = new AudioContext({ sampleRate: RATE });
+    const dot = isDot(agentId as AgentId);
+    if (!voiceSupported(agentId as AgentId)) {
+      throw new Error("This window does not support microphone calls.");
+    }
+    audio = createVoiceAudioContext(dot);
     void audio.resume().catch(() => {});
     stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -482,12 +547,16 @@ async function start(agentId: string) {
         autoGainControl: true,
       },
     });
-    if (token !== generation) throw new Error("Voice call was cancelled.");
-    if (isDot(agentId as AgentId)) {
-      await startDot(agentId, stream, audio, token);
+    if (token !== generation || abort.signal.aborted) throw new Error("Voice call was cancelled.");
+    if (dot) {
+      await startDot(agentId, stream, audio, token, abort.signal);
       return;
     }
-    const setup = await inboxRequest<Setup>("/api/grok/voice/session", { agent: agentId });
+    const setup = await inboxRequest<Setup>(
+      "/api/grok/voice/session",
+      { agent: agentId },
+      abort.signal,
+    );
     if (Number(setup.credential.expiresAtUnixSeconds) <= Date.now() / 1000 + 5) {
       throw new Error("Grok voice credentials expired. Try again.");
     }
@@ -543,6 +612,7 @@ async function start(agentId: string) {
       );
     }
   } finally {
+    if (startAbort === abort) startAbort = null;
     if (token === generation) starting = false;
   }
 }
@@ -564,26 +634,43 @@ function settleDot(call: DotCall, turn: number) {
   check();
 }
 
-async function startDot(agentId: string, stream: MediaStream, audio: AudioContext, token: number) {
+async function startDot(
+  agentId: string,
+  stream: MediaStream,
+  audio: AudioContext,
+  token: number,
+  signal: AbortSignal,
+) {
   let call: DotCall | undefined;
   // Dot greets as soon as the call connects, possibly before it's ours to show.
   let speaking = false;
-  call = await openDotCall(agentId, stream, audio, {
-    onSpeaking(now) {
-      speaking = now;
-      if (now) dotTurn++;
-      if (!call || active !== call) return;
-      if (now) publish("speaking", agentId);
-      else settleDot(call, dotTurn);
+  call = await openDotCall(
+    agentId,
+    stream,
+    audio,
+    {
+      onSpeaking(now) {
+        speaking = now;
+        if (now) dotTurn++;
+        if (!call || active !== call) return;
+        if (now) publish("speaking", agentId);
+        else settleDot(call, dotTurn);
+      },
+      onLost() {
+        if (!call || active !== call) return;
+        void stopGrokVoice().then(() =>
+          publish("error", agentId, "The call with Dot dropped. Start a new call."),
+        );
+      },
+      onAudioError(message) {
+        if (!call || active !== call) return;
+        state = { ...state, error: message };
+        notify();
+      },
     },
-    onLost() {
-      if (!call || active !== call) return;
-      void stopGrokVoice().then(() =>
-        publish("error", agentId, "The call with Dot dropped. Start a new call."),
-      );
-    },
-  });
-  if (token !== generation) {
+    signal,
+  );
+  if (token !== generation || signal.aborted) {
     await closeDotCall(call);
     throw new Error("Voice call was cancelled.");
   }
@@ -591,12 +678,14 @@ async function startDot(agentId: string, stream: MediaStream, audio: AudioContex
   publish(speaking ? "speaking" : "listening", agentId);
 }
 
-export async function stopGrokVoice() {
+export async function stopGrokVoice(keepalive = false) {
   generation++;
+  startAbort?.abort();
+  startAbort = null;
   starting = false;
   const call = active;
   active = null;
-  if (call) await (isDotCall(call) ? closeDotCall(call) : closeCall(call));
+  if (call) await (isDotCall(call) ? closeDotCall(call, keepalive) : closeCall(call, keepalive));
   publish("idle", null);
 }
 
@@ -620,5 +709,5 @@ export function stopGrokVoiceUnless(agentId: string) {
 }
 
 if (typeof window !== "undefined") {
-  window.addEventListener("pagehide", () => void stopGrokVoice());
+  window.addEventListener("pagehide", () => void stopGrokVoice(true));
 }

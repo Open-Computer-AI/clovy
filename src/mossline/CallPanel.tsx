@@ -147,6 +147,7 @@ export function CallPanel({
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!voice.startedAt) return;
+    setNow(Date.now());
     const tick = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(tick);
   }, [voice.startedAt]);
@@ -172,6 +173,11 @@ export function CallPanel({
         )}
       </div>
       <Waveform live={connected} />
+      {voice.error && connected && (
+        <p className="mossline-call-warning" role="alert">
+          {voice.error}
+        </p>
+      )}
       <div className="mossline-call-controls">
         <HoverTip tip={voice.micMuted ? "Unmute" : "Mute"} compact>
           <button

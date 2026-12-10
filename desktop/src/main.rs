@@ -24,7 +24,12 @@ fn active_hub() -> Option<(u16, String)> {
     let key = std::env::var("MOSS_DOT_NATIVE_KEY")
         .ok()
         .filter(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
-    Some((4391, key))
+    let port = std::env::var("MOSS_HUB_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|&port| port > 0)
+        .unwrap_or(4391);
+    Some((port, key))
 }
 
 fn generate_native_key() -> Result<String, String> {
@@ -46,10 +51,39 @@ fn pick_hub_port() -> u16 {
         .unwrap_or(4391)
 }
 
+fn hub_log_file() -> Option<std::fs::File> {
+    let home = std::env::var("HOME").ok()?;
+    #[cfg(target_os = "macos")]
+    let dir = std::path::PathBuf::from(home).join("Library/Logs/Clovy");
+    #[cfg(not(target_os = "macos"))]
+    let dir = std::path::PathBuf::from(home).join(".local/share/mossline/logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("agent-hub.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 2 * 1024 * 1024 {
+            let _ = std::fs::write(&path, b"");
+        }
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
 fn wait_for_hub(port: u16) -> Result<(), String> {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
+        if let Ok(mut slot) = HUB_CHILD.lock() {
+            if let Some(child) = slot.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(format!(
+                        "Clovy local service exited during startup ({status}). Check agent-hub.log."
+                    ));
+                }
+            }
+        }
         if let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(300)) {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
             let req = format!(
@@ -120,8 +154,12 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
     let port = pick_hub_port();
     let runtime = resources.join("runtime");
     let bundled_python = runtime.join("python").join("bin").join("python3");
-    let python = std::env::var("MOSS_PYTHON").unwrap_or_else(|_| {
-        if bundled_python.is_file() {
+    let custom_python = std::env::var("MOSS_PYTHON")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let using_bundled_python = custom_python.is_none() && bundled_python.is_file();
+    let python = custom_python.unwrap_or_else(|| {
+        if using_bundled_python {
             bundled_python.to_string_lossy().into_owned()
         } else {
             "python3".into()
@@ -137,10 +175,16 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
         .arg("--watch-stdin")
         .stdin(Stdio::piped())
         .env("PATH", enriched_path(Some(&runtime.join("bin"))))
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("MOSS_DOT_NATIVE_KEY", &key)
         .env_remove("PYTHONHOME")
         .env_remove("PYTHONPATH");
-    if bundled_python.is_file() {
+    if let Some(log) = hub_log_file() {
+        if let Ok(err_log) = log.try_clone() {
+            cmd.stdout(Stdio::from(log)).stderr(Stdio::from(err_log));
+        }
+    }
+    if using_bundled_python {
         cmd.env("PYTHONHOME", runtime.join("python"));
     } else {
         // AppImage's AppRun exports LD_LIBRARY_PATH pointing inside the mount,
@@ -235,7 +279,7 @@ async fn hub_request(
             .map_err(|_| format!("The local {name} service did not respond."))?;
         // Agent Hub says why in its JSON reply, in words meant for the person.
         let mut rest = String::new();
-        let _ = reader.take(16384).read_to_string(&mut rest);
+        let _ = reader.take(65536).read_to_string(&mut rest);
         if status.split_whitespace().nth(1) == Some("200") {
             return Ok(rest);
         }
@@ -247,21 +291,33 @@ async fn hub_request(
 
 /// The `error` text of an Agent Hub JSON reply, from its headers and body.
 fn error_text(response: &str) -> Option<String> {
-    json_text(response, "error")
+    json_text(response, "error").map(|text| text.chars().take(300).collect())
 }
 
 /// One string field of an Agent Hub JSON reply, from its headers and body.
+/// Supports both compact (`"k":"v"`) and spaced (`"k": "v"`) JSON without truncating URLs.
 fn json_text(response: &str, field: &str) -> Option<String> {
     let body = response.split_once("\r\n\r\n")?.1;
-    let key = format!("\"{field}\": \"");
-    let start = body.find(&key)? + key.len();
+    let needle = format!("\"{field}\"");
+    let mut offset = 0;
+    let start = loop {
+        let pos = body[offset..].find(&needle)? + offset;
+        let after = body[pos + needle.len()..].trim_start();
+        if let Some(after_colon) = after.strip_prefix(':') {
+            let after_val = after_colon.trim_start();
+            if let Some(quoted) = after_val.strip_prefix('"') {
+                break body.len() - quoted.len();
+            }
+        }
+        offset = pos + needle.len();
+    };
     let mut text = String::new();
     let mut chars = body[start..].chars();
     while let Some(next) = chars.next() {
         match next {
             '"' => {
                 let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                return (!text.is_empty()).then(|| text.chars().take(300).collect());
+                return (!text.is_empty()).then(|| text.chars().take(8192).collect());
             }
             '\\' => match chars.next()? {
                 'n' | 'r' | 't' => text.push(' '),
@@ -287,7 +343,7 @@ async fn open_dot_login(app: AppHandle, window: WebviewWindow) -> Result<(), Str
         return dialog.set_focus().map_err(|error| error.to_string());
     }
     dot_request("start", "{}".into()).await?;
-    let dialog = WebviewWindowBuilder::new(
+    let dialog = match WebviewWindowBuilder::new(
         &app,
         "dot-login",
         WebviewUrl::External(
@@ -301,7 +357,13 @@ async fn open_dot_login(app: AppHandle, window: WebviewWindow) -> Result<(), Str
     .incognito(true)
     .initialization_script(include_str!("dot-login.js"))
     .build()
-    .map_err(|_| "Could not open the ChatGPT sign-in window.".to_string())?;
+    {
+        Ok(window) => window,
+        Err(_) => {
+            let _ = hub_request("dot", "window/closed", "{}".into(), "Dot", "").await;
+            return Err("Could not open the ChatGPT sign-in window.".to_string());
+        }
+    };
     // A window closed without finishing must not keep holding off the other
     // ways to link a Dot, so tell Agent Hub it is gone.
     dialog.on_window_event(|event| {
@@ -765,9 +827,22 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("Clovy desktop window should build");
 
-    app.run(|_, event| {
-        if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
-            stop_packaged_hub();
+    app.run(|handle, event| {
+        match event {
+            RunEvent::Exit => stop_packaged_hub(),
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } => {
+                if let Some(main) = handle.get_webview_window("main") {
+                    let _ = main.show();
+                    let _ = main.set_focus();
+                }
+            }
+            _ => {
+                let _ = handle;
+            }
         }
     });
 }
@@ -783,6 +858,9 @@ mod tests {
             json_text(reply, "url").as_deref(),
             Some("https://login.wajo.ai/?return_to=wajo%3A%2F%2Fauth")
         );
+        let long_url = format!("https://login.wajo.ai/?return_to=wajo%3A%2F%2Fauth&state={}", "a".repeat(380));
+        let compact = format!("\r\n\r\n{{\"url\":\"{long_url}\"}}");
+        assert_eq!(json_text(&compact, "url").as_deref(), Some(long_url.as_str()));
         assert_eq!(
             json_string("wajo://auth?code=a\"b\\c\n"),
             "\"wajo://auth?code=a\\\"b\\\\c\\u000a\""

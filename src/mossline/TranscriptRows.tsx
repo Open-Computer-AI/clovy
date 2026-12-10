@@ -285,7 +285,8 @@ function QuestionCard({
 }) {
   const steps = ask.steps?.length ? ask.steps : [ask];
   const stepped = steps.length > 1;
-  const [index, setIndex] = useState(0);
+  const [rawIndex, setIndex] = useState(0);
+  const index = Math.min(rawIndex, steps.length - 1);
   const [answers, setAnswers] = useState<Picked[]>([]);
   const step = steps[index];
   const [typing, setTyping] = useState(!step.options.length && step.allowCustom);
@@ -297,11 +298,19 @@ function QuestionCard({
   const last = index === steps.length - 1;
 
   function go(to: number, all: Picked[]) {
-    const next = steps[to];
-    setIndex(to);
-    setPicked(all[to]?.values.filter((value) => next.options.some((o) => o.value === value)) ?? []);
-    setDraft("");
-    setTyping(!next.options.length && next.allowCustom);
+    const clamped = Math.max(0, Math.min(to, steps.length - 1));
+    const next = steps[clamped];
+    const saved = all[clamped];
+    const matching =
+      saved?.values.filter((value) => next.options.some((o) => o.value === value)) ?? [];
+    const custom =
+      saved && next.allowCustom
+        ? (saved.values.find((value) => !next.options.some((o) => o.value === value)) ?? "")
+        : "";
+    setIndex(clamped);
+    setPicked(matching);
+    setDraft(custom);
+    setTyping(Boolean(custom) || (!next.options.length && next.allowCustom));
   }
 
   function send(all: Picked[]) {
@@ -629,8 +638,9 @@ export function TranscriptEventRow({
         >
           {event.options.length ? (
             <ul className="mossline-choice">
-              {event.options.map((option) => (
-                <li key={option}>{option}</li>
+              {event.options.map((option, idx) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: static option labels may duplicate.
+                <li key={`${option}-${idx}`}>{option}</li>
               ))}
             </ul>
           ) : undefined}
@@ -761,9 +771,10 @@ export function Tapbacks({
       aria-label={label}
       title={label}
     >
-      {reactions.map((reaction) => (
+      {reactions.map((reaction, idx) => (
         <span
-          key={`${reaction.self}`}
+          // biome-ignore lint/suspicious/noArrayIndexKey: multiple reactions can share sender/emoji.
+          key={`${reaction.self}-${reaction.emoji}-${idx}`}
           className="mossline-tapback"
           data-self={reaction.self || undefined}
           aria-hidden

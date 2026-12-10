@@ -449,6 +449,8 @@ body {
 /* Profile editor: a centered sheet like ChatGPT's Dot editor, on Clovy's Dialog. */
 .dialog-card.mossline-editor {
   gap: 0;
+  max-height: min(90dvh, 720px);
+  overflow-y: auto;
   padding: var(--sp-8) var(--sp-6) var(--sp-6);
 }
 .mossline-editor .dialog-header {
@@ -587,6 +589,7 @@ body {
 }
 .mossline-editor-swatch svg {
   color: white;
+  filter: drop-shadow(0 1px 1px rgb(0 0 0 / 0.35));
 }
 .mossline-editor-swatch:has(:checked) {
   box-shadow:
@@ -1248,13 +1251,14 @@ body {
   display: grid;
   align-content: safe center;
   justify-items: center;
-  padding: var(--sp-6);
+  padding: var(--sp-8) var(--sp-6) var(--sp-10);
 }
 .mossline-onboarding .welcome-card {
   max-width: min(100%, 28rem);
 }
 .mossline-onboarding .mossline-onboarding-agents {
-  max-width: min(100%, 34rem);
+  width: min(100%, 29rem);
+  max-width: min(100%, 36rem);
 }
 .mossline-onboarding .onboarding-progress {
   grid-column: 1;
@@ -1313,10 +1317,17 @@ body {
   padding: 0;
   overflow: hidden;
   list-style: none;
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in oklch, var(--foreground) 10%, var(--border));
   border-radius: var(--r-xl);
   background: var(--card);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.14);
   text-align: left;
+}
+.mossline-onboarding-agent {
+  transition: background-color var(--t-fast) var(--ease-out);
+}
+.mossline-onboarding-agent[data-open] {
+  background: color-mix(in oklch, var(--foreground) 2.5%, var(--card));
 }
 .mossline-onboarding-agent + .mossline-onboarding-agent {
   border-top: 1px solid var(--border-subtle);
@@ -1336,14 +1347,26 @@ body {
 }
 .mossline-onboarding-agent-text {
   display: grid;
+  gap: 2px;
   min-width: 0;
 }
 .mossline-onboarding-agent-name {
   font-weight: var(--fw-medium);
 }
 .mossline-onboarding-agent-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   color: var(--muted-foreground);
   font-size: var(--fs-xs);
+}
+.mossline-onboarding-agent-status[data-connected="true"]::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 8px color-mix(in oklch, var(--success) 70%, transparent);
+  content: "";
 }
 .mossline-onboarding-agent-body {
   display: grid;
@@ -1859,6 +1882,12 @@ span.mossline-transcript-file {
   opacity: 1;
 }
 
+@media (pointer: coarse) {
+  .mossline-family-chevron {
+    opacity: 0.7;
+  }
+}
+
 .mossline-family[data-folded] .mossline-family-chevron {
   transform: rotate(-90deg);
 }
@@ -2044,6 +2073,7 @@ span.mossline-transcript-file {
 
 :root[data-mossline-dragging],
 :root[data-mossline-dragging] * {
+  /* biome-ignore lint/complexity/noImportantStyles: must override button/input pointer cursors globally during drag. */
   cursor: grabbing !important;
   user-select: none;
 }
@@ -2924,17 +2954,61 @@ button.mossline-reply-quote:focus-visible {
 .mossline-account[data-attention] .mossline-account-status i {
   background: currentColor;
 }
-/* A ChatGPT sign-in waiting on OpenAI's page: the code to type there. */
-.mossline-account-add .mossline-account-face,
-.mossline-account-code .mossline-account-face {
+/* A ChatGPT / Grok sign-in waiting in the browser: stacked full-width card
+ * inspired by Dot & Grok so verification codes never truncate or overlap. */
+.mossline-account-add .mossline-account-face {
   border-radius: 50%;
   border: 1px dashed color-mix(in oklch, var(--foreground) 28%, transparent);
   background: transparent;
   color: var(--muted-foreground);
 }
+.mossline-account.mossline-account-code {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--sp-3);
+  padding: var(--sp-4) var(--sp-5);
+  background: color-mix(in oklch, var(--foreground) 3%, var(--card));
+}
+.mossline-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+}
 .mossline-account-code-text {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 12px;
+  border: 1px solid color-mix(in oklch, var(--foreground) 14%, transparent);
+  border-radius: var(--r-md);
+  background: color-mix(in oklch, var(--foreground) 6%, transparent);
+  color: var(--foreground);
   font-family: var(--font-mono);
-  letter-spacing: 0.04em;
+  font-size: 1.125rem;
+  font-weight: var(--fw-semibold);
+  letter-spacing: 0.14em;
+  white-space: nowrap;
+  user-select: all;
+}
+.mossline-account-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.mossline-code-detail {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+  white-space: normal;
+}
+.mossline-code-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
 }
 .mossline-account-other {
   margin: var(--sp-3) var(--sp-1) 0;
@@ -3001,4 +3075,403 @@ button.mossline-reply-quote:focus-visible {
 .agent-thinking[data-variant="typing-bubble"] .agent-thinking-status {
   max-width: min(36ch, 100%);
   font-size: var(--fs-md);
+}
+
+/* Dot & Grok-inspired subtle glass elevation & focus refinement. */
+.mossline-agent-identity {
+  backdrop-filter: blur(14px) saturate(135%);
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out),
+    transform var(--t-fast) var(--ease-out);
+}
+.mossline-compose-box {
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-fast) var(--ease-out);
+}
+.mossline-compose-box:focus-within {
+  border-color: color-mix(in oklch, var(--foreground) 24%, var(--border));
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--foreground) 6%, transparent);
+}
+.mossline-account[data-state="ready"] .mossline-account-status i {
+  box-shadow: 0 0 8px color-mix(in oklch, var(--success) 65%, transparent);
+}
+
+/* Semantic <hr> separator inside context menus matches legacy div sizing. */
+hr.context-menu-separator {
+  border: 0;
+}
+
+/* Error boundary fallbacks (fullscreen and per-panel). */
+.mossline-error-screen {
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  padding: var(--sp-6);
+  background: var(--background);
+  color: var(--foreground);
+}
+.mossline-error-card {
+  display: grid;
+  justify-items: start;
+  gap: var(--sp-3);
+  max-width: 420px;
+  padding: var(--sp-6);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--card);
+  box-shadow: var(--shadow-md);
+}
+.mossline-error-card h1 {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-semibold);
+}
+.mossline-error-card p {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+}
+.mossline-error-inline {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-3);
+  flex: 1;
+  min-height: 180px;
+  padding: var(--sp-6);
+  text-align: center;
+  color: var(--muted-foreground);
+  font-size: var(--fs-sm);
+}
+
+/* Connection health banner at top of main panel. */
+.mossline-health-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-4);
+  border-bottom: 1px solid color-mix(in oklch, var(--destructive) 22%, var(--border));
+  background: color-mix(in oklch, var(--destructive) 8%, var(--background));
+  color: var(--foreground);
+  font-size: var(--fs-xs);
+}
+.mossline-inline-action {
+  padding: 2px var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--card);
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+}
+.mossline-inline-action:hover {
+  background: var(--secondary);
+}
+.mossline-inline-dismiss {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted-foreground);
+}
+
+/* Sidebar unsent draft indicator dot. */
+.mossline-draft-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--primary);
+  opacity: 0.75;
+}
+
+/* Floating in-thread Find bar (Cmd+F). */
+.mossline-find-bar {
+  position: absolute;
+  top: var(--sp-3);
+  right: var(--sp-4);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: min(360px, calc(100% - var(--sp-8)));
+  height: auto;
+  margin: 0;
+  padding: var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: var(--shadow-md);
+}
+.mossline-find-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: var(--fs-sm);
+  outline: none;
+}
+.mossline-find-count {
+  flex: none;
+  color: var(--muted-foreground);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+.mossline-find-step {
+  width: 24px;
+  height: 24px;
+}
+
+/* "New messages" unread divider inside a thread. */
+.mossline-unread-divider {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin: var(--sp-3) 0;
+  color: var(--primary);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+}
+.mossline-unread-divider::before,
+.mossline-unread-divider::after {
+  flex: 1;
+  height: 1px;
+  background: color-mix(in oklch, var(--primary) 35%, transparent);
+  content: "";
+}
+
+/* Inline failed-send recovery bubble. */
+.mossline-failed-send {
+  display: grid;
+  justify-items: end;
+  gap: var(--sp-1);
+  margin-top: var(--sp-2);
+}
+.mossline-failed-send-bubble {
+  max-width: min(72%, 520px);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid color-mix(in oklch, var(--destructive) 45%, transparent);
+  border-radius: var(--r-lg);
+  background: color-mix(in oklch, var(--destructive) 10%, var(--card));
+  color: var(--foreground);
+  font-size: var(--fs-sm);
+}
+.mossline-failed-send-bubble p {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.mossline-failed-send-file {
+  display: inline-block;
+  margin-top: var(--sp-1);
+  color: var(--muted-foreground);
+  font-size: var(--fs-xs);
+}
+.mossline-failed-send-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  color: var(--destructive);
+  font-size: var(--fs-xs);
+}
+
+/* Composer drag-and-drop overlay, image preview thumbnail, and char counter. */
+.mossline-compose {
+  position: relative;
+}
+.mossline-drop-overlay {
+  position: absolute;
+  inset: var(--sp-2);
+  z-index: 15;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--primary);
+  border-radius: var(--r-lg);
+  background: color-mix(in oklch, var(--card) 90%, transparent);
+  color: var(--foreground);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  pointer-events: none;
+}
+.mossline-composer-preview {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--r-sm);
+  object-fit: cover;
+  border: 1px solid var(--border);
+  flex: none;
+}
+.mossline-char-count {
+  color: var(--muted-foreground);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.mossline-char-count[data-limit] {
+  color: var(--destructive);
+  font-weight: var(--fw-medium);
+}
+
+/* Fenced code blocks with language pill + one-click Copy button. */
+.agent-code-block {
+  position: relative;
+  margin: var(--sp-2) 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-subtle, var(--secondary));
+  overflow: hidden;
+}
+.agent-code-block-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px var(--sp-3);
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in oklch, var(--foreground) 3%, transparent);
+  font-size: var(--fs-xs);
+  color: var(--muted-foreground);
+}
+.agent-code-block-lang {
+  font-family: var(--font-mono);
+  text-transform: lowercase;
+}
+.agent-code-block-copy {
+  padding: 2px var(--sp-2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--muted-foreground);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.agent-code-block-copy:hover {
+  background: color-mix(in oklch, var(--foreground) 8%, transparent);
+  color: var(--foreground);
+}
+.agent-code-block > pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+/* In-app fullscreen photo lightbox. */
+.mossline-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  display: grid;
+  place-items: center;
+  padding: var(--sp-6);
+  background: rgb(0 0 0 / 0.8);
+  backdrop-filter: blur(8px);
+}
+.mossline-lightbox-inner {
+  display: grid;
+  gap: var(--sp-3);
+  max-width: min(92vw, 1100px);
+  max-height: 90dvh;
+}
+.mossline-lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  color: white;
+  font-size: var(--fs-sm);
+}
+.mossline-lightbox-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.mossline-lightbox-image {
+  max-width: 100%;
+  max-height: calc(90dvh - 56px);
+  border-radius: var(--r-md);
+  object-fit: contain;
+  box-shadow: var(--shadow-lg);
+}
+
+/* Computer viewer floating reconnect/refresh action + voice warning. */
+.mossline-computer-refresh {
+  position: absolute;
+  top: var(--sp-3);
+  right: var(--sp-3);
+  z-index: 4;
+}
+.mossline-call-warning {
+  margin: var(--sp-1) 0 0;
+  color: var(--destructive);
+  font-size: var(--fs-xs);
+}
+
+/* Keyboard shortcuts modal (Cmd+/). */
+.mossline-shortcuts-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1050;
+  display: grid;
+  place-items: center;
+  padding: var(--sp-4);
+  background: rgb(0 0 0 / 0.42);
+  backdrop-filter: blur(4px);
+}
+.mossline-shortcuts-dialog {
+  width: min(440px, 100%);
+  padding: var(--sp-5);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: var(--shadow-lg);
+}
+.mossline-shortcuts-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--sp-3);
+}
+.mossline-shortcuts-header h2 {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-semibold);
+}
+.mossline-shortcuts-list {
+  display: grid;
+  gap: var(--sp-2);
+  margin: 0;
+}
+.mossline-shortcuts-list > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-1) 0;
+  border-bottom: 1px solid color-mix(in oklch, var(--border) 65%, transparent);
+  font-size: var(--fs-sm);
+}
+.mossline-shortcuts-list > div:last-child {
+  border-bottom: 0;
+}
+.mossline-shortcuts-list dt {
+  color: var(--muted-foreground);
+}
+.mossline-shortcuts-list dd {
+  margin: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--secondary);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
 }

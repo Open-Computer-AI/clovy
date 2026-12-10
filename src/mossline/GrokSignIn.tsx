@@ -2,14 +2,15 @@ import { IconPlusSmall } from "central-icons/IconPlusSmall";
 import { IconTrashCan } from "central-icons/IconTrashCan";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { HoverTip } from "../components/ui/HoverTip";
-import type { Connections } from "./model";
+import type { Connections, GrokAccountInfo } from "./model";
 import { inboxRequest } from "./useInbox";
 
 /**
- * Signs Grok in from Settings. Agent Hub runs grokbot's own login, which opens the
- * sign-in page in the browser; Clovy only waits for it. A Grok sign-in already on
- * this Mac is picked up on its own, so sign-in shows only when there is none. While
- * Grok is connected it offers sign out, which runs grokbot's own logout.
+ * Signs one or many Grok accounts in from Settings or Onboarding.
+ * - Primary Mac account uses grokbot's Keychain / Grok Bot app sign-in.
+ * - Additional accounts ("Add another Grok account") authenticate through
+ *   Clovy's unified bridge worker into isolated per-account Keychain slots,
+ *   letting users connect unlimited Grok accounts simultaneously.
  */
 
 type SignInState = {
@@ -24,10 +25,6 @@ const APP_KEEPS_IT =
 
 const IDLE: SignInState = { state: "idle", canReopen: false };
 
-/**
- * The Grok card's Check again. While Grok is signed out Agent Hub leaves grokbot alone
- * (each run can show a Keychain prompt), so a plain refresh would not look again.
- */
 export async function checkGrok(recheck: () => void) {
   try {
     await inboxRequest("/api/grok/signin/check", {});
@@ -39,69 +36,119 @@ export async function checkGrok(recheck: () => void) {
 
 export function GrokSignIn({
   connections,
+  grokAccounts = [],
   recheck,
   face,
 }: {
   connections: Connections;
+  grokAccounts?: GrokAccountInfo[];
   recheck: () => void;
   /** Grok's avatar as the sidebar draws it. */
   face?: ReactNode;
 }) {
   const [signIn, setSignIn] = useState<SignInState>(IDLE);
+  const [addSignIn, setAddSignIn] = useState<SignInState>(IDLE);
   const [notice, setNotice] = useState("");
-  const [confirming, setConfirming] = useState(false);
+  const [confirming, setConfirming] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  // Which login grokbot uses on this Mac: its own, the Grok Bot app's, or none.
   const [source, setSource] = useState<string | null>(null);
   const recheckRef = useRef(recheck);
   recheckRef.current = recheck;
 
+  // Poll primary sign-in while waiting on browser OAuth.
   useEffect(() => {
     if (signIn.state !== "pending") return;
-    const timer = window.setInterval(async () => {
+    const ctrl = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
       try {
-        const next = await inboxRequest<SignInState>("/api/grok/signin/status");
+        const next = await inboxRequest<SignInState>(
+          "/api/grok/signin/status",
+          undefined,
+          ctrl.signal,
+        );
+        if (ctrl.signal.aborted) return;
         setSignIn(next);
         if (next.state === "linked") recheckRef.current();
-        if (next.state === "failed")
+        else if (next.state === "failed")
           setNotice(next.detail || "Grok sign-in did not finish. Try again.");
+        else if (next.state === "pending") timer = setTimeout(() => void poll(), 2000);
       } catch {
-        // Agent Hub may be restarting; the next check tries again.
+        if (!ctrl.signal.aborted) timer = setTimeout(() => void poll(), 2000);
       }
-    }, 2000);
-    return () => window.clearInterval(timer);
+    };
+    timer = setTimeout(() => void poll(), 2000);
+    return () => {
+      ctrl.abort();
+      clearTimeout(timer);
+    };
   }, [signIn.state]);
 
-  const act = async (path: string, fallback: string) => {
+  // Poll additional Grok account OAuth via unified bridge worker.
+  useEffect(() => {
+    if (addSignIn.state !== "pending") return;
+    const ctrl = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      try {
+        const next = await inboxRequest<SignInState>(
+          "/api/grok/accounts/add/status",
+          undefined,
+          ctrl.signal,
+        );
+        if (ctrl.signal.aborted) return;
+        setAddSignIn(next);
+        if (next.state === "linked") {
+          setAddSignIn(IDLE);
+          recheckRef.current();
+        } else if (next.state === "failed") {
+          setNotice(next.detail || "Grok sign-in did not finish. Try again.");
+        } else if (next.state === "pending") {
+          timer = setTimeout(() => void poll(), 2000);
+        }
+      } catch {
+        if (!ctrl.signal.aborted) timer = setTimeout(() => void poll(), 2000);
+      }
+    };
+    timer = setTimeout(() => void poll(), 2000);
+    return () => {
+      ctrl.abort();
+      clearTimeout(timer);
+    };
+  }, [addSignIn.state]);
+
+  const act = async (path: string, fallback: string, forAdditional = false) => {
+    if (busy) return;
+    setBusy(true);
     setNotice("");
     try {
       const next = await inboxRequest<SignInState>(path, {});
-      setSignIn(next);
+      if (forAdditional) setAddSignIn(next);
+      else setSignIn(next);
       if (next.state === "failed") setNotice(next.detail || fallback);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : fallback);
+    } finally {
+      setBusy(false);
     }
   };
 
   const ready = connections.grok?.ready;
   const label = connections.grok?.label;
   useEffect(() => {
-    // The connection changing (ready, or which state) is when the login may have changed.
     void [ready, label];
     let current = true;
     inboxRequest<{ source: string }>("/api/grok/signin/account")
       .then((account) => {
         if (current) setSource(account.source);
       })
-      .catch(() => {
-        // Nothing to tell then; the row still works without it.
-      });
+      .catch(() => {});
     return () => {
       current = false;
     };
   }, [ready, label]);
 
-  const signOut = async () => {
+  const signOutPrimary = async () => {
     setNotice("");
     setBusy(true);
     try {
@@ -115,39 +162,67 @@ export function GrokSignIn({
       setNotice(error instanceof Error ? error.message : "Could not sign out of Grok. Try again.");
     } finally {
       setBusy(false);
-      setConfirming(false);
+      setConfirming(null);
+    }
+  };
+
+  const removeExtraAccount = async (accountId: string) => {
+    setNotice("");
+    setBusy(true);
+    try {
+      await inboxRequest(`/api/grok/accounts/${accountId}/remove`, {});
+      recheckRef.current();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not remove that Grok account.");
+    } finally {
+      setBusy(false);
+      setConfirming(null);
     }
   };
 
   const grok = connections.grok;
-  const pending = signIn.state === "pending";
-  const signedIn = !pending && Boolean(grok?.ready);
-  if (!pending && !signedIn && grok?.label !== "Sign in") return null;
+  const pendingPrimary = signIn.state === "pending";
+  const pendingAdd = addSignIn.state === "pending";
+  const signedIn = !pendingPrimary && Boolean(grok?.ready);
+  const brokenApp = !signedIn && source === "app";
+  const extraAccounts = grokAccounts.filter((acct) => acct.id !== "default");
+
+  if (!pendingPrimary && !pendingAdd && !signedIn && grok?.label !== "Sign in") return null;
 
   return (
     <div className="mossline-dot-accounts">
       <ul className="mossline-account-list">
-        {signedIn ? (
-          <li className="mossline-account" data-confirming={confirming || undefined}>
+        {signedIn && (
+          <li
+            className="mossline-account"
+            data-state="ready"
+            data-confirming={confirming === "default" || undefined}
+          >
             <span className="mossline-account-face" aria-hidden="true">
               {face}
             </span>
             <div className="mossline-account-text">
-              <strong>Grok</strong>
-              <span className="mossline-account-detail">
+              <strong>
+                Grok
+                {extraAccounts.length > 0 && (
+                  <span className="mossline-account-name"> · Account 1</span>
+                )}
+              </strong>
+              <span className="mossline-account-status">
+                <i aria-hidden="true" />
                 {source === "app"
                   ? "Using the Grok Bot app's login on this Mac"
                   : "Signed in on this Mac"}
               </span>
             </div>
             <div className="mossline-account-actions">
-              {confirming ? (
+              {confirming === "default" ? (
                 <>
                   <button
                     className="primary-action"
                     type="button"
                     disabled={busy}
-                    onClick={() => setConfirming(false)}
+                    onClick={() => setConfirming(null)}
                   >
                     Cancel
                   </button>
@@ -155,7 +230,7 @@ export function GrokSignIn({
                     className="primary-action primary-solid primary-destructive"
                     type="button"
                     disabled={busy}
-                    onClick={signOut}
+                    onClick={signOutPrimary}
                   >
                     {busy ? "Signing out…" : "Sign out"}
                   </button>
@@ -165,6 +240,7 @@ export function GrokSignIn({
                   <button
                     className="primary-action"
                     type="button"
+                    disabled={busy}
                     onClick={() =>
                       act("/api/grok/signin/start", "Grok sign-in did not start. Try again.")
                     }
@@ -176,7 +252,7 @@ export function GrokSignIn({
                       className="mossline-account-remove"
                       type="button"
                       aria-label="Sign out of Grok"
-                      onClick={() => setConfirming(true)}
+                      onClick={() => setConfirming("default")}
                     >
                       <IconTrashCan size={16} aria-hidden />
                     </button>
@@ -185,23 +261,86 @@ export function GrokSignIn({
               )}
             </div>
           </li>
-        ) : pending ? (
-          <li className="mossline-account mossline-account-code">
-            <span className="mossline-account-face" aria-hidden="true">
-              <IconPlusSmall size={18} />
-            </span>
-            <div className="mossline-account-text">
-              <strong>Waiting for Grok</strong>
-              <span className="mossline-account-detail">
-                Finish signing in on the page that opened in your browser.
+        )}
+
+        {extraAccounts.map((acct) => {
+          const isConfirming = confirming === acct.id;
+          return (
+            <li
+              key={acct.id}
+              className="mossline-account"
+              data-state={acct.ready ? "ready" : "signed-out"}
+              data-confirming={isConfirming || undefined}
+            >
+              <span className="mossline-account-face" aria-hidden="true">
+                {face}
               </span>
+              <div className="mossline-account-text">
+                <strong>
+                  Grok <span className="mossline-account-name">· {acct.label}</span>
+                </strong>
+                <span className="mossline-account-status">
+                  <i aria-hidden="true" />
+                  {acct.ready
+                    ? `Connected · ${acct.botsCount} ${acct.botsCount === 1 ? "bot" : "bots"}`
+                    : "Reconnecting…"}
+                </span>
+              </div>
+              <div className="mossline-account-actions">
+                {isConfirming ? (
+                  <>
+                    <button
+                      className="primary-action"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setConfirming(null)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      className="primary-action primary-solid primary-destructive"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void removeExtraAccount(acct.id)}
+                    >
+                      {busy ? "Removing…" : "Remove"}
+                    </button>
+                  </>
+                ) : (
+                  <HoverTip tip={`Remove ${acct.label}`} compact>
+                    <button
+                      className="mossline-account-remove"
+                      type="button"
+                      aria-label={`Remove Grok ${acct.label}`}
+                      disabled={busy}
+                      onClick={() => setConfirming(acct.id)}
+                    >
+                      <IconTrashCan size={16} aria-hidden />
+                    </button>
+                  </HoverTip>
+                )}
+              </div>
+            </li>
+          );
+        })}
+
+        {pendingPrimary ? (
+          <li className="mossline-account mossline-account-code">
+            <div className="mossline-code-header">
+              <strong>Waiting for Grok</strong>
             </div>
-            <div className="mossline-account-actions">
+            <p className="mossline-account-detail mossline-code-detail">
+              Finish signing in on the page that opened in your browser.
+            </p>
+            <div className="mossline-code-actions">
               {signIn.canReopen && (
                 <button
-                  className="primary-action"
+                  className="primary-action primary-solid"
                   type="button"
-                  onClick={() => act("/api/grok/signin/open", "Could not open the page.")}
+                  disabled={busy}
+                  onClick={() =>
+                    act("/api/grok/signin/open", "Could not open the Grok sign-in page.")
+                  }
                 >
                   Open the page again
                 </button>
@@ -209,16 +348,75 @@ export function GrokSignIn({
               <button
                 className="primary-action"
                 type="button"
-                onClick={() => act("/api/grok/signin/cancel", "Could not cancel the sign-in.")}
+                disabled={busy}
+                onClick={() => act("/api/grok/signin/cancel", "Could not cancel Grok sign-in.")}
               >
                 Cancel
               </button>
             </div>
           </li>
+        ) : pendingAdd ? (
+          <li className="mossline-account mossline-account-code">
+            <div className="mossline-code-header">
+              <strong>Adding another Grok account</strong>
+            </div>
+            <p className="mossline-account-detail mossline-code-detail">
+              Sign in with your next Grok account in the browser window that opened.
+            </p>
+            <div className="mossline-code-actions">
+              {addSignIn.canReopen && (
+                <button
+                  className="primary-action primary-solid"
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    act(
+                      "/api/grok/accounts/add/open",
+                      "Could not open the Grok sign-in page.",
+                      true,
+                    )
+                  }
+                >
+                  Open the page again
+                </button>
+              )}
+              <button
+                className="primary-action"
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  act("/api/grok/accounts/add/cancel", "Could not cancel Grok sign-in.", true)
+                }
+              >
+                Cancel
+              </button>
+            </div>
+          </li>
+        ) : signedIn ? (
+          <li className="mossline-account mossline-account-add">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                act("/api/grok/accounts/add/start", "Grok sign-in did not start. Try again.", true)
+              }
+            >
+              <span className="mossline-account-face" aria-hidden="true">
+                <IconPlusSmall size={18} />
+              </span>
+              <span className="mossline-account-text">
+                <strong>Add another Grok account</strong>
+                <span className="mossline-account-detail">
+                  Connect unlimited Grok accounts — all their bots appear in Clovy
+                </span>
+              </span>
+            </button>
+          </li>
         ) : (
           <li className="mossline-account mossline-account-add">
             <button
               type="button"
+              disabled={busy}
               onClick={() =>
                 act("/api/grok/signin/start", "Grok sign-in did not start. Try again.")
               }
@@ -229,23 +427,23 @@ export function GrokSignIn({
               <span className="mossline-account-text">
                 <strong>Sign in with Grok</strong>
                 <span className="mossline-account-detail">
-                  Opens the sign-in page in your browser
+                  {brokenApp
+                    ? "Found a Grok Bot app login on this Mac, but it no longer works. Sign in to continue."
+                    : "Opens Grok in your browser"}
                 </span>
               </span>
             </button>
           </li>
         )}
       </ul>
-      {!signedIn && !pending && source === "app" && (
-        <p className="mossline-account-info" role="status">
-          Found a Grok Bot app login on this Mac, but it no longer works. Sign in to continue.
-        </p>
-      )}
       {notice && (
         <p className="mossline-account-notice" role="status">
           {notice}
         </p>
       )}
+      <p className="mossline-account-note">
+        Connect as many Grok accounts as you want. Each sign-in stays in your Mac&rsquo;s Keychain.
+      </p>
     </div>
   );
 }

@@ -14,6 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, build_opener
 
+from bridge_core import HttpPoolError, SHARED_HTTP_POOL
 from dot_matrix import SUPPORT, NoRedirect, write_private
 
 
@@ -44,17 +45,24 @@ class SlackError(Exception):
 def slack_api(token, method, *, http_method='POST', **fields):
     address = 'https://slack.com/api/' + method
     encoded = urlencode(fields)
-    request = Request(address + ('?' + encoded if http_method == 'GET' else ''),
-                      None if http_method == 'GET' else encoded.encode(),
-                      headers={'Authorization': 'Bearer ' + token}, method=http_method)
+    url = address + ('?' + encoded if http_method == 'GET' else '')
+    body = None if http_method == 'GET' else encoded.encode()
+    headers = {'Authorization': 'Bearer ' + token}
+    if body is not None:
+        headers['Content-Type'] = 'application/x-www-form-urlencoded'
     try:
-        with build_opener(NoRedirect()).open(request, timeout=12) as response:
-            result = json.load(response)
-    except HTTPError as error:
-        if error.code == 429:
-            raise SlackError('Slack is limiting history requests. Try again shortly.', 429) from None
-        raise SlackError('Slack could not complete this request.', 502) from None
-    except (URLError, OSError, ValueError):
+        status_code, _, raw = SHARED_HTTP_POOL.request(
+            url, method=http_method, headers=headers, body=body, timeout=12,
+        )
+    except HttpPoolError:
+        raise SlackError('Clovy could not reach Slack. Check your connection.', 502) from None
+    if status_code == 429:
+        raise SlackError('Slack is limiting history requests. Try again shortly.', 429)
+    if status_code >= 300:
+        raise SlackError('Slack could not complete this request.', 502)
+    try:
+        result = json.loads(raw)
+    except ValueError:
         raise SlackError('Clovy could not reach Slack. Check your connection.', 502) from None
     if not isinstance(result, dict) or not result.get('ok'):
         error = result.get('error') if isinstance(result, dict) else None
@@ -129,17 +137,23 @@ def row(message, actor):
     text = message.get('text', '')
     if not isinstance(text, str):
         text = ''
-    names = [file.get('title') or file.get('name') for file in message.get('files', [])
+    names = [file.get('title') or file.get('name') for file in (message.get('files') or [])
              if isinstance(file, dict)]
     if names:
         text += '\n\n' + '\n'.join(name for name in names if isinstance(name, str))
+    try:
+        stamp = datetime.fromtimestamp(float(ts), timezone.utc).isoformat()
+    except (ValueError, OverflowError, OSError):
+        return None
     return {'id': ts, 'text': text.strip(), 'self': message.get('user') == actor,
-            'timestamp': datetime.fromtimestamp(float(ts), timezone.utc).isoformat(),
+            'timestamp': stamp,
             'appSent': bool(message.get('app_id') or message.get('bot_id'))}
 
 
 class SlackDirect:
-    def __init__(self):
+    def __init__(self, *, worker=None, on_change=None):
+        self.worker = worker
+        self.on_change = on_change
         self.connection = None
         self.condition = threading.Condition()
         self.revision = 0
@@ -148,6 +162,8 @@ class SlackDirect:
         self.process = None
         self.node = shutil.which('node')
         self.stopped = False
+        if self.worker is not None:
+            self.worker.on_stream('slack', self._on_worker_event)
 
     def start(self):
         connection = saved_connection()
@@ -178,24 +194,74 @@ class SlackDirect:
         self.use(connection)
         return self.status()
 
+    @staticmethod
+    def _reap(process):
+        if process is None:
+            return
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                return
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+                process.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    def _on_worker_event(self, event):
+        if not isinstance(event, dict):
+            return
+        with self.condition:
+            if self.stopped or not self.connection:
+                return
+            if event.get('authError'):
+                self.live = False
+                self.publish({'live': False})
+                return
+            if 'live' in event:
+                self.live = bool(event['live'])
+            self.publish(event)
+
     def use(self, connection):
         with self.condition:
-            if self.process:
-                self.process.terminate()
-                self.process = None
+            previous, self.process = self.process, None
             self.connection = connection
             self.live = False
             self.events.clear()
             self.publish({'reset': True})
+        self._reap(previous)
+        if self.worker is not None and self.worker.available():
+            def _start_in_worker():
+                try:
+                    self.worker.call(
+                        'slack.watchStart',
+                        {k: connection[k] for k in ('app', 'channel', 'team', 'actor')},
+                        timeout=10,
+                    )
+                except Exception:
+                    # Fall back to dedicated socket watch if unified worker fails to start.
+                    if self.node:
+                        self.watch(connection)
+            threading.Thread(target=_start_in_worker, daemon=True).start()
+            return
         if self.node:
             threading.Thread(target=self.watch, args=(connection,), daemon=True).start()
 
     def stop(self):
         with self.condition:
             self.stopped = True
-            if self.process:
-                self.process.terminate()
+            previous, self.process = self.process, None
             self.condition.notify_all()
+        if self.worker is not None and self.worker.available():
+            try:
+                self.worker.call('slack.watchStop', {}, timeout=2)
+            except Exception:
+                pass
+        self._reap(previous)
 
     def selected(self):
         with self.condition:
@@ -212,6 +278,11 @@ class SlackDirect:
         self.revision += 1
         self.events.append((self.revision, event))
         self.condition.notify_all()
+        if callable(self.on_change):
+            try:
+                self.on_change(event)
+            except Exception:
+                pass
 
     def updates(self, since):
         with self.condition:
@@ -221,40 +292,67 @@ class SlackDirect:
                     'events': [event for revision, event in self.events if missed or revision > since]}
 
     def watch(self, connection):
-        with self.condition:
-            if self.stopped or self.connection is not connection:
-                return
-            try:
-                self.process = process = subprocess.Popen(
-                    [self.node, str(SOCKET)], text=True, stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                )
-            except OSError:
-                return
-        try:
-            with process.stdin:
-                process.stdin.write(json.dumps({k: connection[k] for k in ('app', 'channel', 'team', 'actor')}))
-            for line in process.stdout:
-                event = json.loads(line)
-                with self.condition:
-                    if self.stopped or self.connection is not connection:
-                        break
-                    if 'live' in event:
-                        self.live = event['live']
-                    self.publish(event)
-        except (OSError, ValueError):
-            pass
-        finally:
-            if process.poll() is None:
-                process.terminate()
-            with process.stdout:
-                pass
-            process.wait()
+        delay = 2.0
+        while True:
             with self.condition:
-                if self.process is process:
-                    self.process = None
-                    self.live = False
-                    self.publish({'live': False})
+                if self.stopped or self.connection is not connection:
+                    return
+                try:
+                    self.process = process = subprocess.Popen(
+                        [self.node, str(SOCKET)], text=True, stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    )
+                except OSError:
+                    return
+            auth_failed = False
+            try:
+                try:
+                    with process.stdin:
+                        process.stdin.write(json.dumps({k: connection[k] for k in ('app', 'channel', 'team', 'actor')}))
+                except OSError:
+                    pass
+                for line in process.stdout:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    with self.condition:
+                        if self.stopped or self.connection is not connection:
+                            break
+                        if event.get('authError'):
+                            auth_failed = True
+                            self.live = False
+                            self.publish({'live': False})
+                            break
+                        if 'live' in event:
+                            self.live = bool(event['live'])
+                            if self.live:
+                                delay = 2.0
+                        self.publish(event)
+            except OSError:
+                pass
+            finally:
+                if process.stdout:
+                    try:
+                        process.stdout.close()
+                    except OSError:
+                        pass
+                self._reap(process)
+                with self.condition:
+                    if self.process is process:
+                        self.process = None
+                        self.live = False
+                        self.publish({'live': False})
+                    stop_now = self.stopped or self.connection is not connection or auth_failed
+            if stop_now:
+                return
+            with self.condition:
+                self.condition.wait_for(lambda: self.stopped or self.connection is not connection, timeout=delay)
+                if self.stopped or self.connection is not connection:
+                    return
+            delay = min(delay * 2, 60.0)
 
     def threads(self, cursor=''):
         config = self.selected()
@@ -263,12 +361,15 @@ class SlackDirect:
             fields['cursor'] = cursor
         result = slack_api(config['user'], 'conversations.history', **fields)
         threads = []
-        for message in result.get('messages', []):
+        for message in result.get('messages') or []:
+            if not isinstance(message, dict):
+                continue
             item = row(message, config['actor'])
             if item and message.get('thread_ts') in (None, '', item['id']):
                 threads.append({**item, 'replies': message.get('reply_count', 0),
                                 'lastReply': message.get('latest_reply') or item['id']})
-        return {'threads': threads, 'next': result.get('response_metadata', {}).get('next_cursor', '')}
+        next_cursor = (result.get('response_metadata') or {}).get('next_cursor') or ''
+        return {'threads': threads, 'next': next_cursor}
 
     def thread(self, root, cursor='', after=''):
         config = self.selected()
@@ -278,9 +379,10 @@ class SlackDirect:
         if after:
             fields['oldest'] = after
         result = slack_api(config['user'], 'conversations.replies', **fields)
-        messages = [item for message in result.get('messages', [])
-                    if (item := row(message, config['actor']))]
-        return {'messages': messages, 'next': result.get('response_metadata', {}).get('next_cursor', '')}
+        messages = [item for message in (result.get('messages') or [])
+                    if isinstance(message, dict) and (item := row(message, config['actor']))]
+        next_cursor = (result.get('response_metadata') or {}).get('next_cursor') or ''
+        return {'messages': messages, 'next': next_cursor}
 
     def composer(self, root):
         config = self.selected()

@@ -29,11 +29,24 @@ const editorProfileCache = new Map<string, EditableProfile>();
 const useEditorCache = import.meta.env.MODE !== "test";
 const skeletonTileKeys = ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"];
 
+export function clearEditorProfileCache(route?: string) {
+  if (!route) editorProfileCache.clear();
+  else editorProfileCache.delete(`/api/${route}/profile`);
+}
+
+function normalizeHex(hex: string): string {
+  const lower = hex.trim().toLowerCase();
+  if (/^#[0-9a-f]{3}$/.test(lower)) {
+    return `#${lower[1]}${lower[1]}${lower[2]}${lower[2]}${lower[3]}${lower[3]}`;
+  }
+  return lower;
+}
+
 function grokColorName(hex?: string): string | null {
   if (!hex) return null;
-  const normalized = hex.toLowerCase();
+  const normalized = normalizeHex(hex);
   for (const [name, value] of Object.entries(grokAvatarColors)) {
-    if (value.toLowerCase() === normalized) return name;
+    if (normalizeHex(value) === normalized) return name;
   }
   return null;
 }
@@ -103,17 +116,15 @@ export function AgentEditor({
     const abort = new AbortController();
     inboxRequest<EditableProfile>(source, undefined, abort.signal)
       .then((profile) => {
+        if (abort.signal.aborted) return;
         if (useEditorCache) editorProfileCache.set(source, profile);
-        setInitial((prev) => {
-          // Only overwrite user draft if they haven't started editing cached/hinted state.
-          if (!prev && !touchedRef.current) {
-            setDraft(profile.name);
-            setShape(profile.avatarShape ?? hintedShape);
-            setColor(profile.avatarColor ?? hintedColor);
-            setCharacter(profile.character ?? null);
-          }
-          return profile;
-        });
+        setInitial(profile);
+        if (!touchedRef.current) {
+          setDraft(profile.name);
+          setShape(profile.avatarShape ?? hintedShape);
+          setColor(profile.avatarColor ?? hintedColor);
+          setCharacter(profile.character ?? null);
+        }
       })
       .catch((reason: unknown) => {
         if (!abort.signal.aborted && !cached) {

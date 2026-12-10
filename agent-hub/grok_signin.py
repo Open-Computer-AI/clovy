@@ -21,7 +21,10 @@ LIFE = 15 * 60
 # grokbot's own Keychain item, and the account file the Grok Bot app leaves behind.
 CLI_ITEM = 'grokbot-cli'
 APP_LOGIN = Path.home() / 'Library/Application Support/Grok Bot/sand-secrets.json'
-LINK = re.compile(r'https://\S+')
+LINUX_APP_LOGIN = Path.home() / '.config/Grok Bot/sand-secrets.json'
+LINUX_CLI_LOGIN = Path.home() / '.grokbot/credentials.json'
+ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+LINK = re.compile(r'https://[^\s\x1b<>"\')]+')
 FAILED = 'Grok sign-in did not finish. Try again.'
 TIMED_OUT = 'The Grok sign-in page timed out. Start again.'
 NO_START = 'Grok sign-in could not start. Restart Clovy and try again.'
@@ -30,7 +33,7 @@ NO_SIGN_OUT = 'Could not sign out of Grok. Try again.'
 
 def _spawn(argv, cwd):
     return subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE, text=True)
+                            stderr=subprocess.PIPE, text=True, errors='replace')
 
 
 def _run(argv, cwd):
@@ -81,78 +84,134 @@ class GrokSignIn:
         state['canReopen'] = state['state'] == 'pending' and self.link is not None
         return state
 
+    @staticmethod
+    def _reap(process):
+        if process is None:
+            return
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                return
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+                process.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
     def _stop(self):
         """End the running login, if any. Called with the lock held."""
         process, self.process, self.link = self.process, None, None
         self.turn += 1
         if process and process.poll() is None:
-            process.terminate()
+            try:
+                process.terminate()
+            except OSError:
+                pass
+        return process
 
     def _expire(self):
         if self.state['state'] == 'pending' and self.clock() - self.since > self.life:
-            self._stop()
+            process = self._stop()
             self.state = {'state': 'failed', 'detail': TIMED_OUT}
+            return process
+        return None
 
     def start(self):
+        stale = None
         with self.lock:
-            self._expire()
+            stale = self._expire()
             if self.state['state'] == 'pending':
-                return self._shown()
-            self._stop()
-            try:
-                process = self.spawn([self.executable, 'login', '--json'], Path(self.executable).parent)
-            except OSError:
-                self.state = {'state': 'failed', 'detail': NO_START}
-                return self._shown()
-            self.process, self.since = process, self.clock()
-            self.state = {'state': 'pending'}
-            turn = self.turn
-        self.background(lambda: self._watch(turn, process))
-        return self.status()
+                shown = self._shown()
+                process = None
+            else:
+                prev = self._stop()
+                stale = prev or stale
+                try:
+                    process = self.spawn([self.executable, 'login', '--json'], Path(self.executable).parent)
+                except OSError:
+                    self.state = {'state': 'failed', 'detail': NO_START}
+                    shown = self._shown()
+                    process = None
+                else:
+                    self.process, self.since = process, self.clock()
+                    self.state = {'state': 'pending'}
+                    turn = self.turn
+                    shown = self._shown()
+        self._reap(stale)
+        if process is not None:
+            self.background(lambda: self._watch(turn, process))
+            return self.status()
+        return shown
 
     def _watch(self, turn, process):
-        # grokbot prints the page's link on stderr; keep it to open the page again.
-        for line in process.stderr:
-            found = LINK.search(line)
-            if found:
-                with self.lock:
-                    if turn == self.turn:
-                        self.link = found.group(0)
-        code = process.wait()
+        code = 1
+        try:
+            # grokbot prints the page's link on stderr; keep it to open the page again.
+            if process.stderr is not None:
+                for line in process.stderr:
+                    cleaned = ANSI_ESCAPE.sub('', line)
+                    found = LINK.search(cleaned)
+                    if found:
+                        url = found.group(0).rstrip('.,;:]')
+                        with self.lock:
+                            if turn == self.turn:
+                                self.link = url
+            code = process.wait()
+        except Exception:
+            self._reap(process)
+            code = 1
+        finally:
+            close = getattr(process.stderr, 'close', None)
+            if callable(close):
+                try:
+                    close()
+                except OSError:
+                    pass
+        notify = False
         with self.lock:
-            if turn != self.turn:
-                return
-            self.process, self.link = None, None
-            self.state = {'state': 'linked'} if code == 0 else {'state': 'failed', 'detail': FAILED}
-        if code == 0:
+            if turn == self.turn:
+                self.process, self.link = None, None
+                self.state = {'state': 'linked'} if code == 0 else {'state': 'failed', 'detail': FAILED}
+                notify = code == 0
+        if notify:
             self.on_change()
 
     def status(self):
         with self.lock:
-            self._expire()
-            return self._shown()
+            stale = self._expire()
+            shown = self._shown()
+        self._reap(stale)
+        return shown
 
     def reopen(self):
         with self.lock:
-            self._expire()
+            stale = self._expire()
             link = self.link if self.state['state'] == 'pending' else None
             shown = self._shown()
+        self._reap(stale)
         if link:
             self.open_url(link)
         return shown
 
     def cancel(self):
         with self.lock:
-            self._stop()
+            stale = self._stop()
             self.state = {'state': 'idle'}
-            return self._shown()
+            shown = self._shown()
+        self._reap(stale)
+        return shown
 
     def sign_out(self):
         """Remove grokbot's own sign-in. A Grok Bot app login on this Mac is left alone,
         and grokbot keeps using it: `removed` false says so."""
         with self.lock:
-            self._stop()
+            stale = self._stop()
             self.state = {'state': 'idle'}
+        self._reap(stale)
         try:
             code, output = self.run([self.executable, 'logout', '--json'], Path(self.executable).parent)
             removed = json.loads(output)['removed'] if code == 0 else None
@@ -170,9 +229,15 @@ class GrokSignIn:
         none. Looks only at names: running grokbot or reading a secret can show a
         Keychain prompt, and this runs every time Settings shows Grok."""
         try:
-            if self.security(['find-generic-password', '-s', CLI_ITEM]) == 0:
+            if sys.platform == 'darwin':
+                if self.security(['find-generic-password', '-s', CLI_ITEM]) == 0:
+                    return {'source': 'cli'}
+                return {'source': 'app' if self.app_login.is_file() else 'none'}
+            if LINUX_CLI_LOGIN.is_file():
                 return {'source': 'cli'}
-            return {'source': 'app' if self.app_login.is_file() else 'none'}
+            if self.app_login.is_file() or LINUX_APP_LOGIN.is_file():
+                return {'source': 'app'}
+            return {'source': 'none'}
         except (OSError, subprocess.SubprocessError):
             return {'source': 'unknown'}
 

@@ -37,7 +37,7 @@ export function loadOrbitCharacterEntry(): Promise<OrbitCharacterEntry> {
         appearances:
           body.appearances && typeof body.appearances === "object" ? body.appearances : {},
       };
-      cachedEntry = entry;
+      if (entry.available) cachedEntry = entry;
       return entry;
     })
     .catch(() => emptyEntry)
@@ -216,10 +216,12 @@ export function DotCharacter({
     let latest: { clientX: number; clientY: number } | null = null;
     let lastSent: { clientX: number; clientY: number; at: number } | null = null;
     let cachedRect: DOMRect | null = null;
+    let rectAt = 0;
     let hovering = false;
 
     const refreshRect = () => {
       cachedRect = iframeRef.current?.getBoundingClientRect() ?? null;
+      rectAt = performance.now();
     };
 
     const release = () => {
@@ -249,9 +251,12 @@ export function DotCharacter({
       ) {
         return;
       }
-      const rect = cachedRect ?? iframeRef.current?.getBoundingClientRect();
+      if (!cachedRect || now - rectAt > 250) {
+        cachedRect = iframeRef.current?.getBoundingClientRect() ?? null;
+        rectAt = now;
+      }
+      const rect = cachedRect;
       if (!rect || rect.width <= 0 || rect.height <= 0) return;
-      cachedRect = rect;
       hovering = true;
       lastSent = { clientX: point.clientX, clientY: point.clientY, at: now };
       const reach = Math.max(rect.width * 6, 320);

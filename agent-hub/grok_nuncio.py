@@ -1,15 +1,19 @@
 """Discover Grok bots and route each conversation by its Nuncio agent ID."""
 
+import base64
 import json
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from uuid import uuid4
 
+from bridge_core import NodeBridgeError
 from dot_matrix import RUNTIME, SUPPORT, write_private
 from local_files import open_private_file
 
@@ -25,6 +29,7 @@ PROFILE_EDITOR = Path(__file__).with_name('grok_profile.mjs')
 VOICE_BRIDGE = Path(__file__).with_name('grok_voice.mjs')
 READER = Path(__file__).with_name('grok_reader.mjs')
 FILES = SUPPORT / 'grok' / 'files'
+ACCOUNTS_FILE = SUPPORT / 'grok' / 'accounts.json'
 BOT_FILE = re.compile(r'/home/box/agent-data/agents/([^/]+)/(?:assets|attachments)/(?!\.\.?$)[^/]+')
 VOICE_TOOLS = frozenset({'search_conversations'})
 CACHE = SUPPORT / 'grok' / 'history-cache.json'
@@ -173,7 +178,8 @@ def cached_entry(entry, attachment_name=None):
         return {**row, 'reply': {'type': 'attachment', 'fileName': clean_text(reply['fileName'], 255),
                                  **({'path': path} if path else {})}}
     if kind == 'card' and entry.get('open'):
-        ask = entry['ask'] if isinstance(entry.get('ask'), dict) else cached_ask(entry.get('cardType'), entry.get('message'))
+        existing = entry.get('ask')
+        ask = existing if isinstance(existing, dict) and isinstance(existing.get('type'), str) else cached_ask(entry.get('cardType'), entry.get('message'))
         return {**row, 'open': True, 'cardType': clean_text(entry.get('cardType'), 60), 'ask': ask}
     card = cached_card(entry.get('cardType'), entry.get('message')) if kind == 'card' else None
     if card:
@@ -187,12 +193,22 @@ class GrokError(Exception):
 
 
 class Nuncio:
-    def __init__(self, executable, selector=None, cache_path=CACHE):
+    def __init__(self, executable, selector=None, cache_path=CACHE, *, worker=None, on_change=None,
+                 accounts_path=ACCOUNTS_FILE):
         self.executable = executable
         self.selector = selector or 'Grok Bot'
+        self.worker = worker
+        self.on_change = on_change
+        self.accounts_path = Path(accounts_path)
         self.agent = None
         self.bots = {}
+        self.bot_accounts = {}
+        self.extra_accounts = self._load_extra_accounts()
+        self.account_states = {}
+        self._extra_login = {'state': 'idle', 'canReopen': False}
+        self._extra_login_url = None
         self.lock = threading.Lock()
+        self.cache_lock = threading.Lock()
         self.changed = threading.Condition(self.lock)
         self.checking = False
         self.checked_at = 0
@@ -200,6 +216,8 @@ class Nuncio:
         self.node = shutil.which('node') if Path(executable).is_file() else None
         self.process = None
         self.feed_key = None
+        self._worker_feed_key = None
+        self._worker_feed_closed = threading.Event()
         self.stopped = threading.Event()
         self.revision = 0
         self.feed = {}
@@ -210,6 +228,164 @@ class Nuncio:
         self.attachment_sends = {}
         self.older_rows = {}
         self.profile_cache = {}
+        if self.worker is not None:
+            self.worker.on_stream('grok', self._on_worker_feed)
+            self.worker.on_stream('grok-login', self._on_worker_login)
+
+    def _load_extra_accounts(self):
+        try:
+            raw = json.loads(self.accounts_path.read_text())
+        except (OSError, ValueError):
+            return []
+        if not isinstance(raw, list):
+            return []
+        cleaned = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            acct_id = item.get('id')
+            label = item.get('label')
+            if isinstance(acct_id, str) and re.fullmatch(r'acct-[a-f0-9]{12}', acct_id):
+                cleaned.append({'id': acct_id, 'label': label if isinstance(label, str) and label else f'Account {len(cleaned) + 2}'})
+        return cleaned
+
+    def _save_extra_accounts(self):
+        try:
+            self.accounts_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            write_private(self.accounts_path, self.extra_accounts)
+        except OSError:
+            pass
+
+    def _on_worker_login(self, event):
+        if not isinstance(event, dict):
+            return
+        acct_id = event.get('accountId')
+        state = event.get('state')
+        linked = False
+        with self.lock:
+            if self._extra_login.get('accountId') != acct_id:
+                return
+            if state == 'pending':
+                url = event.get('url')
+                if isinstance(url, str) and url.startswith('https://'):
+                    self._extra_login_url = url
+                self._extra_login = {
+                    'state': 'pending', 'accountId': acct_id,
+                    'canReopen': bool(self._extra_login_url),
+                }
+            elif state == 'linked':
+                if not any(item['id'] == acct_id for item in self.extra_accounts):
+                    self.extra_accounts.append({
+                        'id': acct_id,
+                        'label': f'Account {len(self.extra_accounts) + 2}',
+                    })
+                    self._save_extra_accounts()
+                self._extra_login_url = None
+                self._extra_login = {'state': 'linked', 'accountId': acct_id, 'canReopen': False}
+                linked = True
+            elif state == 'failed':
+                self._extra_login_url = None
+                self._extra_login = {
+                    'state': 'failed', 'accountId': acct_id, 'canReopen': False,
+                    'detail': str(event.get('detail') or 'Grok sign-in did not finish. Try again.'),
+                }
+        if linked:
+            self.check()
+            if callable(self.on_change):
+                try:
+                    self.on_change('grok')
+                except Exception:
+                    pass
+
+    def add_account_start(self):
+        if self.worker is None or not self.worker.available():
+            raise GrokError('Adding another Grok account needs the local Node bridge worker.')
+        acct_id = 'acct-' + secrets.token_hex(6)
+        cli = str(Path(self.executable).resolve())
+        with self.lock:
+            self._extra_login_url = None
+            self._extra_login = {'state': 'pending', 'accountId': acct_id, 'canReopen': False}
+        try:
+            started = self.worker.call('grok.accountLoginStart', {'cli': cli, 'accountId': acct_id}, timeout=15)
+        except NodeBridgeError as error:
+            with self.lock:
+                self._extra_login = {'state': 'failed', 'detail': str(error), 'canReopen': False}
+            raise GrokError(str(error) or 'Could not start Grok sign-in.') from error
+        with self.lock:
+            url = started.get('url') if isinstance(started, dict) else None
+            if isinstance(url, str) and url.startswith('https://'):
+                self._extra_login_url = url
+            if self._extra_login.get('accountId') == acct_id and self._extra_login.get('state') == 'pending':
+                self._extra_login['canReopen'] = bool(self._extra_login_url)
+            return dict(self._extra_login)
+
+    def add_account_status(self):
+        with self.lock:
+            return dict(self._extra_login)
+
+    def add_account_open(self):
+        with self.lock:
+            url = self._extra_login_url
+            state = dict(self._extra_login)
+        if url:
+            opener = '/usr/bin/open' if sys.platform == 'darwin' else 'xdg-open'
+            try:
+                subprocess.run([opener, url], check=False, timeout=10)
+            except OSError:
+                pass
+        return state
+
+    def add_account_cancel(self):
+        with self.lock:
+            acct_id = self._extra_login.get('accountId')
+            self._extra_login_url = None
+            self._extra_login = {'state': 'idle', 'canReopen': False}
+        if acct_id and self.worker is not None and self.worker.available():
+            try:
+                self.worker.call('grok.accountLoginCancel', {'accountId': acct_id}, timeout=5)
+            except Exception:
+                pass
+        return {'state': 'idle', 'canReopen': False}
+
+    def remove_account(self, account_id):
+        with self.lock:
+            before = len(self.extra_accounts)
+            self.extra_accounts = [item for item in self.extra_accounts if item['id'] != account_id]
+            if len(self.extra_accounts) == before:
+                raise GrokError('That Grok account is not linked.')
+            self._save_extra_accounts()
+            self.account_states.pop(account_id, None)
+        if self.worker is not None and self.worker.available():
+            try:
+                self.worker.call('grok.accountSignOut', {'accountId': account_id}, timeout=10)
+            except Exception:
+                pass
+        self.check()
+        return {'removed': True, 'id': account_id}
+
+    def accounts_summary(self):
+        with self.lock:
+            rows = []
+            default_bots = sum(1 for a in self.bot_accounts.values() if a == 'default')
+            if self.account_states.get('default', {}).get('ready') or default_bots > 0:
+                rows.append({
+                    'id': 'default',
+                    'label': 'Primary Grok account',
+                    'ready': True,
+                    'botsCount': default_bots,
+                    'canRemove': False,
+                })
+            for item in self.extra_accounts:
+                acct_id = item['id']
+                st = self.account_states.get(acct_id, {})
+                rows.append({
+                    'id': acct_id,
+                    'label': item['label'],
+                    'ready': bool(st.get('ready')),
+                    'botsCount': sum(1 for a in self.bot_accounts.values() if a == acct_id),
+                    'canRemove': True,
+                })
+            return rows
 
     def restore_transcripts(self, bots):
         try:
@@ -219,20 +395,39 @@ class Nuncio:
             for agent, transcript in saved['transcripts'].items():
                 if agent in bots and agent not in self.transcripts:
                     cursor = transcript['cursor']
-                    if all(isinstance(cursor[key], str) and cursor[key].isascii() and cursor[key].isdigit()
+                    if isinstance(cursor, dict) and all(isinstance(cursor.get(key), str) and cursor[key].isascii() and cursor[key].isdigit()
                            for key in ('generation', 'afterUpdatedSeq')):
-                        rows = {str(int(row['seq'])): row for row in transcript['entries']}
+                        cursor = {**cursor, 'agentId': agent}
+                        rows = {str(int(row['seq'])): row for row in transcript['entries'] if isinstance(row, dict) and 'seq' in row}
                         self.transcripts[agent] = {'cursor': cursor, 'rows': rows}
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             pass  # The provider can rebuild a missing or unreadable cache.
 
-    def save_transcript(self, agent, cursor, entries, *, replace=False):
+    def _write_cache_snapshot(self, snapshot):
+        if snapshot is None:
+            return
+        with self.cache_lock:
+            try:
+                self.cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                write_private(self.cache_path, snapshot, compact=True)
+            except OSError:
+                pass  # Keep the conversation available from memory.
+
+    def save_transcript(self, agent, cursor, entries, *, replace=False, defer_write=False):
         previous = self.transcripts.get(agent)
+        if not isinstance(cursor, dict) or 'generation' not in cursor:
+            return None
+        cursor = {**cursor, 'agentId': agent}
         rows = {}
         if previous and not replace and previous['cursor']['generation'] == cursor['generation']:
             rows = previous['rows'].copy()
-        for entry in entries:
-            seq = entry['seq']
+        for entry in entries or ():
+            if not isinstance(entry, dict) or 'seq' not in entry or 'kind' not in entry:
+                continue
+            try:
+                seq = str(int(entry['seq']))
+            except (TypeError, ValueError):
+                continue
             nonce = entry.get('clientNonce')
             attachment_name = self.attachment_sends.pop((agent, nonce), None)
             row = cached_entry(entry, attachment_name or rows.get(seq, {}).get('attachmentName'))
@@ -241,17 +436,17 @@ class Nuncio:
             else:
                 rows[seq] = row
         transcript = {'cursor': cursor, 'rows': rows}
+        snapshot = None
         if previous != transcript:
             self.transcripts[agent] = transcript
-            try:
-                self.cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                write_private(self.cache_path, {'version': CACHE_VERSION, 'transcripts': {
-                    bot: {'cursor': saved['cursor'], 'entries': self.ordered_entries(saved)}
-                    for bot, saved in self.transcripts.items()
-                }}, compact=True)
-            except OSError:
-                pass  # Keep the conversation available from memory.
+            snapshot = {'version': CACHE_VERSION, 'transcripts': {
+                bot: {'cursor': saved['cursor'], 'entries': self.ordered_entries(saved)}
+                for bot, saved in self.transcripts.items()
+            }}
+            if not defer_write:
+                self._write_cache_snapshot(snapshot)
         self.publish(agent, {'entries': self.ordered_entries(transcript)})
+        return snapshot
 
     @staticmethod
     def ordered_entries(transcript):
@@ -280,39 +475,93 @@ class Nuncio:
 
     def probe(self):
         bots = {}
+        bot_accounts = {}
+        account_states = {}
+        agent = None
+        state = ('Connection unavailable', 'Nuncio could not identify the Grok Bot.', False)
+        previous_process = None
         try:
-            agents = self.call('agents')['agents']
-            bots = {row['agentId']: row['name'] for row in agents if row.get('kind') == 'agent'}
-            matches = [identifier for identifier, name in bots.items() if self.selector in (identifier, name)]
-            if len(matches) != 1:
+            primary_error = None
+            try:
+                raw = self.call('agents')
+                agents = raw['agents'] if isinstance(raw, dict) and isinstance(raw.get('agents'), list) else None
+                if agents is None:
+                    raise ValueError('Invalid agents payload')
+                primary_bots = {row['agentId']: row['name'] for row in agents
+                                if isinstance(row, dict) and row.get('kind') == 'agent' and row.get('agentId')}
+                for aid, name in primary_bots.items():
+                    bots[aid] = name
+                    bot_accounts[aid] = 'default'
+                account_states['default'] = {'ready': True, 'botsCount': len(primary_bots)}
+            except (GrokError, ValueError, KeyError, TypeError, AttributeError) as error:
+                primary_error = error
+                account_states['default'] = {'ready': False, 'botsCount': 0}
+
+            with self.lock:
+                extras = list(self.extra_accounts)
+            if extras and self.worker is not None and self.worker.available():
+                cli = str(Path(self.executable).resolve())
+                for item in extras:
+                    acct_id = item['id']
+                    try:
+                        extra_raw = self.worker.call('grok.listAgents', {'cli': cli, 'accountId': acct_id}, timeout=15)
+                        extra_agents = extra_raw.get('agents') if isinstance(extra_raw, dict) and isinstance(extra_raw.get('agents'), list) else []
+                        count = 0
+                        for row in extra_agents:
+                            if isinstance(row, dict) and row.get('kind') == 'agent' and row.get('agentId'):
+                                aid = row['agentId']
+                                if aid not in bots:
+                                    bots[aid] = row.get('name') or 'Grok Bot'
+                                    bot_accounts[aid] = acct_id
+                                    count += 1
+                        account_states[acct_id] = {'ready': True, 'botsCount': count}
+                    except Exception:
+                        account_states[acct_id] = {'ready': False, 'botsCount': 0}
+
+            if bots:
+                matches = [identifier for identifier, name in bots.items() if self.selector in (identifier, name)]
+                if len(matches) == 1:
+                    agent = matches[0]
+                    state = ('Connected', 'Using your existing local Nuncio sign-in.', True)
+                elif primary_error is not None:
+                    # Only secondary accounts connected; pick first available bot as primary route.
+                    agent = next(iter(bots))
+                    state = ('Connected', 'Using your connected Grok account.', True)
+                else:
+                    agent = None
+                    state = ('Choose Grok Bot', 'Select an exact bot name or ID for Nuncio.', False)
+            elif primary_error is not None:
+                agent = None
+                detail = str(primary_error) if isinstance(primary_error, GrokError) else 'Nuncio could not identify the Grok Bot.'
+                state = ('Sign in' if detail.startswith('Sign in') else 'Connection unavailable', detail, False)
+            else:
                 agent = None
                 state = ('Choose Grok Bot', 'Select an exact bot name or ID for Nuncio.', False)
-            else:
-                agent = matches[0]
-                state = ('Connected', 'Using your existing local Nuncio sign-in.', True)
-        except (GrokError, ValueError, KeyError, TypeError) as error:
-            agent = None
-            detail = str(error) if isinstance(error, GrokError) else 'Nuncio could not identify the Grok Bot.'
-            state = ('Sign in' if detail.startswith('Sign in') else 'Connection unavailable', detail, False)
-        with self.lock:
-            if self.stopped.is_set():
-                return
-            changed = agent != self.agent or set(bots) != set(self.bots)
-            self.agent = agent
-            self.bots = bots
-            if changed:
-                self.reset_feed()
-                self.transcripts = {bot: history for bot, history in self.transcripts.items() if bot in bots}
-                if bots:
-                    self.restore_transcripts(bots)
-                    for bot, transcript in self.transcripts.items():
-                        self.publish(bot, {'entries': self.ordered_entries(transcript)})
-                if self.node and bots:
-                    self.feed_key = object()
-                    threading.Thread(target=self.watch, args=(tuple(bots), self.feed_key), daemon=True).start()
-            self.state = state
-            self.checked_at = time.monotonic()
-            self.checking = False
+
+            with self.lock:
+                if self.stopped.is_set():
+                    return
+                changed = agent != self.agent or set(bots) != set(self.bots) or bot_accounts != self.bot_accounts
+                self.agent = agent
+                self.bots = bots
+                self.bot_accounts = bot_accounts
+                self.account_states = account_states
+                if changed:
+                    previous_process = self.reset_feed()
+                    self.transcripts = {bot: history for bot, history in self.transcripts.items() if bot in bots}
+                    if bots:
+                        self.restore_transcripts(bots)
+                        for bot, transcript in self.transcripts.items():
+                            self.publish(bot, {'entries': self.ordered_entries(transcript)})
+                    if self.node and bots:
+                        self.feed_key = object()
+                        threading.Thread(target=self.watch, args=(tuple(bots), self.feed_key), daemon=True).start()
+                self.state = state
+                self.checked_at = time.monotonic()
+        finally:
+            self._reap_process(previous_process)
+            with self.lock:
+                self.checking = False
 
     def connection(self, force=False):
         with self.lock:
@@ -353,26 +602,124 @@ class Nuncio:
             self.revision += 1
             self.updated[agent] = self.revision
             self.changed.notify_all()
+            if callable(self.on_change):
+                try:
+                    self.on_change(self.route(agent))
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _reap_process(process):
+        if process is None:
+            return
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                return
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+                process.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    def _on_worker_feed(self, update):
+        if not isinstance(update, dict):
+            return
+        if update.get('closed'):
+            self._worker_feed_closed.set()
+            return
+        update = dict(update)
+        agent = update.pop('agentId', None)
+        snapshot = None
+        with self.lock:
+            if self._worker_feed_key is None or self._worker_feed_key is not self.feed_key:
+                return
+            if agent in self.bots:
+                transcript = update.pop('transcript', None)
+                if isinstance(transcript, dict) and 'cursor' in transcript and 'entries' in transcript:
+                    snapshot = self.save_transcript(agent, **transcript, defer_write=True)
+                else:
+                    self.publish(agent, update)
+        if snapshot is not None:
+            self._write_cache_snapshot(snapshot)
 
     def reset_feed(self):
         self.feed_key = None
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
-        self.process = None
+        self._worker_feed_key = None
+        self._worker_feed_closed.set()
+        process, self.process = self.process, None
+        if process and process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
         self.feed = {}
         self.updated = {}
         self.revision += 1
         self.reset_revision = self.revision
         self.changed.notify_all()
+        return process
 
     def stop(self):
         self.stopped.set()
         with self.lock:
-            self.reset_feed()
+            process = self.reset_feed()
+        if self.worker is not None and self.worker.available():
+            try:
+                self.worker.call('grok.feedStop', {}, timeout=2)
+            except Exception:
+                pass
+        self._reap_process(process)
 
     def watch(self, agents, key):
         delay = 2
         cli = str(Path(self.executable).resolve())
+        if self.worker is not None and self.worker.available():
+            while not self.stopped.is_set():
+                with self.lock:
+                    if key is not self.feed_key:
+                        return
+                    self._worker_feed_key = key
+                    self._worker_feed_closed.clear()
+                    cursors = {agent: self.transcripts[agent]['cursor'] for agent in agents if agent in self.transcripts}
+                try:
+                    with self.lock:
+                        by_account = {}
+                        for aid in agents:
+                            by_account.setdefault(self.bot_accounts.get(aid, 'default'), []).append(aid)
+                    for acct_id, acct_agents in by_account.items():
+                        self.worker.call(
+                            'grok.feedStart',
+                            {
+                                'cli': cli,
+                                'accountId': acct_id,
+                                'agentIds': acct_agents,
+                                'saved': {a: cursors[a] for a in acct_agents if a in cursors},
+                            },
+                            timeout=15,
+                        )
+                    delay = 2
+                    while not self.stopped.is_set() and not self._worker_feed_closed.wait(timeout=1.0):
+                        with self.lock:
+                            if key is not self.feed_key:
+                                try:
+                                    self.worker.call('grok.feedStop', {}, timeout=2)
+                                except Exception:
+                                    pass
+                                return
+                except Exception:
+                    pass
+                with self.lock:
+                    if key is self.feed_key:
+                        for agent in agents:
+                            self.publish(agent, {'streaming': False, 'activity': None})
+                self.stopped.wait(delay)
+                delay = min(delay * 2, 30)
+            return
         while not self.stopped.is_set():
             with self.lock:
                 if key is not self.feed_key:
@@ -387,33 +734,43 @@ class Nuncio:
                 self.process = process
                 cursors = {agent: self.transcripts[agent]['cursor'] for agent in agents if agent in self.transcripts}
             try:
-                with process.stdin:
-                    process.stdin.write(json.dumps(cursors))
+                try:
+                    with process.stdin:
+                        process.stdin.write(json.dumps(cursors))
+                except OSError:
+                    pass
                 with process.stdout:
                     for line in process.stdout:
-                        update = json.loads(line)
+                        try:
+                            update = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(update, dict):
+                            continue
                         agent = update.pop('agentId', None)
+                        snapshot = None
                         with self.lock:
                             if key is not self.feed_key:
                                 return
                             if agent in self.bots:
                                 transcript = update.pop('transcript', None)
-                                if transcript:
-                                    self.save_transcript(agent, **transcript)
+                                if isinstance(transcript, dict) and 'cursor' in transcript and 'entries' in transcript:
+                                    snapshot = self.save_transcript(agent, **transcript, defer_write=True)
                                 else:
                                     self.publish(agent, update)
+                        if snapshot is not None:
+                            self._write_cache_snapshot(snapshot)
                         if update.get('streaming'):
                             delay = 2
-            except (OSError, ValueError):
+            except (OSError, ValueError, KeyError, TypeError):
                 pass
             finally:
-                if process.poll() is None:
-                    process.terminate()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                if process.stdout:
+                    try:
+                        process.stdout.close()
+                    except OSError:
+                        pass
+                self._reap_process(process)
                 with self.lock:
                     if key is self.feed_key:
                         self.process = None
@@ -427,9 +784,10 @@ class Nuncio:
             changed = self.changed.wait_for(lambda: self.revision != after or self.stopped.is_set(), timeout)
             result = {'revision': self.revision}
             if changed:
-                result['reset'] = after < self.reset_revision
+                reset = after > self.revision or after < self.reset_revision
+                result['reset'] = reset
                 result['bots'] = {self.route(agent): dict(value) for agent, value in self.feed.items()
-                                  if self.updated.get(agent, 0) > after}
+                                  if reset or self.updated.get(agent, 0) > after}
             return result
 
     def live_entries(self, route='grok'):
@@ -446,20 +804,42 @@ class Nuncio:
             if len(self.attachment_sends) >= 100:
                 self.attachment_sends.pop(next(iter(self.attachment_sends)))
             self.attachment_sends[agent, nonce] = name
-        meta = json.dumps({'agentId': agent, 'messageId': nonce, 'name': name, 'text': text}).encode()
         cli = str(Path(self.executable).resolve())
+        with self.lock:
+            account_id = self.bot_accounts.get(agent, 'default')
+        if self.worker is not None and self.worker.available():
+            try:
+                receipt = self.worker.call(
+                    'grok.sendAttachment',
+                    {
+                        'cli': cli,
+                        'accountId': account_id,
+                        'message': {'agentId': agent, 'messageId': nonce, 'name': name, 'text': text},
+                        'dataBase64': base64.b64encode(data).decode('ascii'),
+                    },
+                    timeout=210,
+                )
+            except NodeBridgeError as error:
+                raise GrokError(str(error) or 'Grok did not confirm the attachment send.') from error
+            if not isinstance(receipt, dict):
+                raise GrokError('Grok did not confirm the attachment send. Check the chat before retrying.')
+            return {**receipt, 'sentMessageId': nonce}
+        meta = json.dumps({'agentId': agent, 'messageId': nonce, 'name': name, 'text': text}).encode()
         try:
             result = subprocess.run(
                 [self.node, str(ATTACHMENT_SENDER), cli],
-                input=meta + b'\n' + data, capture_output=True, timeout=90,
+                input=meta + b'\n' + data, capture_output=True, timeout=210,
             )
             receipt = json.loads(result.stdout)
         except (OSError, ValueError) as error:
             raise GrokError('Grok did not confirm the attachment send. Check the chat before retrying.') from error
         except subprocess.TimeoutExpired as error:
             raise GrokError('Grok timed out. Check the chat before retrying the attachment.') from error
+        if not isinstance(receipt, dict):
+            raise GrokError('Grok did not confirm the attachment send. Check the chat before retrying.')
         if result.returncode != 0:
-            raise GrokError(receipt.get('error', 'Grok did not confirm the attachment send.'))
+            raise GrokError(receipt.get('error') if isinstance(receipt.get('error'), str)
+                            else 'Grok did not confirm the attachment send.')
         return {**receipt, 'sentMessageId': nonce}
 
     def profile(self, route, change=None, *, cached=False):
@@ -479,17 +859,28 @@ class Nuncio:
             if not edit or not all(isinstance(value, str) for value in edit.values()):
                 raise GrokError('Send a name or an avatar.')
         cli = str(Path(self.executable).resolve())
-        try:
-            result = subprocess.run(
-                [self.node, str(PROFILE_EDITOR), cli],
-                input=json.dumps({'agentId': agent, **edit}).encode(), capture_output=True, timeout=45,
-            )
-            reply = json.loads(result.stdout)
-        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-            raise GrokError('Grok did not answer. Try again in a moment.') from error
-        if result.returncode != 0 or not isinstance(reply, dict) or not isinstance(reply.get('name'), str):
-            raise GrokError(reply.get('error') if isinstance(reply, dict) and isinstance(reply.get('error'), str)
-                            else 'Grok could not update this bot.')
+        with self.lock:
+            account_id = self.bot_accounts.get(agent, 'default')
+        if self.worker is not None and self.worker.available():
+            try:
+                reply = self.worker.call('grok.profile', {'cli': cli, 'accountId': account_id, 'agentId': agent, **edit}, timeout=65)
+            except NodeBridgeError as error:
+                raise GrokError(str(error) or 'Grok could not update this bot.') from error
+            if not isinstance(reply, dict) or not isinstance(reply.get('name'), str) or not isinstance(reply.get('profile'), dict):
+                raise GrokError('Grok could not update this bot.')
+        else:
+            try:
+                result = subprocess.run(
+                    [self.node, str(PROFILE_EDITOR), cli],
+                    input=json.dumps({'agentId': agent, **edit}).encode(), capture_output=True, timeout=65,
+                )
+                reply = json.loads(result.stdout)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                raise GrokError('Grok did not answer. Try again in a moment.') from error
+            if (result.returncode != 0 or not isinstance(reply, dict)
+                    or not isinstance(reply.get('name'), str) or not isinstance(reply.get('profile'), dict)):
+                raise GrokError(reply.get('error') if isinstance(reply, dict) and isinstance(reply.get('error'), str)
+                                else 'Grok could not update this bot.')
         payload = {'name': reply['name'], 'avatarShape': reply.get('avatarShape'),
                    'avatarColor': reply.get('avatarColor'), 'profile': reply['profile']}
         with self.lock:
@@ -500,17 +891,40 @@ class Nuncio:
         return dict(payload)
 
     def read(self, request, *, timeout=60):
-        """Run one read-only Grok read through grok_reader.mjs and return its raw output."""
+        """Run one read-only Grok read via the warm bridge worker or grok_reader.mjs."""
         if not self.node:
             raise GrokError('This needs the signed-in Nuncio CLI and Node.js.')
         cli = str(Path(self.executable).resolve())
+        if self.worker is not None and self.worker.available():
+            action = request.get('action')
+            with self.lock:
+                account_id = self.bot_accounts.get(request.get('agentId'), 'default')
+            try:
+                if action == 'history':
+                    result = self.worker.call(
+                        'grok.readOlder',
+                        {'cli': cli, 'accountId': account_id, 'agentId': request.get('agentId'), 'beforeSeq': request.get('beforeSeq')},
+                        timeout=timeout,
+                    )
+                    return json.dumps(result).encode()
+                if action == 'file':
+                    result = self.worker.call(
+                        'grok.readFile',
+                        {'cli': cli, 'accountId': account_id, 'agentId': request.get('agentId'), 'path': request.get('path')},
+                        timeout=timeout,
+                    )
+                    return base64.b64decode(result.get('dataBase64', ''))
+            except (NodeBridgeError, ValueError, TypeError) as error:
+                raise GrokError(str(error) or 'Grok could not be reached.') from error
         try:
             result = subprocess.run([self.node, str(READER), cli], input=json.dumps(request).encode(),
                                     capture_output=True, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as error:
             raise GrokError('Grok did not answer in time. Try again.') from error
         if result.returncode != 0:
-            raise GrokError(result.stderr.decode(errors='replace')[:300] or 'Grok could not be reached.')
+            raw_err = result.stderr.decode(errors='replace').strip()
+            safe_err = raw_err if raw_err and '\n' not in raw_err and 'file://' not in raw_err and '/node_modules/' not in raw_err else ''
+            raise GrokError(safe_err[:300] or 'Grok could not be reached.')
         return result.stdout
 
     def known_row(self, agent, entry_id):
@@ -552,7 +966,7 @@ class Nuncio:
             arguments = ('answer', '--agent', agent, '--card', entry_id, '--', value.strip())
         elif kind == 'question' and action == 'dismiss':
             arguments = ('answer', '--agent', agent, '--card', entry_id, '--dismiss')
-        elif kind == 'approval' and action in {'approve', 'always', 'deny'}:
+        elif kind == 'approval' and action in {'approve', 'always', 'session', 'deny'}:
             arguments = ('deny' if action == 'deny' else 'approve', '--agent', agent, '--card', entry_id, '--yes',
                          *(('--always',) if action == 'always' else ()))
         else:
@@ -586,6 +1000,17 @@ class Nuncio:
         if not self.node:
             raise GrokError('Grok voice needs the signed-in Nuncio CLI and Node.js.')
         cli = str(Path(self.executable).resolve())
+        if self.worker is not None and self.worker.available():
+            method = 'grok.voiceStart' if payload.get('action') == 'start' else 'grok.voiceTool'
+            with self.lock:
+                account_id = self.bot_accounts.get(payload.get('agentId'), 'default')
+            try:
+                reply = self.worker.call(method, {'cli': cli, 'accountId': account_id, **payload}, timeout=45)
+            except NodeBridgeError as error:
+                raise GrokError(str(error) or 'Grok voice could not reach the selected bot.') from error
+            if not isinstance(reply, dict):
+                raise GrokError('Grok voice could not reach the selected bot.')
+            return reply
         try:
             result = subprocess.run(
                 [self.node, str(VOICE_BRIDGE), cli], input=json.dumps(payload).encode(),
@@ -651,6 +1076,18 @@ class Nuncio:
     def run(self, command, *arguments, route='grok'):
         with self.lock:
             agent = self.resolve(route)
+            account_id = self.bot_accounts.get(agent, 'default')
+        if command == 'send' and account_id != 'default' and self.worker is not None and self.worker.available():
+            text = arguments[-1] if arguments else ''
+            cli = str(Path(self.executable).resolve())
+            try:
+                return self.worker.call(
+                    'grok.send',
+                    {'cli': cli, 'accountId': account_id, 'agentId': agent, 'messageId': str(uuid4()), 'text': text},
+                    timeout=20,
+                )
+            except NodeBridgeError as error:
+                raise GrokError(str(error) or 'Grok did not confirm the send.') from error
         return self.call(command, '--agent', agent, *arguments)
 
     def computer(self):

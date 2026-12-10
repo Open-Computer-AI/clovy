@@ -1,8 +1,13 @@
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { bodyFor, client, createAvatar, paintOf } from "./grok-avatar/index.mjs";
 import type { GrokActivity } from "./model";
 
 type AvatarController = ReturnType<typeof createAvatar>;
+
+function readDarkTheme() {
+  if (typeof document === "undefined") return false;
+  return document.documentElement.dataset.theme === "dark";
+}
 
 export function GrokAvatar({
   shape,
@@ -19,26 +24,50 @@ export function GrokAvatar({
 }) {
   const hostRef = useRef<HTMLSpanElement>(null);
   const controllerRef = useRef<AvatarController | null>(null);
+  const [isDark, setIsDark] = useState(readDarkTheme);
   const rawId = useId();
   const svgId = `grok-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const state = activity ?? "idle";
-  const isNeutralBlack = color === "#000" || color === "#000000" || color === "black";
-  const ink = isNeutralBlack ? "currentColor" : color;
+  const normalized = color.trim().toLowerCase();
+  const isNeutralBlack =
+    normalized === "#000" ||
+    normalized === "#000000" ||
+    normalized === "black" ||
+    normalized === "#111" ||
+    normalized === "#111111";
+  // Grok's avatar engine expects a valid hex string (never CSS "currentColor").
+  // In dark mode, lift pitch-black neutral ink to crisp silver-white so it stays luminous.
+  const ink = isNeutralBlack ? (isDark ? "#e4e4e7" : "#000000") : color;
+  const initialRef = useRef({ shape, ink, state, animate });
+  initialRef.current = { shape, ink, state, animate };
+
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+    const sync = () => setIsDark(readDarkTheme());
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+    return () => observer.disconnect();
+  }, []);
 
   // Mount the official Grok Bot SVG engine once per avatar host.
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
+    const initial = initialRef.current;
     let controller: AvatarController | null = null;
     try {
       controller = createAvatar(host, {
         id: svgId,
-        shape,
-        color: ink,
+        shape: initial.shape,
+        color: initial.ink,
         fill: 0.78,
-        state,
-        isPlaying: animate,
-        isStatic: !animate,
+        state: initial.state,
+        isPlaying: initial.animate,
+        isStatic: !initial.animate,
       });
       controllerRef.current = controller;
     } catch {
@@ -48,8 +77,6 @@ export function GrokAvatar({
       controllerRef.current = null;
       controller?.destroy();
     };
-    // Initial mount only; subsequent prop changes update the live controller in place.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [svgId]);
 
   // Update shape, color, state, and play mode smoothly without remounting.
@@ -74,10 +101,12 @@ export function GrokAvatar({
     let latest: { clientX: number; clientY: number } | null = null;
     let lastSent: { clientX: number; clientY: number; at: number } | null = null;
     let cachedRect: DOMRect | null = null;
+    let rectAt = 0;
     let gazing = false;
 
     const refreshRect = () => {
       cachedRect = hostRef.current?.getBoundingClientRect() ?? null;
+      rectAt = performance.now();
     };
 
     const release = () => {
@@ -104,9 +133,12 @@ export function GrokAvatar({
       ) {
         return;
       }
-      const rect = cachedRect ?? hostRef.current?.getBoundingClientRect();
+      if (!cachedRect || now - rectAt > 250) {
+        cachedRect = hostRef.current?.getBoundingClientRect() ?? null;
+        rectAt = now;
+      }
+      const rect = cachedRect;
       if (!rect || rect.width <= 0 || rect.height <= 0) return;
-      cachedRect = rect;
       gazing = true;
       lastSent = { clientX: point.clientX, clientY: point.clientY, at: now };
       const target = client.fa(rect, { x: point.clientX, y: point.clientY });
@@ -149,9 +181,10 @@ export function GrokAvatar({
       className="mossline-avatar mossline-grok-avatar mossline-grok-svg"
       data-shape={shape}
       data-neutral-ink={isNeutralBlack || undefined}
+      data-ink={ink}
       data-activity={activity ?? undefined}
       data-animate={animate || undefined}
-      style={{ color }}
+      style={{ color: ink }}
       aria-hidden="true"
     />
   );

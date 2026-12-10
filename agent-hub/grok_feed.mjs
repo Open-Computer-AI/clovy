@@ -57,14 +57,21 @@ async function loadConversation(agentId) {
 
 async function watch() {
   const ids = new Set(agentIds);
+  const savedCursor = (id) => {
+    const c = saved?.[id];
+    if (c && typeof c === "object" && typeof c.generation === "string" && typeof c.afterUpdatedSeq === "string") {
+      return { ...c, agentId: id };
+    }
+    return null;
+  };
   const [conversations] = await Promise.all([
-    Promise.allSettled(agentIds.map((id) => saved[id] ?? loadConversation(id))),
+    Promise.allSettled(agentIds.map((id) => savedCursor(id) ?? loadConversation(id))),
     publishProfiles(ids).catch(() => {}),
     publishStatuses(ids).catch(() => {}),
   ]);
-  const open = new Map(conversations.flatMap((result) => result.status === "fulfilled"
+  const open = new Map(conversations.flatMap((result) => result.status === "fulfilled" && result.value?.agentId
     ? [[result.value.agentId, result.value]] : []));
-  if (open.size !== ids.size || !open.size) return;
+  if (!open.size) return;
   const cursors = [...open.values()];
   for await (const event of watchTranscripts(server, cursors, { timeoutMs: 20 * 60 * 1000 })) {
     if (event.type === "connected") {
@@ -75,6 +82,7 @@ async function watch() {
     if (!cursor) continue;
     if (event.type === "cleared") {
       const cleared = transcriptCursor(agentId, { generation: event.generation, entries: [] });
+      open.set(agentId, cleared);
       write({ agentId, transcript: { cursor: cleared, entries: [], replace: true } });
       return;
     }
@@ -84,10 +92,12 @@ async function watch() {
         afterSeq: cursor.afterUpdatedSeq,
         limit,
       }, { timeoutMs });
-      if (page.generation !== cursor.generation) {
-        await loadConversation(agentId);
+      if (page.generation !== cursor.generation || !page.entries?.length) {
+        const reloaded = await loadConversation(agentId);
+        open.set(agentId, reloaded);
       } else {
         const next = transcriptCursor(agentId, page, cursor.afterUpdatedSeq);
+        open.set(agentId, next);
         write({ agentId, transcript: { cursor: next, entries: page.entries } });
       }
       return;

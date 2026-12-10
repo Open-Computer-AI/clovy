@@ -254,4 +254,40 @@ describe("AgentsStep", () => {
     await settle();
     expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
   });
+
+  it("offers Add account on Fo, Dot, and Grok Bot when connected and shows multi-account counts", async () => {
+    const multiFo: FoState = {
+      route: "account",
+      signedIn: true,
+      account: "Alice",
+      accounts: [
+        { id: "primary", account: "Alice", signedIn: true, chatCount: 2, canRemove: true },
+        { id: "acct-2", account: "Bob", signedIn: true, chatCount: 1, canRemove: true },
+      ],
+      chats: [],
+    };
+    setup(
+      {
+        ...nothing,
+        dot: ready,
+        "dot-2": ready,
+        grok: ready,
+      } as unknown as Connections,
+      {
+        fo: multiFo,
+        grokAccounts: [
+          { id: "default", label: "Account 1", ready: true, botsCount: 1, canRemove: false },
+          { id: "acct-2", label: "Account 2", ready: true, botsCount: 2, canRemove: true },
+        ],
+      },
+    );
+    await settle();
+    expect(screen.getAllByText("Add account")).toHaveLength(3);
+    expect(screen.getByRole("button", { name: "Add a Fo account" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add a ChatGPT account" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add a Grok account" })).toBeTruthy();
+    expect(screen.getByText(/2 Fo accounts/)).toBeTruthy();
+    expect(screen.getByText(/2 ChatGPT accounts/)).toBeTruthy();
+    expect(screen.getByText(/2 Grok accounts/)).toBeTruthy();
+  });
 });

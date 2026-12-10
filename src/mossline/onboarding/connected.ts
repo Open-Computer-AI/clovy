@@ -2,6 +2,7 @@ import {
   type AgentId,
   type Connections,
   type FoState,
+  type GrokAccountInfo,
   isDot,
   isGrok,
   usingFoAccount,
@@ -17,7 +18,12 @@ export const onboardingAgents: readonly OnboardingAgent[] = [
   "boardy",
 ];
 
-export type ConnectInput = { connections: Connections; fo?: FoState; slackReady: boolean };
+export type ConnectInput = {
+  connections: Connections;
+  fo?: FoState;
+  grokAccounts?: GrokAccountInfo[];
+  slackReady: boolean;
+};
 
 /** The first ready chat among an agent's ids (Dot accounts, Grok bots). */
 function firstReady(input: ConnectInput, owns: (id: AgentId) => boolean): AgentId | undefined {
@@ -56,11 +62,11 @@ export function agentConnected(id: OnboardingAgent, input: ConnectInput): boolea
 }
 
 /** Where "Open inbox" lands: the first connected agent's chat, in list order. */
-export function openTarget(input: ConnectInput): AgentId | "instinctSlack" | null {
+export function openTarget(input: ConnectInput): AgentId | "instinctSlack" | "foHistory" | null {
   for (const id of onboardingAgents) {
     const route = connectedRoute(id, input);
     if (!route) continue;
-    if (id === "fo" && route === "Fo account") return input.fo?.chats[0]?.id ?? "fo";
+    if (id === "fo" && route === "Fo account") return input.fo?.chats[0]?.id ?? "foHistory";
     if (id === "dot") return firstReady(input, isDot) ?? "dot";
     if (id === "grok") return firstReady(input, isGrok) ?? "grok";
     if (id === "instinct" && route === "Slack") return "instinctSlack";

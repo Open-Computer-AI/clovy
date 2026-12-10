@@ -359,11 +359,13 @@ function nextRevealEnd(text: string, currentEnd: number, safeEnd: number): numbe
 export function SmoothedStreamingMarkdown({
   markdown,
   running,
+  highlight,
   repairProse = false,
   onVisibleMarkdownChange,
 }: {
   markdown: string;
   running: boolean;
+  highlight?: string;
   repairProse?: boolean;
   onVisibleMarkdownChange?: (visibleMarkdown: string) => void;
 }) {
@@ -521,12 +523,13 @@ export function SmoothedStreamingMarkdown({
     () => (
       <MarkdownContent
         markdown={visibleMarkdown}
+        highlight={highlight}
         repairProse={repairProse}
         animateWords={animateWords}
         settlingWords={settling}
         onWordsSettled={() => setSettling(false)}
       />
     ),
-    [animateWords, repairProse, settling, visibleMarkdown],
+    [animateWords, highlight, repairProse, settling, visibleMarkdown],
   );
 }

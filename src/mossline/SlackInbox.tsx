@@ -92,9 +92,16 @@ function SlackConnect({ slack }: { slack: Inbox }) {
           />
         </label>
         {slack.error && (
-          <p className="settings-row-error" role="alert">
-            {slack.error}
-          </p>
+          <div className="mossline-slack-error-row">
+            <p className="settings-row-error" role="alert">
+              {slack.error}
+            </p>
+            {!slack.status && (
+              <button type="button" className="mossline-subtle" onClick={slack.retryStatus}>
+                Retry connection
+              </button>
+            )}
+          </div>
         )}
         <button type="submit" className="primary-action" disabled={busy || !slack.status}>
           {busy ? "Connecting…" : "Connect Slack"}
@@ -221,6 +228,11 @@ export function SlackInbox({
                     <IconChevronLeftSmall size={16} />
                   </button>
                   <strong>{threadTitle(slack.thread.text)}</strong>
+                  {slack.cancelSending && (
+                    <button type="button" className="mossline-subtle" onClick={slack.cancelSending}>
+                      Cancel waiting
+                    </button>
+                  )}
                   {slack.openInSlack && (
                     <button
                       type="button"

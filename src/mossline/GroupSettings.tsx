@@ -120,7 +120,7 @@ export function GroupSettings({
             <div className="settings-row-info">
               <h3 className="settings-row-title">No groups yet</h3>
               <p className="settings-row-description">
-                Choose New group at the end of the sidebar, or drag an agent onto it.
+                Choose New group at the top of the sidebar, or drag an agent onto it.
               </p>
             </div>
           </div>

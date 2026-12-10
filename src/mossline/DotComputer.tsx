@@ -31,6 +31,7 @@ function DotComputerSession({ retry, route }: { retry: () => void; route: DotAge
     const controller = new AbortController();
     const peer = new RTCPeerConnection();
     const timeout = setTimeout(() => fail("Timed out opening Dot’s browser."), 55_000);
+    let disconnectTimer: ReturnType<typeof setTimeout> | undefined;
     const live = new MediaStream();
     setError("");
     setPlaying(false);
@@ -39,6 +40,7 @@ function DotComputerSession({ retry, route }: { retry: () => void; route: DotAge
       if (controller.signal.aborted) return;
       controller.abort();
       clearTimeout(timeout);
+      clearTimeout(disconnectTimer);
       peer.close();
       setPlaying(false);
       setError(message);
@@ -70,8 +72,18 @@ function DotComputerSession({ retry, route }: { retry: () => void; route: DotAge
       play.current?.();
     };
     peer.onconnectionstatechange = () => {
+      clearTimeout(disconnectTimer);
       if (peer.connectionState === "connected") setProgress("Waiting for Dot’s video…");
-      if (peer.connectionState === "failed") fail("The connection to Dot’s browser dropped.");
+      if (peer.connectionState === "disconnected") {
+        disconnectTimer = setTimeout(() => {
+          if (peer.connectionState === "disconnected") {
+            fail("The connection to Dot’s browser dropped.");
+          }
+        }, 6_000);
+      }
+      if (peer.connectionState === "failed" || peer.connectionState === "closed") {
+        fail("The connection to Dot’s browser dropped.");
+      }
     };
 
     async function connect() {
@@ -98,6 +110,12 @@ function DotComputerSession({ retry, route }: { retry: () => void; route: DotAge
     return () => {
       controller.abort();
       clearTimeout(timeout);
+      clearTimeout(disconnectTimer);
+      peer.ontrack = null;
+      peer.onconnectionstatechange = null;
+      if (typeof live.getTracks === "function") {
+        for (const track of live.getTracks()) track.stop();
+      }
       target.removeEventListener("playing", markPlaying);
       target.srcObject = null;
       play.current = null;
@@ -115,6 +133,17 @@ function DotComputerSession({ retry, route }: { retry: () => void; route: DotAge
         aria-label="Live view of Dot’s cloud browser"
         data-playing={playing || undefined}
       />
+      {playing && (
+        <button
+          type="button"
+          className="mossline-computer-refresh"
+          onClick={retry}
+          aria-label="Reconnect Dot’s browser"
+          title="Reconnect browser"
+        >
+          Reconnect
+        </button>
+      )}
       {!playing && (
         <div className="mossline-computer-status">
           <p role="status">

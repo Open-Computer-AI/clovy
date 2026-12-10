@@ -3,12 +3,16 @@
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
+
+from local_files import OPENABLE
 
 
 APPLE_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
@@ -23,6 +27,11 @@ DIRECT_CHATS = """
 SEND_SCRIPT = """on run arguments
     if not (application id "com.apple.MobileSMS" is running) then
         do shell script "/usr/bin/open -g -j -b com.apple.MobileSMS"
+        repeat 20 times
+            if application id "com.apple.MobileSMS" is running then exit repeat
+            delay 0.1
+        end repeat
+        delay 0.3
     end if
     tell application id "com.apple.MobileSMS" to send (item 1 of arguments) to chat id (item 2 of arguments)
 end run"""
@@ -33,7 +42,10 @@ URL_BALLOON = 'com.apple.messages.URLBalloonProvider'
 # large photo is turned into a JPEG first.
 WEB_IMAGES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
 MAX_DIRECT_IMAGE = 4 * 1024 * 1024
+MAX_PREVIEW_IMAGE = 10 * 1024 * 1024
+MAX_CACHE_FILES = 128
 PREVIEW_EDGE = '1600'
+STREAMTYPED_LENGTH_BYTES = {0x81: 2, 0x82: 4, 0x83: 8}
 
 
 def image_type(head):
@@ -149,13 +161,16 @@ def attributed_text(body):
         return ''
     length = body[prefix]
     start = prefix + 1
-    if 0x81 <= length <= 0x83:
-        end = start + length - 0x80
+    size_bytes = STREAMTYPED_LENGTH_BYTES.get(length)
+    if size_bytes is not None:
+        end = start + size_bytes
         if end > len(body):
             return ''
         length = int.from_bytes(body[start:end], 'little')
         start = end
-    if start + length > len(body):
+    elif length >= 0x80:
+        return ''
+    if length < 0 or start + length > len(body):
         return ''
     try:
         return body[start:start + length].decode('utf-8')
@@ -170,8 +185,15 @@ class MacMessages:
 
     @contextmanager
     def open_database(self):
+        if not self.database.exists():
+            if sys.platform != 'darwin':
+                raise MessagesError('Apple Messages is only available on macOS.')
+            raise MessagesError(
+                'Messages history was not found on this Mac. Open Messages once and check again.'
+            )
         try:
-            with closing(sqlite3.connect(self.database.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+            uri = self.database.resolve().as_uri() + '?mode=ro'
+            with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
                 yield db
         except sqlite3.DatabaseError as error:
             if 'open database' in str(error) or 'authorization denied' in str(error):
@@ -183,11 +205,18 @@ class MacMessages:
 
     def linked(self):
         try:
-            return json.loads(self.targets.read_text())
+            data = json.loads(self.targets.read_text())
         except FileNotFoundError:
             return {}
         except (OSError, ValueError) as error:
             raise MessagesError('Clovy could not read its linked Messages chats.') from error
+        if not isinstance(data, dict):
+            return {}
+        return {
+            key: value for key, value in data.items()
+            if isinstance(key, str) and isinstance(value, dict)
+            and isinstance(value.get('contact'), str) and isinstance(value.get('guid'), str)
+        }
 
     def resolve(self, db, contact):
         rows = db.execute(DIRECT_CHATS + ' AND lower(h.id) = ?', (contact,)).fetchall()
@@ -271,7 +300,12 @@ class MacMessages:
                         link[key] = previews[index]
                 link = {key: value for key, value in link.items() if value is not None}
             if text or attachment or link:
-                timestamp = (APPLE_EPOCH + timedelta(microseconds=date // 1000)).isoformat() if date else None
+                if date:
+                    # macOS High Sierra+ stores nanoseconds since 2001-01-01 (>= 1e9); legacy rows store seconds.
+                    delta = timedelta(microseconds=date // 1000) if abs(date) >= 1_000_000_000 else timedelta(seconds=date)
+                    timestamp = (APPLE_EPOCH + delta).isoformat()
+                else:
+                    timestamp = None
                 messages.append({
                     'id': guid, 'text': text, 'self': bool(outgoing), 'timestamp': timestamp,
                     **({'attachment': True} if attachment and not link else {}),
@@ -372,33 +406,65 @@ class MacMessages:
         """An attachment as a picture the inbox can draw: as it is when it already
         is one, otherwise a JPEG made with sips."""
         path, _, _ = self.attachment_path(agent, attachment)
-        with path.open('rb') as file:
-            head = file.read(16)
-        kind = image_type(head)
-        if kind in WEB_IMAGES and path.stat().st_size <= MAX_DIRECT_IMAGE:
-            return kind, path.read_bytes()
-        cache = Path(tempfile.gettempdir()) / 'clovy-attachments'
-        cache.mkdir(mode=0o700, exist_ok=True)
-        stat = path.stat()
+        try:
+            with path.open('rb') as file:
+                head = file.read(16)
+            stat = path.stat()
+            kind = image_type(head)
+            if kind in WEB_IMAGES and stat.st_size <= MAX_DIRECT_IMAGE:
+                return kind, path.read_bytes()
+        except OSError as error:
+            raise MessagesError('Messages no longer has that attachment on this Mac.') from error
+        cache = self.targets.parent / 'attachment-cache'
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(cache, 0o700)
+        except OSError:
+            pass
         out = cache / f'{attachment}-{int(stat.st_mtime)}-{stat.st_size}.jpg'
         if not out.is_file():
+            fd, tmp_name = tempfile.mkstemp(prefix=f'.{attachment}-', suffix='.jpg', dir=cache)
+            os.close(fd)
+            tmp = Path(tmp_name)
             try:
                 subprocess.run(
-                    ['/usr/bin/sips', '-s', 'format', 'jpeg', '-Z', PREVIEW_EDGE, str(path), '--out', str(out)],
+                    ['/usr/bin/sips', '-s', 'format', 'jpeg', '-Z', PREVIEW_EDGE, str(path), '--out', str(tmp)],
                     capture_output=True, timeout=20, check=True,
                 )
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, out)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
-                out.unlink(missing_ok=True)
+                tmp.unlink(missing_ok=True)
                 raise MessagesError('That attachment is not a picture Clovy can show.') from error
-        return 'image/jpeg', out.read_bytes()
+            self._prune_preview_cache(cache)
+        try:
+            if out.stat().st_size > MAX_PREVIEW_IMAGE:
+                raise MessagesError('That attachment is too large for Clovy to preview.')
+            return 'image/jpeg', out.read_bytes()
+        except OSError as error:
+            raise MessagesError('That attachment is not a picture Clovy can show.') from error
+
+    def _prune_preview_cache(self, cache):
+        try:
+            entries = sorted(
+                (entry for entry in cache.iterdir() if entry.is_file() and not entry.name.startswith('.')),
+                key=lambda entry: entry.stat().st_mtime,
+                reverse=True,
+            )
+            for stale in entries[MAX_CACHE_FILES:]:
+                stale.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def open_attachment(self, agent, attachment):
         path, _, _ = self.attachment_path(agent, attachment)
+        openable = path.suffix.lower().lstrip('.') in OPENABLE
+        cmd = ['/usr/bin/open', *([] if openable else ['-R']), str(path)]
         try:
-            subprocess.run(['/usr/bin/open', str(path)], capture_output=True, timeout=10, check=True)
+            subprocess.run(cmd, capture_output=True, timeout=10, check=True)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
             raise MessagesError('macOS could not open that attachment.') from error
-        return {'opened': True}
+        return {'opened': openable}
 
     def reactions(self, db, chat, since):
         columns = {row[1] for row in db.execute('PRAGMA table_info(message)')}
@@ -418,6 +484,8 @@ class MacMessages:
         return fold_reactions(rows)
 
     def send(self, agent, text):
+        if '\x00' in text:
+            raise MessagesError('Messages cannot send text containing NUL bytes.')
         with self.open_database() as db:
             _, guid, _ = self.selected(db, agent)
         try:
@@ -427,6 +495,8 @@ class MacMessages:
             )
         except subprocess.TimeoutExpired as error:
             raise MessagesError('Messages did not confirm the send. Check the chat before retrying.') from error
+        except (OSError, ValueError) as error:
+            raise MessagesError('Messages could not be reached on this Mac.') from error
         if result.returncode:
             if '-1743' in result.stderr:
                 raise MessagesError('Allow the launcher to control Messages in System Settings → Privacy & Security → Automation.')

@@ -15,7 +15,9 @@ export function grokAvatar({ agentId, avatarShape, avatarColor }) {
 
   const mixed = Math.imul(hash ^ (hash >>> 16), 73244475);
   const shapeSeed = Math.imul(mixed ^ (mixed >>> 13), 3266489909);
-  const shape = avatarShape || shapes[((shapeSeed ^ (shapeSeed >>> 16)) >>> 0) % shapes.length];
+  const shape = shapes.includes(avatarShape)
+    ? avatarShape
+    : shapes[((shapeSeed ^ (shapeSeed >>> 16)) >>> 0) % shapes.length];
 
   const seed = (hash + 1831565813) | 0;
   const hashStep = Math.imul(seed ^ (seed >>> 15), 1 | seed);

@@ -1,6 +1,72 @@
-import type { AnimationEvent, ReactNode } from "react";
+import { type AnimationEvent, type ReactNode, useEffect, useRef, useState } from "react";
 
 import { repairContractionSpacing } from "../../lib/agent-chat-runtime";
+
+function CodeBlock({
+  body,
+  language,
+  children,
+}: {
+  body: string;
+  language: string;
+  children: ReactNode;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  const copy = () => {
+    const text = body;
+    const markCopied = () => {
+      setCopied(true);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1600);
+    };
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).then(markCopied, () => {});
+      return;
+    }
+    try {
+      const el = document.createElement("textarea");
+      el.value = text;
+      el.setAttribute("readonly", "");
+      el.style.position = "fixed";
+      el.style.opacity = "0";
+      document.body.appendChild(el);
+      el.select();
+      document.execCommand("copy");
+      el.remove();
+      markCopied();
+    } catch {
+      // Clipboard unavailable in this environment.
+    }
+  };
+
+  return (
+    <div className="agent-code-block">
+      <div className="agent-code-block-header">
+        <span className="agent-code-block-lang">{language || "code"}</span>
+        <button
+          type="button"
+          className="agent-code-block-copy"
+          onClick={copy}
+          aria-label={copied ? "Copied code" : "Copy code"}
+        >
+          {copied ? "Copied" : "Copy"}
+        </button>
+      </div>
+      <pre>
+        <code>{children}</code>
+      </pre>
+    </div>
+  );
+}
 
 // Shared with the streaming holdback so text is classified by the same inline
 // grammar before and after it reaches the renderer. Emphasis delimiters must
@@ -162,6 +228,11 @@ function renderMarkdownBlocks(
 
     if (trimmed.startsWith("```")) {
       flushParagraph();
+      const language = trimmed
+        .slice(3)
+        .trim()
+        .split(/\s+/)[0]
+        ?.replace(/[^a-zA-Z0-9_+#.-]/g, "") ?? "";
       const code: string[] = [];
       index += 1;
       while (index < lines.length && !lines[index].trim().startsWith("```")) {
@@ -172,10 +243,11 @@ function renderMarkdownBlocks(
       // so we don't flash an empty code block (a bare padded gray bar).
       const body = code.join("\n");
       if (body.trim()) {
+        const codeKey = `code-${key++}`;
         blocks.push(
-          <pre key={`code-${key++}`}>
-            <code>{highlightText(body, highlight, `code-${key}`, highlightCursor)}</code>
-          </pre>,
+          <CodeBlock key={codeKey} body={body} language={language}>
+            {highlightText(body, highlight, codeKey, highlightCursor)}
+          </CodeBlock>,
         );
       }
       continue;

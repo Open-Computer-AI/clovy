@@ -8,7 +8,17 @@
  * and invokes `tauri build` without mutating tracked files.
  */
 import { spawn } from "node:child_process";
-import { access, chmod, cp, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  access,
+  chmod,
+  cp,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,10 +53,13 @@ async function copyCleanAgentHub(src, dest) {
     const name = entry.name;
     if (
       name === "__pycache__" ||
+      name === ".pytest_cache" ||
+      name === ".DS_Store" ||
       name === "output" ||
       name === ".gitignore" ||
       name.startsWith("test_") ||
       name.endsWith(".patch") ||
+      name.endsWith(".pyc") ||
       name.endsWith(".md")
     ) {
       continue;
@@ -99,11 +112,26 @@ async function main() {
 
   // Bundle local connector runtimes (chatgpt-dots-clovy + grokbot) when present
   // so fresh machines work out of the box without manual runtime setup.
-  const runtimeSource =
-    process.env.MOSS_RUNTIME_SOURCE ||
-    (process.platform === "darwin"
-      ? join(homedir(), "Library", "Application Support", "Mossline", "runtime")
-      : join(homedir(), ".local", "share", "mossline", "runtime"));
+  const defaultRuntimeSources =
+    process.platform === "darwin"
+      ? [
+          join(homedir(), "Library", "Application Support", "Mossline", "runtime"),
+          "/Applications/Clovy.app/Contents/Resources/runtime",
+        ]
+      : [join(homedir(), ".local", "share", "mossline", "runtime")];
+  const runtimeCandidates = process.env.MOSS_RUNTIME_SOURCE
+    ? [process.env.MOSS_RUNTIME_SOURCE, ...defaultRuntimeSources]
+    : defaultRuntimeSources;
+  let runtimeSource = runtimeCandidates[0];
+  for (const candidate of runtimeCandidates) {
+    try {
+      await access(candidate);
+      runtimeSource = candidate;
+      break;
+    } catch {
+      /* Try next candidate. */
+    }
+  }
   const runtimeDest = join(stage, "resources", "runtime");
   let hasBundledRuntime = false;
   for (const item of ["chatgpt-dots-clovy", "grokbot"]) {
@@ -135,10 +163,17 @@ async function main() {
     const synapseSrc = join(runtimeSource, "synapse");
     const synapsePythonLink = join(synapseSrc, "bin", "python");
     try {
-      const realPythonBin = await realpath(synapsePythonLink);
-      const pythonHomeSrc = resolve(realPythonBin, "..", "..");
       const pythonDest = join(runtimeDest, "python");
       const synapseDest = join(runtimeDest, "synapse");
+      const prebundledPython = join(runtimeSource, "python");
+      let pythonHomeSrc;
+      try {
+        await access(join(prebundledPython, "bin", "python3"));
+        pythonHomeSrc = prebundledPython;
+      } catch {
+        const realPythonBin = await realpath(synapsePythonLink);
+        pythonHomeSrc = resolve(realPythonBin, "..", "..");
+      }
       await mkdir(pythonDest, { recursive: true });
       const skipPython = (p) =>
         !p.includes("/__pycache__") &&
@@ -190,11 +225,21 @@ async function main() {
 
     // Bundle standalone `node` binary as a fallback (placed at the end of PATH)
     // so Grok Bot & Slack live socket work on fresh Macs without Node installed.
+    // Prefer the slimmer arch-specific runtimeSource/bin/node (~108 MB) over
+    // a fat universal host node binary (~233 MB) when available.
     try {
       const nodeBinDir = join(runtimeDest, "bin");
       await mkdir(nodeBinDir, { recursive: true });
       const nodeDest = join(nodeBinDir, "node");
-      await cp(process.execPath, nodeDest);
+      const prebundledNode = join(runtimeSource, "bin", "node");
+      let nodeSrc = process.execPath;
+      try {
+        await access(prebundledNode);
+        nodeSrc = prebundledNode;
+      } catch {
+        /* Fall back to host process.execPath. */
+      }
+      await cp(nodeSrc, nodeDest);
       await chmod(nodeDest, 0o755);
       hasBundledRuntime = true;
     } catch (err) {
@@ -218,7 +263,7 @@ async function main() {
     app: {
       ...baseConfig.app,
       security: {
-        csp: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* wss://api.x.ai; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        csp: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; worker-src 'self' blob:; font-src 'self'; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* wss://api.x.ai; frame-src 'self' http://localhost:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
       },
     },
     bundle: {

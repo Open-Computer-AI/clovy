@@ -22,7 +22,9 @@ export function linkLabel(url: string) {
 /** Slack's angle-bracket tokens: links, mentions, channels, broadcasts. */
 function tokens(text: string, link: (url: string, label: string) => string) {
   return text.replace(/<([^<>\s][^<>]*)>/g, (whole, inner: string) => {
-    const [target, label] = inner.split("|", 2) as [string, string | undefined];
+    const bar = inner.indexOf("|");
+    const target = bar >= 0 ? inner.slice(0, bar) : inner;
+    const label = bar >= 0 ? inner.slice(bar + 1) : undefined;
     if (/^(?:https?:\/\/|mailto:)/.test(target)) {
       const text = decode(label?.trim() || "");
       return link(target, !text || text === target ? linkLabel(target) : text);
@@ -34,6 +36,12 @@ function tokens(text: string, link: (url: string, label: string) => string) {
   });
 }
 
+/** Run a text transform only outside fenced code blocks and inline code spans. */
+function transformOutsideCode(text: string, fn: (segment: string) => string) {
+  const parts = text.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  return parts.map((part, index) => (index % 2 === 1 ? part : fn(part))).join("");
+}
+
 /** Plain text for one-line places like the thread list: links become their labels. */
 export function slackPlain(text: string) {
   return decode(tokens(text, (_, label) => label))
@@ -42,31 +50,34 @@ export function slackPlain(text: string) {
 }
 
 export function slackMarkdown(text: string) {
-  let out = tokens(
-    text,
-    (url, label) => `[${label.replace(/[[\]]/g, "")}](${url.replace(/\)/g, "%29")})`,
-  );
-  out = decode(out);
-  // Emphasis: Slack's *bold*, _italic_ and ~strike~, only where they hug words.
-  const edge = "(^|[\\s(\"'“‘])";
-  const end = "(?=$|[\\s.,!?;:)\"'”’])";
-  out = out
-    .replace(new RegExp(`${edge}\\*(?=\\S)([^*\\n]*?\\S)\\*${end}`, "gm"), "$1**$2**")
-    .replace(new RegExp(`${edge}_(?=\\S)([^_\\n]*?\\S)_${end}`, "gm"), "$1*$2*")
-    .replace(new RegExp(`${edge}~(?=\\S)([^~\\n]*?\\S)~${end}`, "gm"), "$1~~$2~~");
-  // Line breaks that were flattened into runs of spaces: a list item starts
-  // its own line, and a run after the end of a sentence starts a paragraph.
-  out = out
-    .replace(/[ \t]{2,}(?=(?:\d{1,2}[.)]|[•◦▪‣-])\s)/g, "\n")
-    .replace(/([.!?:…)\]])[ \t]{2,}(?=\S)/g, "$1\n\n")
-    .replace(/[ \t]{2,}/g, " ");
-  // Slack bullets become list items, and a list sits on its own after a sentence.
-  out = out
-    .replace(/^[ \t]*[•◦▪‣][ \t]+/gm, "- ")
-    .replace(/^[ \t]*(\d{1,2})\)[ \t]+/gm, "$1. ")
-    .replace(/([^\n])\n((?:- |\d{1,2}\. ))/g, "$1\n\n$2")
-    .replace(/^((?:- |\d{1,2}\. ).*)\n\n(?=(?:- |\d{1,2}\. ))/gm, "$1\n");
-  return out.trim();
+  const formatSegment = (segment: string) => {
+    let out = tokens(
+      segment,
+      (url, label) => `[${label.replace(/[[\]]/g, "")}](${url.replace(/\)/g, "%29")})`,
+    );
+    out = decode(out);
+    // Emphasis: Slack's *bold*, _italic_ and ~strike~, only where they hug words.
+    const edge = "(^|[\\s(\"'“‘])";
+    const end = "(?=$|[\\s.,!?;:)\"'”’])";
+    out = out
+      .replace(new RegExp(`${edge}\\*(?=\\S)([^*\\n]*?\\S)\\*${end}`, "gm"), "$1**$2**")
+      .replace(new RegExp(`${edge}_(?=\\S)([^_\\n]*?\\S)_${end}`, "gm"), "$1*$2*")
+      .replace(new RegExp(`${edge}~(?=\\S)([^~\\n]*?\\S)~${end}`, "gm"), "$1~~$2~~");
+    // Line breaks that were flattened into runs of spaces: a list item starts
+    // its own line, and a run after the end of a sentence starts a paragraph.
+    out = out
+      .replace(/[ \t]{2,}(?=(?:\d{1,2}[.)]|[•◦▪‣-])\s)/g, "\n")
+      .replace(/([.!?:…)\]])[ \t]{2,}(?=\S)/g, "$1\n\n")
+      .replace(/[ \t]{2,}/g, " ");
+    // Slack bullets become list items, and a list sits on its own after a sentence.
+    out = out
+      .replace(/^[ \t]*[•◦▪‣][ \t]+/gm, "- ")
+      .replace(/^[ \t]*(\d{1,2})\)[ \t]+/gm, "$1. ")
+      .replace(/([^\n])\n((?:- |\d{1,2}\. ))/g, "$1\n\n$2")
+      .replace(/^((?:- |\d{1,2}\. ).*)\n\n(?=(?:- |\d{1,2}\. ))/gm, "$1\n");
+    return out;
+  };
+  return transformOutsideCode(text, formatSegment).trim();
 }
 
 /**
@@ -75,9 +86,11 @@ export function slackMarkdown(text: string) {
  * address at the start of the text or after a space counts as bare.
  */
 export function linkify(text: string) {
-  return text.replace(/(^|\s)(https?:\/\/[^\s<>]+)/g, (_, before: string, found: string) => {
-    const url = found.replace(/[.,!?;:'"”’)\]]+$/, "");
-    const label = linkLabel(url).replace(/[[\]]/g, "");
-    return `${before}[${label}](${url.replace(/\)/g, "%29")})${found.slice(url.length)}`;
-  });
+  return transformOutsideCode(text, (segment) =>
+    segment.replace(/(^|\s)(https?:\/\/[^\s<>]+)/g, (_, before: string, found: string) => {
+      const url = found.replace(/[.,!?;:'"”’)\]]+$/, "");
+      const label = linkLabel(url).replace(/[[\]]/g, "");
+      return `${before}[${label}](${url.replace(/\)/g, "%29")})${found.slice(url.length)}`;
+    }),
+  );
 }

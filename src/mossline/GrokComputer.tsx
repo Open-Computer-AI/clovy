@@ -28,13 +28,24 @@ function GrokComputerSession({ retry }: { retry: () => void }) {
   return (
     <section className="mossline-computer" aria-label="Shared Grok computer">
       {url ? (
-        <iframe
-          className="mossline-computer-frame"
-          src={url}
-          title="Live view of the shared Grok computer"
-          referrerPolicy="no-referrer"
-          tabIndex={-1}
-        />
+        <>
+          <iframe
+            className="mossline-computer-frame"
+            src={url}
+            title="Live view of the shared Grok computer"
+            referrerPolicy="no-referrer"
+            tabIndex={-1}
+          />
+          <button
+            type="button"
+            className="mossline-computer-refresh"
+            onClick={retry}
+            aria-label="Refresh Grok computer"
+            title="Refresh computer view"
+          >
+            Refresh
+          </button>
+        </>
       ) : (
         <div className="mossline-computer-status">
           <p role="status">

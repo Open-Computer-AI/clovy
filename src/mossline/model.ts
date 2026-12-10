@@ -14,6 +14,13 @@ export type FoChatId = `fo-${string}`;
 export type AgentId = BuiltinAgentId | DotAgentId | `grok-${string}` | FoChatId;
 export const agentIds = Object.keys(agents) as BuiltinAgentId[];
 export type GrokBot = { id: "grok" | `grok-${string}`; name: string };
+export type GrokAccountInfo = {
+  id: string;
+  label: string;
+  ready: boolean;
+  botsCount: number;
+  canRemove: boolean;
+};
 /** How a Fo chat reached Fo: in Fo's app, by iMessage, by email or by phone. */
 export type FoChatKind = "chat" | "sms" | "email" | "call";
 /** One chat in your Fo account. Pinned chats come first. `at` is its last activity. */
@@ -23,6 +30,16 @@ export type FoChat = {
   pinned: boolean;
   kind?: FoChatKind;
   at?: string;
+  accountId?: string;
+  accountName?: string;
+};
+export type FoAccountInfo = {
+  id: string;
+  account: string;
+  signedIn: boolean;
+  chatCount?: number;
+  canRemove?: boolean;
+  error?: string;
 };
 /** Fo's apps list this many recent chats before "View all". */
 export const FO_RECENTS = 3;
@@ -41,6 +58,7 @@ export type FoState = {
   route: FoRoute;
   signedIn: boolean;
   account: string;
+  accounts?: FoAccountInfo[];
   chats: FoChat[];
   error?: string;
 };

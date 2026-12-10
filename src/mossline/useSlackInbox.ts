@@ -1,7 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { localValue, type Message, type Mode, saveValue } from "./model";
-import { slackMarkdown } from "./slackFormat";
+import { slackMarkdown, slackPlain } from "./slackFormat";
 import { inboxRequest } from "./useInbox";
 
 export type SlackThread = Message & { replies: number; lastReply: string };
@@ -112,8 +112,12 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const [sending, setSending] = useState(false);
+  const [loadingMoreThreads, setLoadingMoreThreads] = useState(false);
+  const [loadingMoreReplies, setLoadingMoreReplies] = useState(false);
+  const [sendingThread, setSendingThread] = useState<string | null>(null);
+  const [statusRetry, setStatusRetry] = useState(0);
   const pendingSend = useRef<PendingSend>();
+  const moreCtrl = useRef<AbortController>();
   const location = useRef({ selected, visible });
   location.current = { selected, visible };
   const cursors = useRef<Record<string, string>>({});
@@ -183,21 +187,27 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
         const pending = pendingSend.current;
         if (
           pending?.id === id &&
-          page.messages.some(
-            (message) =>
-              message.self &&
-              !message.appSent &&
-              message.id > pending.after &&
-              Number(message.id) >= pending.started &&
-              slackText(message.text) === pending.text,
-          )
+          page.messages.some((message) => {
+            if (
+              !message.self ||
+              message.appSent ||
+              !(message.id > pending.after) ||
+              !(Number(message.id) >= pending.started)
+            ) {
+              return false;
+            }
+            const decoded = slackText(message.text).trim();
+            if (decoded === pending.text) return true;
+            // Slack rewrites URLs (`https://...` -> `<https://...|...>`) and entities.
+            return slackPlain(message.text) === slackPlain(pending.text);
+          })
         ) {
           clearTimeout(pending.timer);
           pendingSend.current = undefined;
           setDrafts((previous) =>
             previous[id] === pending.draft ? { ...previous, [id]: "" } : previous,
           );
-          setSending(false);
+          setSendingThread(null);
           void invoke("close_slack_composer").catch(() => {});
         }
         for (const message of page.messages) {
@@ -221,18 +231,33 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
   );
 
   useEffect(() => {
+    void statusRetry;
     if (sample) return;
     const ctrl = new AbortController();
-    void inboxRequest("/api/session", undefined, ctrl.signal)
-      .then(() => inboxRequest<Status>("/api/slack/status", undefined, ctrl.signal))
-      .then((next) => {
-        if (!ctrl.signal.aborted) setStatus(next);
-      })
-      .catch((error) => {
-        if (!ctrl.signal.aborted) fail(error);
-      });
-    return () => ctrl.abort();
-  }, [sample, fail]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let delay = 2000;
+    const load = () => {
+      void inboxRequest("/api/session", undefined, ctrl.signal)
+        .then(() => inboxRequest<Status>("/api/slack/status", undefined, ctrl.signal))
+        .then((next) => {
+          if (!ctrl.signal.aborted) {
+            setError("");
+            setStatus(next);
+          }
+        })
+        .catch((error) => {
+          if (ctrl.signal.aborted) return;
+          fail(error);
+          timer = setTimeout(load, delay);
+          delay = Math.min(delay * 2, 15_000);
+        });
+    };
+    load();
+    return () => {
+      ctrl.abort();
+      clearTimeout(timer);
+    };
+  }, [sample, fail, statusRetry]);
 
   useEffect(() => {
     if (sample) return;
@@ -333,6 +358,7 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
     () => () => {
       clearTimeout(pendingSend.current?.timer);
       pendingSend.current = undefined;
+      moreCtrl.current?.abort();
     },
     [],
   );
@@ -353,6 +379,8 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
   );
   const value = selected ? (drafts[selected] ?? "") : "";
 
+  const sending = Boolean(selected && sendingThread === selected);
+
   return {
     status,
     sample,
@@ -364,7 +392,21 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
     value,
     error,
     loading,
+    loadingMoreThreads,
+    loadingMoreReplies,
     sending,
+    retryStatus: () => {
+      setError("");
+      setStatusRetry((n) => n + 1);
+    },
+    cancelSending: sending
+      ? () => {
+          clearTimeout(pendingSend.current?.timer);
+          pendingSend.current = undefined;
+          setSendingThread(null);
+          void invoke("close_slack_composer").catch(() => {});
+        }
+      : undefined,
     openInSlack:
       !sample && selected && isTauri()
         ? () => {
@@ -381,10 +423,34 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
           (sum, mark) => sum + (mark.unread ? Math.max(1, mark.count ?? 1) : 0),
           0,
         ),
-    moreThreads: !sample && list.next ? () => void fetchList(list.next) : undefined,
+    moreThreads:
+      !sample && list.next && !loadingMoreThreads
+        ? () => {
+            const nextCursor = list.next;
+            if (!nextCursor) return;
+            moreCtrl.current?.abort();
+            const ctrl = new AbortController();
+            moreCtrl.current = ctrl;
+            setLoadingMoreThreads(true);
+            void fetchList(nextCursor, ctrl.signal).finally(() => {
+              if (!ctrl.signal.aborted) setLoadingMoreThreads(false);
+            });
+          }
+        : undefined,
     moreReplies:
-      !sample && selected && history[selected]?.next
-        ? () => void fetchThread(selected, cursors.current[selected])
+      !sample && selected && history[selected]?.next && !loadingMoreReplies
+        ? () => {
+            const id = selected;
+            const cursor = cursors.current[id];
+            if (!cursor) return;
+            moreCtrl.current?.abort();
+            const ctrl = new AbortController();
+            moreCtrl.current = ctrl;
+            setLoadingMoreReplies(true);
+            void fetchThread(id, cursor, "", ctrl.signal).finally(() => {
+              if (!ctrl.signal.aborted) setLoadingMoreReplies(false);
+            });
+          }
         : undefined,
     setDraft(text: string) {
       if (selected) setDrafts((previous) => ({ ...previous, [selected]: text }));
@@ -419,7 +485,7 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
         started: Date.now() / 1000 - 3,
       };
       pendingSend.current = attempt;
-      setSending(true);
+      setSendingThread(id);
       setError("");
       try {
         await openComposer(id, text);
@@ -428,7 +494,7 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
           void fetchThread(id, "", attempt.after).finally(() => {
             if (pendingSend.current !== attempt) return;
             pendingSend.current = undefined;
-            setSending(false);
+            setSendingThread(null);
             setError(
               "Slack hasn’t confirmed the send. Check the Slack window before trying again.",
             );
@@ -437,7 +503,7 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
       } catch (error) {
         if (pendingSend.current !== attempt) return;
         pendingSend.current = undefined;
-        setSending(false);
+        setSendingThread(null);
         fail(error);
       }
     },

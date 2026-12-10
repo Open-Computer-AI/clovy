@@ -1,5 +1,6 @@
 import { IconArrowCornerDownRight } from "central-icons/IconArrowCornerDownRight";
-import { useState } from "react";
+import { IconCrossLarge } from "central-icons/IconCrossLarge";
+import { useEffect, useRef, useState } from "react";
 import { FileTypeIcon } from "../components/agent/FileTypeIcon";
 import type { LinkPreview, ReplyQuote, SharedFile } from "./model";
 import { inboxRequest } from "./useInbox";
@@ -57,10 +58,12 @@ function kindOf(file: SharedFile) {
 function Photo({
   agent,
   file,
+  onPreview,
   onOpen,
 }: {
   agent: string;
   file: SharedFile;
+  onPreview: (file: SharedFile) => void;
   onOpen: (file: SharedFile) => void;
 }) {
   const [state, setState] = useState<"loading" | "shown" | "failed">("loading");
@@ -72,7 +75,7 @@ function Photo({
       data-state={state}
       aria-label={`Open ${file.name}`}
       title={file.name}
-      onClick={() => onOpen(file)}
+      onClick={() => onPreview(file)}
     >
       <img
         src={fileUrl(agent, file.id)}
@@ -83,6 +86,66 @@ function Photo({
         onError={() => setState("failed")}
       />
     </button>
+  );
+}
+
+function ImageLightbox({
+  agent,
+  file,
+  onOpenExternal,
+  onClose,
+}: {
+  agent: string;
+  file: SharedFile;
+  onOpenExternal: (file: SharedFile) => void;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onClose]);
+  return (
+    <div
+      className="mossline-lightbox"
+      role="dialog"
+      aria-modal="true"
+      aria-label={file.name}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") onClose();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="mossline-lightbox-bar">
+        <span className="mossline-lightbox-name">{file.name}</span>
+        <div className="mossline-lightbox-actions">
+          <button
+            type="button"
+            className="mossline-lightbox-btn"
+            onClick={() => onOpenExternal(file)}
+          >
+            Open externally
+          </button>
+          <button
+            type="button"
+            className="mossline-lightbox-close"
+            aria-label="Close image preview"
+            onClick={onClose}
+          >
+            <IconCrossLarge size={16} />
+          </button>
+        </div>
+      </div>
+      <img className="mossline-lightbox-img" src={fileUrl(agent, file.id)} alt={file.name} />
+    </div>
   );
 }
 
@@ -144,6 +207,7 @@ function LinkCard({ agent, link }: { agent: string; link: LinkPreview }) {
         ) : null}
         <span className="mossline-card-text">
           <span className="mossline-card-title">{link.title || site}</span>
+          {link.summary ? <span className="mossline-card-summary">{link.summary}</span> : null}
           <span className="mossline-card-detail">{site}</span>
         </span>
       </span>
@@ -161,29 +225,57 @@ export function MessageMedia({
   files?: SharedFile[];
 }) {
   const [error, setError] = useState<string>();
+  const [lightbox, setLightbox] = useState<SharedFile | null>(null);
+  const openingRef = useRef(new Set<string>());
   if (!link && !files?.length) return null;
   const open = (file: SharedFile) => {
+    if (openingRef.current.has(file.id)) return;
+    openingRef.current.add(file.id);
     setError(undefined);
-    inboxRequest(`${fileUrl(agent, file.id)}/open`, {}).catch((reason) =>
-      setError(
-        reason instanceof Error && reason.message ? reason.message : `${file.name} did not open.`,
-      ),
-    );
+    inboxRequest(`${fileUrl(agent, file.id)}/open`, {})
+      .catch((reason) =>
+        setError(
+          reason instanceof Error && reason.message ? reason.message : `${file.name} did not open.`,
+        ),
+      )
+      .finally(() => {
+        openingRef.current.delete(file.id);
+      });
   };
   return (
     <div className="mossline-media">
       {files?.map((file) =>
         file.mime.startsWith("image/") ? (
-          <Photo key={file.id} agent={agent} file={file} onOpen={open} />
+          <Photo
+            key={`${file.id}:${file.name}`}
+            agent={agent}
+            file={file}
+            onPreview={setLightbox}
+            onOpen={open}
+          />
         ) : (
           <FileCard key={file.id} file={file} onOpen={open} />
         ),
       )}
-      {link ? <LinkCard agent={agent} link={link} /> : null}
+      {link ? (
+        <LinkCard
+          key={`${link.url}:${link.image ?? ""}:${link.icon ?? ""}`}
+          agent={agent}
+          link={link}
+        />
+      ) : null}
       {error ? (
         <p className="mossline-media-error" role="alert">
           {error}
         </p>
+      ) : null}
+      {lightbox ? (
+        <ImageLightbox
+          agent={agent}
+          file={lightbox}
+          onOpenExternal={open}
+          onClose={() => setLightbox(null)}
+        />
       ) : null}
     </div>
   );

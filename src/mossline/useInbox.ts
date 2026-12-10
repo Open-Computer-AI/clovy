@@ -9,8 +9,10 @@ import {
   type DotAgentId,
   dotIds,
   type Entry,
+  type FoChat,
   type FoState,
   foReplying,
+  type GrokAccountInfo,
   type GrokBot,
   type GrokPresentation,
   type GrokUpdate,
@@ -37,8 +39,19 @@ const backgroundSyncMs = 30_000;
 // While a new Dot is being linked, look again this soon instead of waiting for
 // the regular 5-second check.
 const linkingCheckMs = 1_000;
-type Outgoing = { message: Message; known: Set<string>; sentMessageId?: string };
+const pendingTtlMs = 5 * 60 * 1000;
+const maxDotPagesPerClick = 5;
+type Outgoing = { message: Message; known: Set<string>; sentMessageId?: string; sentAt: number };
 type Outbox = Partial<Record<AgentId, Outgoing[]>>;
+export type FailedSend = {
+  id: string;
+  text: string;
+  file?: File;
+  attachmentName?: string;
+  error: string;
+  timestamp: string;
+};
+type FailedOutbox = Partial<Record<AgentId, FailedSend[]>>;
 type ReadMarkers = Partial<
   Record<
     AgentId,
@@ -59,20 +72,88 @@ type DotArchive = {
 };
 const emptyDotArchive: DotArchive = { messages: [], loading: false };
 
+function normalizeForMatch(text: string): string {
+  return text.replace(/\r\n/g, "\n").trim();
+}
+
+function sameMessages(a: Message[], b: Message[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const left = a[i];
+    const right = b[i];
+    if (
+      left.id !== right.id ||
+      left.text !== right.text ||
+      left.displayText !== right.displayText ||
+      left.self !== right.self ||
+      left.timestamp !== right.timestamp ||
+      left.attachment !== right.attachment ||
+      left.attachmentName !== right.attachmentName ||
+      left.clientNonce !== right.clientNonce ||
+      left.reactions?.length !== right.reactions?.length ||
+      left.attachments?.length !== right.attachments?.length ||
+      left.attachmentNames?.length !== right.attachmentNames?.length ||
+      left.event?.type !== right.event?.type ||
+      left.link?.url !== right.link?.url
+    ) {
+      return false;
+    }
+    if (left.reactions && right.reactions) {
+      for (let r = 0; r < left.reactions.length; r++) {
+        if (
+          left.reactions[r].emoji !== right.reactions[r].emoji ||
+          left.reactions[r].self !== right.reactions[r].self
+        ) {
+          return false;
+        }
+      }
+    }
+    if (left.event && right.event && JSON.stringify(left.event) !== JSON.stringify(right.event)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function removeConfirmed(outbox: Outbox, id: AgentId, messages: Message[]): Outbox {
   const outgoing = outbox[id];
   if (!outgoing?.length) return outbox;
   const matched = new Set<string>();
-  const remaining = outgoing.filter(({ message, known, sentMessageId }) => {
-    const confirmed = messages.find(
-      (item) =>
-        item.self &&
-        !known.has(item.id) &&
-        !matched.has(item.id) &&
-        (sentMessageId
-          ? item.clientNonce === sentMessageId
-          : item.text === message.text && item.attachmentName === message.attachmentName),
-    );
+  const now = Date.now();
+  const remaining = outgoing.filter(({ message, known, sentMessageId, sentAt }) => {
+    const targetText = normalizeForMatch(message.text);
+    const confirmed = messages.find((item) => {
+      if (!item.self || known.has(item.id) || matched.has(item.id)) return false;
+      if (sentMessageId) return item.clientNonce === sentMessageId;
+      if (item.text === message.text && item.attachmentName === message.attachmentName) return true;
+      if (
+        !message.attachmentName &&
+        !item.attachmentName &&
+        normalizeForMatch(item.displayText ?? item.text) === targetText
+      ) {
+        return true;
+      }
+      if (message.attachmentName) {
+        if (item.attachmentName === message.attachmentName) return true;
+        if (
+          item.attachment &&
+          (item.attachmentNames?.includes(message.attachmentName) ||
+            item.text === "Attachment in ChatGPT" ||
+            item.text === message.attachmentName ||
+            normalizeForMatch(item.text) === targetText)
+        ) {
+          return true;
+        }
+      }
+      // Fallback: if a brand-new self message arrived after this send and >15s elapsed,
+      // avoid keeping a permanently duplicated optimistic bubble due to provider text normalization.
+      if (now - sentAt > 15_000 && item.timestamp) {
+        const itemMs = Date.parse(item.timestamp);
+        if (Number.isFinite(itemMs) && itemMs >= sentAt - 5_000) return true;
+      }
+      return false;
+    });
     if (!confirmed) return true;
     matched.add(confirmed.id);
     return false;
@@ -116,22 +197,25 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
   const [live, setLive] = useState<InboxSync>({});
   const [readMarkers, setReadMarkers] = useState<ReadMarkers>(() => localValue("readMarkers", {}));
   const [outbox, setOutbox] = useState<Outbox>({});
+  const [failedOutbox, setFailedOutbox] = useState<FailedOutbox>({});
   const received = useRef<Partial<Record<AgentId, Message[]>>>({});
-  const [dotArchive, setDotArchive] = useState(emptyDotArchive);
+  const [dotArchives, setDotArchives] = useState<Partial<Record<DotAgentId, DotArchive>>>({});
   const [dotTyping, setDotTyping] = useState<Partial<Record<DotAgentId, boolean>>>({});
   const [dotWorkingStatus, setDotWorkingStatus] = useState<
     Partial<Record<DotAgentId, DotWorkingStatus>>
   >({});
   const watchingDots = useRef(false);
-  const archiveRequest = useRef<AbortController | null>(null);
+  const archiveRequests = useRef<Partial<Record<DotAgentId, AbortController>>>({});
   const [connections, setConnections] = useState<Connections>({});
   const [grok, setGrok] = useState<Partial<Record<AgentId, GrokPresentation>>>({});
   const [grokBots, setGrokBots] = useState<GrokBot[]>([]);
+  const [grokAccounts, setGrokAccounts] = useState<GrokAccountInfo[]>([]);
   const [fo, setFo] = useState<FoState>();
   const [beeper, setBeeper] = useState("");
   const [pending, setPending] = useState<Partial<Record<AgentId, Pending>>>({});
   const [alerts, setAlerts] = useState<Partial<Record<AgentId, string>>>({});
   const [serviceNotice, setServiceNotice] = useState("");
+  const [nextRetryAt, setNextRetryAt] = useState<number | null>(null);
   // The first status check only: onboarding waits on it, then never looks again.
   const [statusState, setStatusState] = useState<"pending" | "ready" | "failed">("pending");
   const [checking, setChecking] = useState(false);
@@ -139,14 +223,36 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
   const modeRef = useRef(mode);
   const activeRef = useRef(active);
   const visibleChatRef = useRef(visibleChat);
+  const windowFocused = useRef(true);
   const refreshThread = useRef<(id: AgentId, changedDuringSync?: boolean) => void>(() => {});
   const refreshConnections = useRef<(force?: boolean) => void>(() => {});
+  const registerLiveTarget = useRef<(id: AgentId) => void>(() => {});
   const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
   const pendingRef = useRef<Partial<Record<AgentId, Pending>>>({});
 
   function updatePending(id: AgentId, value: Pending | undefined) {
     pendingRef.current = { ...pendingRef.current, [id]: value };
     setPending(pendingRef.current);
+  }
+
+  function openFoChat(chat: FoChat) {
+    setFo((current) => {
+      if (!current) return current;
+      if (current.chats.some((item) => item.id === chat.id)) return current;
+      return { ...current, chats: [chat, ...current.chats] };
+    });
+    setConnections((current) => {
+      if (current[chat.id]?.ready) return current;
+      return {
+        ...current,
+        [chat.id]: {
+          label: "Connected",
+          detail: "Using your Fo account.",
+          ready: true,
+        },
+      };
+    });
+    registerLiveTarget.current(chat.id);
   }
 
   async function changeMode(next: Mode) {
@@ -170,7 +276,9 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
     pendingRef.current = {};
     setPending({});
     setOutbox({});
+    setFailedOutbox({});
     setAlerts({});
+    setNextRetryAt(null);
     setMode(next);
     saveValue("mode", next);
   }
@@ -179,7 +287,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
     visibleChatRef.current = visibleChat;
     if (mode !== "live" || !visibleChat) return;
     function markRead() {
-      if (document.hidden || !visibleChat) return;
+      if (document.hidden || !windowFocused.current || !visibleChat) return;
       setReadMarkers((current) => {
         const marker = current[visibleChat];
         return marker?.unread
@@ -187,9 +295,22 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
           : current;
       });
     }
+    function onBlur() {
+      windowFocused.current = false;
+    }
+    function onFocus() {
+      windowFocused.current = true;
+      markRead();
+    }
     markRead();
     document.addEventListener("visibilitychange", markRead);
-    return () => document.removeEventListener("visibilitychange", markRead);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", markRead);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+    };
   }, [mode, visibleChat]);
 
   useEffect(() => saveValue("readMarkers", readMarkers), [readMarkers]);
@@ -211,7 +332,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
     function receiveMessages(id: AgentId, messages: Message[]) {
       received.current[id] = messages;
       const incoming = messages.filter(isReply).at(-1);
-      const visible = visibleChatRef.current === id && !document.hidden;
+      const visible = visibleChatRef.current === id && !document.hidden && windowFocused.current;
       setReadMarkers((current) => {
         const previous = current[id];
         if (!incoming || previous?.latest?.id === incoming.id) {
@@ -232,9 +353,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       });
       setLive((current) => {
         const previous = current[id];
-        return previous?.messages &&
-          !previous.error &&
-          JSON.stringify(previous.messages) === JSON.stringify(messages)
+        return previous?.messages && !previous.error && sameMessages(previous.messages, messages)
           ? current
           : { ...current, [id]: { messages } };
       });
@@ -243,7 +362,8 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       if (
         awaiting &&
         awaiting.state !== "sending" &&
-        responses(messages).some((key) => !awaiting.known?.has(key))
+        (responses(messages).some((key) => !awaiting.known?.has(key)) ||
+          Date.now() - awaiting.since > pendingTtlMs)
       ) {
         pendingRef.current = { ...pendingRef.current, [id]: undefined };
         setPending(pendingRef.current);
@@ -358,6 +478,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
           statuses: Connections;
           beeper: string;
           grokBots?: GrokBot[];
+          grokAccounts?: GrokAccountInfo[];
           fo?: FoState;
         }>(forceThisCheck ? "/api/status?refresh=1" : "/api/status", undefined, controller.signal);
         if (controller.signal.aborted) return;
@@ -367,9 +488,11 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
         if (linkingDot(state.statuses) || foReplying(state.statuses))
           linkingCheck = setTimeout(() => void refresh(), linkingCheckMs);
         setGrokBots(state.grokBots ?? []);
+        setGrokAccounts(state.grokAccounts ?? []);
         setFo(state.fo);
         setBeeper(state.beeper);
         setServiceNotice("");
+        setNextRetryAt(null);
         const ids: AgentId[] = [
           ...new Set<AgentId>([
             ...agentIds,
@@ -385,10 +508,19 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
           void observeGrok();
         } else if (grokObserver) {
           stopGrokObserver();
-          setGrok({});
+          // Preserve Grok avatars while pausing live activity when the window hides.
+          setGrok((current) =>
+            Object.fromEntries(
+              Object.entries(current).map(([id, bot]) => [id, { profile: bot?.profile }]),
+            ),
+          );
         }
         const now = Date.now();
-        for (const id of connected.keys()) if (!state.statuses[id]?.ready) connected.delete(id);
+        for (const id of connected.keys()) {
+          if (!state.statuses[id]?.ready && !(isFoChat(id) && id === activeRef.current)) {
+            connected.delete(id);
+          }
+        }
         for (const id of ids) {
           const connection = state.statuses[id];
           if (!connection?.ready) continue;
@@ -422,6 +554,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
           setServiceNotice(
             error instanceof Error ? error.message : "Could not check the local service.",
           );
+          setNextRetryAt(Date.now() + 5000);
           setStatusState((current) => (current === "pending" ? "failed" : current));
         }
       } finally {
@@ -430,7 +563,16 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       }
     }
     refreshConnections.current = refresh;
+    registerLiveTarget.current = (id) => {
+      if (!connected.has(id)) connected.set(id, { found: Date.now() });
+      void syncThread(id, true);
+    };
     refreshThread.current = (id, changedDuringSync = false) => {
+      if (isFoChat(id) && !connected.has(id)) {
+        connected.set(id, { found: Date.now() });
+        void syncThread(id, true);
+        return;
+      }
       if (document.hidden && !connected.has(id)) void refresh(true);
       else {
         const target = connected.get(id);
@@ -456,6 +598,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       document.removeEventListener("visibilitychange", resume);
       refreshConnections.current = () => {};
       refreshThread.current = () => {};
+      registerLiveTarget.current = () => {};
     };
   }, [mode]);
 
@@ -485,7 +628,18 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
           .join(",")
       : "";
   useEffect(() => {
-    setDotTyping({});
+    const validIds = new Set(
+      liveDotRooms ? liveDotRooms.split(",").map((entry) => entry.split(":")[0]) : [],
+    );
+    setDotTyping((current) => {
+      const next: Partial<Record<DotAgentId, boolean>> = {};
+      let changed = false;
+      for (const [key, value] of Object.entries(current)) {
+        if (validIds.has(key)) next[key as DotAgentId] = value;
+        else changed = true;
+      }
+      return changed ? next : current;
+    });
     if (!liveDotRooms) return;
     let observer: AbortController | undefined;
     let retry: ReturnType<typeof setTimeout> | undefined;
@@ -556,6 +710,16 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       return;
     }
     const ids = typingDots.split(",") as DotAgentId[];
+    const activeSet = new Set<string>(ids);
+    setDotWorkingStatus((current) => {
+      const next: Partial<Record<DotAgentId, DotWorkingStatus>> = {};
+      let changed = false;
+      for (const [key, value] of Object.entries(current)) {
+        if (activeSet.has(key)) next[key as DotAgentId] = value;
+        else changed = true;
+      }
+      return changed ? next : current;
+    });
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function poll() {
@@ -576,96 +740,184 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
           }
         }),
       );
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && !document.hidden) {
         timer = setTimeout(() => void poll(), 2000);
       }
     }
+    function onVisibility() {
+      clearTimeout(timer);
+      if (!document.hidden && !controller.signal.aborted) void poll();
+    }
+    document.addEventListener("visibilitychange", onVisibility);
     void poll();
     return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
       controller.abort();
       clearTimeout(timer);
     };
   }, [typingDots]);
-  const linkedArchive = dotArchive.key === dotArchiveKey ? dotArchive : emptyDotArchive;
+  const currentDotArchive = dotArchives[archiveDot] ?? emptyDotArchive;
+  const linkedArchive =
+    currentDotArchive.key === dotArchiveKey ? currentDotArchive : emptyDotArchive;
   useEffect(() => {
-    setDotArchive(emptyDotArchive);
     if (!olderDotAvailable || !dotArchiveKey) return;
+    if (dotArchives[archiveDot]?.key === dotArchiveKey) return;
+    if (archiveRequests.current[archiveDot]) return;
     const controller = new AbortController();
-    archiveRequest.current = controller;
-    setDotArchive({ ...emptyDotArchive, key: dotArchiveKey, loading: true });
+    archiveRequests.current[archiveDot] = controller;
+    setDotArchives((all) => ({
+      ...all,
+      [archiveDot]: { ...emptyDotArchive, key: dotArchiveKey, loading: true },
+    }));
     void inboxRequest<{ messages: Message[]; before: string | null }>(
       `/api/${archiveDot}/archive`,
       undefined,
       controller.signal,
     )
       .then((cached) => {
-        if (!controller.signal.aborted)
-          setDotArchive({
-            key: dotArchiveKey,
-            messages: cached.messages,
-            before: cached.before ?? undefined,
-            loading: false,
-          });
+        if (!controller.signal.aborted) {
+          setDotArchives((all) => ({
+            ...all,
+            [archiveDot]: {
+              key: dotArchiveKey,
+              messages: cached.messages,
+              before: cached.before ?? undefined,
+              loading: false,
+            },
+          }));
+        }
       })
       .catch(() => {
-        if (!controller.signal.aborted) setDotArchive({ ...emptyDotArchive, key: dotArchiveKey });
+        if (!controller.signal.aborted) {
+          setDotArchives((all) => ({
+            ...all,
+            [archiveDot]: { ...emptyDotArchive, key: dotArchiveKey },
+          }));
+        }
       })
       .finally(() => {
-        if (archiveRequest.current === controller) archiveRequest.current = null;
+        if (archiveRequests.current[archiveDot] === controller) {
+          delete archiveRequests.current[archiveDot];
+        }
       });
+  }, [archiveDot, olderDotAvailable, dotArchiveKey, dotArchives]);
+
+  useEffect(
+    () => () => {
+      for (const req of Object.values(archiveRequests.current)) req?.abort();
+      archiveRequests.current = {};
+    },
+    [],
+  );
+
+  // Subscribe to the unified Agent Hub EventBus (/api/events) over SSE so status
+  // and cross-bridge updates arrive immediately instead of waiting on poll timers.
+  useEffect(() => {
+    if (mode !== "live" || typeof EventSource === "undefined") return;
+    let closed = false;
+    let source: EventSource | null = null;
+    try {
+      source = new EventSource("/api/events");
+      source.addEventListener("update", (raw) => {
+        if (closed || !(raw instanceof MessageEvent)) return;
+        try {
+          const parsed = JSON.parse(raw.data) as {
+            events?: { topic?: string; data?: { agent?: AgentId } }[];
+          };
+          const events = parsed.events ?? [];
+          let needStatus = false;
+          const agentsToRefresh = new Set<AgentId>();
+          for (const event of events) {
+            if (event.topic === "status" || event.topic === "fo" || event.topic === "resync") {
+              needStatus = true;
+            }
+            if (event.topic === "messages" && event.data?.agent) {
+              agentsToRefresh.add(event.data.agent);
+            }
+          }
+          if (needStatus) refreshConnections.current(false);
+          for (const target of agentsToRefresh) {
+            refreshThread.current(target, true);
+          }
+        } catch {
+          // Ignore malformed SSE frames.
+        }
+      });
+    } catch {
+      return;
+    }
     return () => {
-      archiveRequest.current?.abort();
-      archiveRequest.current = null;
+      closed = true;
+      source?.close();
     };
-  }, [archiveDot, olderDotAvailable, dotArchiveKey]);
+  }, [mode]);
 
   async function loadOlderDot() {
     if (
       !activeDot ||
       !olderDotAvailable ||
-      dotArchive.key !== dotArchiveKey ||
-      archiveRequest.current ||
-      dotArchive.before === ""
+      currentDotArchive.key !== dotArchiveKey ||
+      archiveRequests.current[activeDot] ||
+      currentDotArchive.before === ""
     )
       return;
+    const targetDot = activeDot;
     const controller = new AbortController();
-    archiveRequest.current = controller;
-    setDotArchive((current) => ({ ...current, loading: true, error: undefined }));
-    let before = dotArchive.before;
+    archiveRequests.current[targetDot] = controller;
+    setDotArchives((all) => ({
+      ...all,
+      [targetDot]: { ...(all[targetDot] ?? emptyDotArchive), loading: true, error: undefined },
+    }));
+    let before = currentDotArchive.before;
     const seen = new Set<string | undefined>();
+    let fetchedPages = 0;
     try {
-      while (!controller.signal.aborted) {
+      while (!controller.signal.aborted && fetchedPages < maxDotPagesPerClick) {
         seen.add(before);
         const query = before ? `?before=${encodeURIComponent(before)}` : "";
         const page = await inboxRequest<{ messages: Message[]; before: string }>(
-          `/api/${activeDot}/older${query}`,
+          `/api/${targetDot}/older${query}`,
           undefined,
           controller.signal,
         );
         if (controller.signal.aborted) return;
+        fetchedPages++;
         const next = seen.has(page.before) ? "" : page.before;
-        setDotArchive((current) => ({
-          key: dotArchiveKey,
-          before: next,
-          messages: [
-            ...new Map(
-              [...page.messages, ...current.messages].map((message) => [message.id, message]),
-            ).values(),
-          ],
-          loading: Boolean(next),
-        }));
+        const willContinue = Boolean(next) && fetchedPages < maxDotPagesPerClick;
+        setDotArchives((all) => {
+          const prev = all[targetDot] ?? emptyDotArchive;
+          return {
+            ...all,
+            [targetDot]: {
+              key: dotArchiveKey,
+              before: next,
+              messages: [
+                ...new Map(
+                  [...page.messages, ...prev.messages].map((message) => [message.id, message]),
+                ).values(),
+              ],
+              loading: willContinue,
+            },
+          };
+        });
         if (!next) break;
         before = next;
       }
     } catch (error) {
-      if (!controller.signal.aborted)
-        setDotArchive((current) => ({
-          ...current,
-          loading: false,
-          error: error instanceof Error ? error.message : "Could not load older Dot messages.",
+      if (!controller.signal.aborted) {
+        setDotArchives((all) => ({
+          ...all,
+          [targetDot]: {
+            ...(all[targetDot] ?? emptyDotArchive),
+            loading: false,
+            error: error instanceof Error ? error.message : "Could not load older Dot messages.",
+          },
         }));
+      }
     } finally {
-      if (archiveRequest.current === controller) archiveRequest.current = null;
+      if (archiveRequests.current[targetDot] === controller) {
+        delete archiveRequests.current[targetDot];
+      }
     }
   }
 
@@ -798,15 +1050,17 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       return true;
     }
     activeSends.current.add(id);
+    const currentHistory = received.current[id] ?? live[id]?.messages ?? emptyThread;
     const knownOutgoing = new Set(
-      (live[id]?.messages || []).filter((item) => item.self).map((item) => item.id),
+      currentHistory.filter((item) => item.self).map((item) => item.id),
     );
+    const sentAt = Date.now();
     setOutbox((current) => ({
       ...current,
-      [id]: [...(current[id] ?? []), { message: outgoing, known: knownOutgoing }],
+      [id]: [...(current[id] ?? []), { message: outgoing, known: knownOutgoing, sentAt }],
     }));
-    const known = new Set(responses(live[id]?.messages || []));
-    updatePending(id, { id: identifier, state: "sending", since: Date.now(), known });
+    const known = new Set(responses(currentHistory));
+    updatePending(id, { id: identifier, state: "sending", since: sentAt, known });
     try {
       let payload: { text: string } | FormData = { text };
       if (file) {
@@ -849,20 +1103,54 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       }
       return true;
     } catch (error) {
+      const reason = error instanceof Error ? error.message : "Could not confirm delivery.";
       setOutbox((current) => ({
         ...current,
         [id]: current[id]?.filter(({ message }) => message.id !== identifier),
       }));
       if (pendingRef.current[id]?.id === identifier) updatePending(id, undefined);
-      if (modeRef.current === "live")
+      if (modeRef.current === "live") {
         setAlerts((current) => ({
           ...current,
-          [id]: error instanceof Error ? error.message : "Could not confirm delivery.",
+          [id]: reason,
         }));
+        setFailedOutbox((current) => ({
+          ...current,
+          [id]: [
+            ...(current[id] ?? []).slice(-4),
+            {
+              id: identifier,
+              text,
+              file,
+              attachmentName: file?.name,
+              error: reason,
+              timestamp: outgoing.timestamp,
+            },
+          ],
+        }));
+      }
       return false;
     } finally {
       activeSends.current.delete(id);
     }
+  }
+
+  function dismissFailed(id: AgentId, failedId: string) {
+    setFailedOutbox((current) => ({
+      ...current,
+      [id]: (current[id] ?? []).filter((item) => item.id !== failedId),
+    }));
+  }
+
+  async function retryFailed(id: AgentId, failedId: string) {
+    const item = (failedOutbox[id] ?? []).find((entry) => entry.id === failedId);
+    if (!item) return false;
+    dismissFailed(id, failedId);
+    return send(id, item.text, item.file);
+  }
+
+  function dismissPending(id: AgentId) {
+    updatePending(id, undefined);
   }
 
   return {
@@ -874,17 +1162,24 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
     beeper,
     messages,
     pending,
+    dismissPending,
+    failedOutbox,
+    retryFailed,
+    dismissFailed,
     alerts,
     serviceNotice,
+    nextRetryAt,
     statusState,
     grok,
     grokBots,
+    grokAccounts: mode === "live" ? grokAccounts : [],
     fo: mode === "live" ? fo : undefined,
+    openFoChat,
     dotTyping,
     dotWorkingStatus,
     olderDot: olderDotAvailable
       ? {
-          loading: dotArchive.key !== dotArchiveKey || linkedArchive.loading,
+          loading: currentDotArchive.key !== dotArchiveKey || linkedArchive.loading,
           error: linkedArchive.error,
           exhausted: linkedArchive.before === "",
           count: linkedArchive.messages.length,
