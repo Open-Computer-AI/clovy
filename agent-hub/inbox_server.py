@@ -52,8 +52,9 @@ NAMES = {
     'boardy': {'boardy', 'boardy boardman'},
 }
 AGENTS = (*NAMES, 'dot', 'grok')
-# System Settings, Privacy and Security, Full Disk Access.
+# System Settings, Privacy and Security, Full Disk Access & Microphone.
 FULL_DISK_ACCESS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'
+MICROPHONE_ACCESS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'
 FO_PIN = re.compile(r'/api/fo/chats/fo-([A-Za-z0-9_-]{1,200})/pin')
 FO_REMOVE_ACCOUNT = re.compile(r'/api/fo/accounts/(primary|acct-[a-f0-9]{12})/remove')
 GROK_REMOVE_ACCOUNT = re.compile(r'/api/grok/accounts/(acct-[a-f0-9]{12})/remove')
@@ -793,6 +794,51 @@ try {
         self.hub.events.publish('messages', {'agent': agent})
         return {'queued': False}
 
+    def transcribe(self, payload):
+        """Transcribe recorded speech using the user's connected ChatGPT (Dot) or Grok accounts.
+
+        Routes automatically so EVERY agent (Dot, Grok Bot, Fo, Instinct, Boardy) can dictate:
+        - Grok chats try Grok's native grok-transcribe first, then fall back to ChatGPT/Dot.
+        - Dot, Fo, Instinct, and Boardy try ChatGPT/Dot /backend-api/transcribe first, then Grok.
+        """
+        if not isinstance(payload, dict):
+            raise InboxError('Send an audio recording to transcribe.', 400)
+        agent = payload.get('agent') if isinstance(payload.get('agent'), str) else ''
+        language = payload.get('language') if isinstance(payload.get('language'), str) else 'en'
+        wav_b64 = payload.get('wavBase64') if isinstance(payload.get('wavBase64'), str) else ''
+        pcm_b64 = payload.get('pcmBase64') if isinstance(payload.get('pcmBase64'), str) else ''
+        wav_bytes = b''
+        if wav_b64:
+            try:
+                wav_bytes = base64.b64decode(wav_b64, validate=True)
+            except (ValueError, TypeError) as error:
+                raise InboxError('The audio payload could not be decoded.', 400) from error
+        if not wav_bytes and not pcm_b64:
+            raise InboxError('No audio was recorded.', 400)
+        if len(wav_bytes) > 12 * 1024 * 1024 or len(pcm_b64) > 16 * 1024 * 1024:
+            raise InboxError('The recording is too long. Try a shorter clip.', 413)
+
+        is_grok_agent = agent == 'grok' or bool(GROK_ROUTE.fullmatch(agent))
+        order = ('grok', 'chatgpt') if is_grok_agent else ('chatgpt', 'grok')
+        errors = []
+
+        for provider in order:
+            if provider == 'chatgpt' and self.dot and wav_bytes:
+                try:
+                    dot_route = agent if DOT_ROUTE.fullmatch(agent) else None
+                    return self.dot.transcribe(wav_bytes, route=dot_route, language=language)
+                except DotError as error:
+                    errors.append(str(error))
+            elif provider == 'grok' and self.nuncio and pcm_b64:
+                try:
+                    grok_route = agent if is_grok_agent else 'grok'
+                    return self.nuncio.transcribe(pcm_b64, route=grok_route, language=language)
+                except GrokError as error:
+                    errors.append(str(error))
+
+        detail = errors[0] if errors else 'Connect a Dot (ChatGPT) or Grok account to transcribe speech.'
+        raise InboxError(detail, 503)
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -1076,6 +1122,16 @@ class Handler(BaseHTTPRequestHandler):
                     raise InboxError('Full Disk Access settings are only available on macOS.', 400)
                 self.inbox.open_url(FULL_DISK_ACCESS)
                 self.json({'ok': True})
+                return
+            if self.command == 'POST' and url.path == '/api/system/microphone-access':
+                self.read_body()
+                if sys.platform != 'darwin':
+                    raise InboxError('Microphone privacy settings are only available on macOS.', 400)
+                self.inbox.open_url(MICROPHONE_ACCESS)
+                self.json({'ok': True})
+                return
+            if self.command == 'POST' and url.path == '/api/transcribe':
+                self.json(self.inbox.transcribe(self.read_body(max_bytes=16 * 1024 * 1024)))
                 return
             fo = self.inbox.fo
             if fo and self.command == 'POST' and url.path == '/api/fo/route':
@@ -1376,12 +1432,12 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
-    def read_body(self):
+    def read_body(self, max_bytes=70000):
         try:
             size = int(self.headers.get('Content-Length') or 0)
         except ValueError as error:
             raise InboxError('Send a small JSON object.', 400) from error
-        if not 0 < size <= 70000 or self.headers.get_content_type() != 'application/json':
+        if not 0 < size <= max_bytes or self.headers.get_content_type() != 'application/json':
             raise InboxError('Send a small JSON object.', 400)
         try:
             value = json.loads(self.rfile.read(size))

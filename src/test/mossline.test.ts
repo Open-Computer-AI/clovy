@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Mossline } from "../mossline/App";
 import { ErrorBoundary } from "../mossline/ErrorBoundary";
 import { GrokAvatar } from "../mossline/GrokAvatar";
+import { downsampleToPcm16, encodeWavFromPcm16 } from "../mossline/useDictation";
 import { linkify, slackMarkdown, slackPlain } from "../mossline/slackFormat";
 import {
   matchesAgent,
@@ -1543,9 +1544,69 @@ describe("Clovy stability and UX upgrades", () => {
       await waitFor(() => {
         expect(wrap).toHaveStyle({ color: "rgb(0, 0, 0)" });
       });
+
+      // Near-black hex colors like #171717 also lift to silver-white in dark mode.
+      await act(async () => {
+        document.documentElement.dataset.theme = "dark";
+      });
+      const darkCharcoal = render(
+        createElement(GrokAvatar, {
+          shape: "blob",
+          color: "#171717",
+        }),
+      );
+      expect(darkCharcoal.container.querySelector('[data-shape="blob"]')).toHaveStyle({
+        color: "rgb(228, 228, 231)",
+      });
     } finally {
       if (prevTheme === undefined) delete document.documentElement.dataset.theme;
       else document.documentElement.dataset.theme = prevTheme;
+    }
+  });
+
+  it("encodes 24 kHz mono PCM16 and RIFF WAV headers cleanly for speech-to-text", () => {
+    const samples = new Float32Array(480);
+    for (let i = 0; i < samples.length; i++) samples[i] = Math.sin(i * 0.1) * 0.5;
+    const pcm = downsampleToPcm16([samples], 48000);
+    expect(pcm.length).toBe(240);
+    const wav = encodeWavFromPcm16(pcm, 24000);
+    expect(wav.byteLength).toBe(44 + pcm.byteLength);
+    expect(String.fromCharCode(...wav.subarray(0, 4))).toBe("RIFF");
+    expect(String.fromCharCode(...wav.subarray(8, 12))).toBe("WAVE");
+  });
+
+  it("auto-opens macOS Microphone Settings and offers a 1-click settings button when dictation mic is denied", async () => {
+    const denied = new DOMException("Permission denied", "NotAllowedError");
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path === "/api/session") return Response.json({ service: "agent-hub" });
+      if (path === "/api/system/microphone-access") return Response.json({ ok: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const origMedia = navigator.mediaDevices;
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: vi.fn().mockRejectedValue(denied) },
+    });
+    try {
+      render(createElement(Mossline));
+      const micBtn = screen.getByRole("button", { name: "Dictate message" });
+      expect(micBtn).toBeVisible();
+      await act(async () => {
+        fireEvent.click(micBtn);
+      });
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "Open Microphone Settings" })).toBeVisible();
+      });
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/system/microphone-access",
+        expect.objectContaining({ method: "POST" }),
+      );
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: origMedia,
+      });
     }
   });
 });

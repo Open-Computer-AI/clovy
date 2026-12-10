@@ -512,6 +512,112 @@ async function startGrokAccountLogin({ cli, accountId }) {
   return { state: "pending", accountId, url: loginUrl, canReopen: Boolean(loginUrl) };
 }
 
+async function transcribeWithGrok(server, { agentId, agentName, pcmBase64, language = "en" }) {
+  if (typeof WebSocket !== "function") {
+    throw new Error("Node WebSocket is unavailable for Grok transcription.");
+  }
+  const pcm = Buffer.from(String(pcmBase64 || ""), "base64");
+  if (!pcm.length) {
+    throw new Error("No audio was recorded.");
+  }
+  const setup = await startVoiceSession(server, {
+    agentId,
+    agentName: agentName || "Grok Bot",
+    spokenLanguage: language || "en",
+  });
+  const cred = setup?.credential;
+  if (!cred?.websocketUrl || !cred?.clientSecret) {
+    throw new Error("Grok did not provide a voice transcription session.");
+  }
+  const url = new URL(cred.websocketUrl);
+  if (url.protocol !== "wss:" || url.hostname !== "api.x.ai") {
+    throw new Error("Grok returned an unsupported voice endpoint.");
+  }
+  if (cred.model) url.searchParams.set("model", cred.model);
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let partial = "";
+    const socket = new WebSocket(url.toString(), [`xai-client-secret.${cred.clientSecret}`]);
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        socket.close();
+      } catch {}
+      fn(value);
+    };
+    const timer = setTimeout(
+      () => finish(reject, new Error("Grok transcription timed out.")),
+      18000,
+    );
+    socket.addEventListener("open", () => {
+      socket.send(
+        JSON.stringify({
+          type: "session.update",
+          session: {
+            turn_detection: null,
+            audio: {
+              input: {
+                format: { type: "audio/pcm", rate: 24000 },
+                transcription: {
+                  model: "grok-transcribe",
+                  language_hint: String(language || "en").slice(0, 12),
+                },
+              },
+            },
+          },
+        }),
+      );
+    });
+    socket.addEventListener("message", ({ data }) => {
+      let event;
+      try {
+        event = JSON.parse(String(data));
+      } catch {
+        return;
+      }
+      if (event.type === "session.updated") {
+        // Stream 24 kHz PCM16 in 48 KB (~1 second) chunks, then commit for transcription.
+        const chunkBytes = 48000;
+        for (let offset = 0; offset < pcm.length; offset += chunkBytes) {
+          socket.send(
+            JSON.stringify({
+              type: "input_audio_buffer.append",
+              audio: pcm.subarray(offset, offset + chunkBytes).toString("base64"),
+            }),
+          );
+        }
+        socket.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+      } else if (event.type === "conversation.item.input_audio_transcription.delta") {
+        if (typeof event.delta === "string") partial += event.delta;
+      } else if (event.type === "conversation.item.input_audio_transcription.completed") {
+        const text =
+          typeof event.transcript === "string" && event.transcript.trim()
+            ? event.transcript.trim()
+            : partial.trim();
+        finish(resolve, { text, provider: "grok" });
+      } else if (
+        event.type === "conversation.item.input_audio_transcription.failed" ||
+        event.type === "error"
+      ) {
+        const msg = event?.error?.message || "Grok could not transcribe that audio.";
+        finish(reject, new Error(String(msg)));
+      }
+    });
+    socket.addEventListener("error", () => {
+      finish(reject, new Error("Grok transcription connection failed."));
+    });
+    socket.addEventListener("close", () => {
+      if (!settled) {
+        if (partial.trim()) finish(resolve, { text: partial.trim(), provider: "grok" });
+        else finish(reject, new Error("Grok transcription closed before finishing."));
+      }
+    });
+  });
+}
+
 async function dispatch(method, params) {
   switch (method) {
     case "ping":
@@ -588,6 +694,10 @@ async function dispatch(method, params) {
     case "grok.voiceTool": {
       const { server } = await getGrokRuntime(params.cli, params.accountId);
       return invokeVoiceTool(server, params);
+    }
+    case "grok.transcribe": {
+      const { server } = await getGrokRuntime(params.cli, params.accountId);
+      return transcribeWithGrok(server, params);
     }
     case "grok.feedStart":
       return startGrokFeed(params);

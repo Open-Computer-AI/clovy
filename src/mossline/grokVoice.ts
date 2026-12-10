@@ -14,11 +14,30 @@ export type VoiceState = {
   status: VoiceStatus;
   agentId: string | null;
   error: string;
+  micDenied: boolean;
   micMuted: boolean;
   speakerMuted: boolean;
   /** When the call connected, for the call timer. */
   startedAt: number | null;
 };
+
+export function openMicrophoneSettings(): Promise<unknown> {
+  return inboxRequest("/api/system/microphone-access", {});
+}
+
+export function isMicPermissionError(error: unknown): boolean {
+  if (error instanceof DOMException) {
+    if (error.name === "NotAllowedError" || error.name === "PermissionDeniedError") return true;
+  }
+  if (error instanceof Error) {
+    if (error.name === "NotAllowedError" || error.name === "PermissionDeniedError") return true;
+    const msg = error.message.toLowerCase();
+    if (msg.includes("permission denied") || msg.includes("not allowed by the user agent")) {
+      return true;
+    }
+  }
+  return false;
+}
 
 type Tool = { name: string; [key: string]: unknown };
 type Setup = {
@@ -77,6 +96,7 @@ let state: VoiceState = {
   status: "idle",
   agentId: null,
   error: "",
+  micDenied: false,
   micMuted: false,
   speakerMuted: false,
   startedAt: null,
@@ -95,13 +115,14 @@ function notify() {
   for (const listener of listeners) listener();
 }
 
-function publish(status: VoiceStatus, agentId: string | null, error = "") {
+function publish(status: VoiceStatus, agentId: string | null, error = "", micDenied = false) {
   const live = status !== "idle" && status !== "error";
   const connected = status === "listening" || status === "speaking";
   state = {
     status,
     agentId,
     error,
+    micDenied,
     micMuted: live && state.micMuted,
     speakerMuted: live && state.speakerMuted,
     startedAt: live ? (state.startedAt ?? (connected ? Date.now() : null)) : null,
@@ -598,17 +619,23 @@ async function start(agentId: string) {
       await audio?.close().catch(() => {});
     }
     if (token === generation) {
-      const denied = error instanceof DOMException && error.name === "NotAllowedError";
+      const denied = isMicPermissionError(error);
+      if (denied) {
+        // Open macOS System Settings › Privacy & Security › Microphone automatically
+        // so the user only has to toggle Clovy on.
+        void openMicrophoneSettings().catch(() => {});
+      }
       publish(
         "error",
         agentId,
         denied
-          ? "Allow microphone access for Clovy in System Settings › Privacy & Security."
+          ? "Allow microphone access for Clovy in System Settings › Privacy & Security › Microphone."
           : error instanceof Error && error.message
             ? error.message
             : isDot(agentId as AgentId)
               ? "The call to Dot could not start."
               : "Grok voice could not start.",
+        denied,
       );
     }
   } finally {

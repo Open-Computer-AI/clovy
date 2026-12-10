@@ -3475,3 +3475,115 @@ hr.context-menu-separator {
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
 }
+
+/* Composer Speech-to-Text Dictation & Microphone Settings action */
+.mossline-dictate-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    color var(--t-fast) var(--ease-out);
+}
+.mossline-dictate-btn:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--foreground) 8%, transparent);
+  color: var(--foreground);
+}
+.mossline-dictate-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.mossline-dictation-active {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.mossline-dictation-cancel {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+.mossline-dictation-cancel:hover {
+  background: color-mix(in oklch, var(--foreground) 8%, transparent);
+  color: var(--foreground);
+}
+.mossline-dictation-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in oklch, #ef4444 45%, transparent);
+  border-radius: var(--r-pill);
+  background: color-mix(in oklch, #ef4444 14%, transparent);
+  color: #f87171;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--t-fast) var(--ease-out);
+}
+.mossline-dictation-stop:hover {
+  background: color-mix(in oklch, #ef4444 22%, transparent);
+}
+.mossline-dictation-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 14px;
+}
+.mossline-dictation-bars i {
+  display: block;
+  width: 2.5px;
+  height: 14px;
+  border-radius: 2px;
+  background: currentColor;
+  transform-origin: center;
+  transition: transform 70ms linear;
+}
+.mossline-dictation-clock {
+  font-variant-numeric: tabular-nums;
+}
+.mossline-dictation-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  background: color-mix(in oklch, var(--foreground) 6%, transparent);
+  color: var(--muted-foreground);
+  font-size: var(--fs-xs);
+}
+.mossline-dictation-preview {
+  color: var(--foreground);
+  font-style: italic;
+}
+.mossline-mic-settings-btn {
+  margin-left: var(--sp-2);
+  padding: 2px 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid color-mix(in oklch, var(--foreground) 18%, var(--border));
+  background: color-mix(in oklch, var(--foreground) 8%, transparent);
+  color: var(--foreground);
+  font-weight: 500;
+  cursor: pointer;
+}
+.mossline-mic-settings-btn:hover {
+  background: color-mix(in oklch, var(--foreground) 14%, transparent);
+}

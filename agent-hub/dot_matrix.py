@@ -1056,6 +1056,24 @@ class DotMatrix(DotConversation):
             raise DotError('This Dot account is no longer linked.')
         return target
 
+    def transcribe(self, audio_bytes, *, route=None, filename='speech.wav',
+                   content_type='audio/wav', language=None):
+        """Transcribe audio using a connected ChatGPT/Dot account."""
+        room_mxid = None
+        if route:
+            with self.accounts_lock:
+                target = self.accounts.get(route)
+            if target is not None:
+                with target.lock:
+                    room_mxid = target.room
+        try:
+            return self.chatgpt.transcribe(
+                audio_bytes, filename=filename, content_type=content_type,
+                room_mxid=room_mxid, language=language,
+            )
+        except (Refusal, ChatGPTFailure, OSError, ValueError) as error:
+            raise DotError(str(error) or 'ChatGPT could not transcribe that audio.') from error
+
     def updates(self, since):
         with self.accounts_lock:
             targets = tuple(self.accounts.items())

@@ -1036,6 +1036,41 @@ class Nuncio:
             raise GrokError('Grok did not return a complete voice session.')
         return {'agentId': agent, 'agentName': name, **result}
 
+    def transcribe(self, pcm_base64, *, route='grok', language='en'):
+        """Transcribe 24 kHz mono PCM16 audio through Grok's native grok-transcribe session."""
+        if not self.node or self.worker is None or not self.worker.available():
+            raise GrokError('Grok transcription needs the unified bridge worker.')
+        with self.lock:
+            agent = None
+            try:
+                agent = self.resolve(route)
+            except GrokError:
+                agent = self.agent or (next(iter(self.bots)) if self.bots else None)
+            if not agent:
+                raise GrokError('Connect a Grok account to use Grok transcription.')
+            name = self.bots.get(agent, 'Grok Bot')
+            account_id = self.bot_accounts.get(agent, 'default')
+        cli = str(Path(self.executable).resolve())
+        try:
+            reply = self.worker.call(
+                'grok.transcribe',
+                {
+                    'cli': cli,
+                    'accountId': account_id,
+                    'agentId': agent,
+                    'agentName': name,
+                    'pcmBase64': pcm_base64,
+                    'language': language or 'en',
+                },
+                timeout=25,
+            )
+        except NodeBridgeError as error:
+            raise GrokError(str(error) or 'Grok could not transcribe that audio.') from error
+        text = reply.get('text') if isinstance(reply, dict) else None
+        if not isinstance(text, str):
+            raise GrokError('Grok did not return a transcript.')
+        return {'text': text.strip(), 'provider': 'grok'}
+
     def voice_tool(self, agent, call_id, name, tool_input):
         """Run one voice tool through Nuncio, pinned to the resolved agent."""
         if name not in VOICE_TOOLS:

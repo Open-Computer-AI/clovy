@@ -409,6 +409,58 @@ class DotChatGPT:
         except ValueError as error:
             raise Failure('ChatGPT returned an unexpected response') from error
 
+    def _any_session(self):
+        """Return a minimal Session for the first valid ChatGPT login stored in bridge.db."""
+        try:
+            db = sqlite3.connect(self.database.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)
+            try:
+                rows = db.execute(
+                    'SELECT id, metadata FROM user_login WHERE user_mxid = ? ORDER BY id',
+                    (self.owner,),
+                ).fetchall()
+            finally:
+                db.close()
+        except (sqlite3.Error, OSError) as error:
+            raise Refusal(503, 'ChatGPT transcription requires a connected Dot account.') from error
+        for login, raw_meta in rows:
+            try:
+                metadata = json.loads(raw_meta)
+            except (TypeError, ValueError):
+                continue
+            credentials = metadata.get('credentials') if isinstance(metadata.get('credentials'), dict) else {}
+            who = identity(credentials.get('access_token'))
+            if who is not None:
+                return Session('', {}, {}, login, credentials, who)
+        raise Refusal(503, 'ChatGPT transcription requires a signed-in Dot account.')
+
+    def transcribe(self, audio_bytes, *, filename='speech.wav', content_type='audio/wav',
+                   room_mxid=None, language=None):
+        """Transcribe speech via ChatGPT's /backend-api/transcribe using the connected Dot session."""
+        if not audio_bytes:
+            raise Refusal(400, 'No audio was recorded.')
+        deadline = self.clock() + 30
+        session = None
+        if room_mxid:
+            try:
+                _, login, metadata = self._read(room_mxid)
+                credentials = metadata.get('credentials') if isinstance(metadata.get('credentials'), dict) else {}
+                who = identity(credentials.get('access_token'))
+                if who is not None:
+                    session = Session('', {}, {}, login, credentials, who)
+            except Refusal:
+                session = None
+        if session is None:
+            session = self._any_session()
+        form = Multipart()
+        form.file('file', filename, content_type, audio_bytes)
+        if language and isinstance(language, str):
+            form.field('language', language[:16])
+        result = self.do(session, 'POST', '/transcribe', form.close(), deadline=deadline)
+        text = result.get('text') if isinstance(result, dict) else None
+        if not isinstance(text, str):
+            raise Failure('ChatGPT did not return a transcript.')
+        return {'text': text.strip(), 'provider': 'chatgpt'}
+
     # Working status: GET /v3/clovy/activity/{room}.
 
     def activity(self, room_mxid):

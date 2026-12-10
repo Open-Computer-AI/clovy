@@ -10,6 +10,7 @@ import { IconChevronLeftSmall } from "central-icons/IconChevronLeftSmall";
 import { IconCrossSmall } from "central-icons/IconCrossSmall";
 import { IconGlobe } from "central-icons/IconGlobe";
 import { IconMagnifyingGlass } from "central-icons/IconMagnifyingGlass";
+import { IconMicrophone } from "central-icons/IconMicrophone";
 import { IconPencil } from "central-icons/IconPencil";
 import { IconPlusSmall } from "central-icons/IconPlusSmall";
 import { IconPin } from "central-icons/IconPin";
@@ -102,12 +103,14 @@ import { Onboarding } from "./onboarding/Onboarding";
 import { DotComputer } from "./DotComputer";
 import { GrokComputer } from "./GrokComputer";
 import {
+  openMicrophoneSettings,
   stopGrokVoiceUnless,
   toggleGrokVoice,
   useGrokVoice,
   type VoiceStatus,
   voiceSupported,
 } from "./grokVoice";
+import { useDictation } from "./useDictation";
 import {
   type AgentId,
   agentIds,
@@ -315,12 +318,14 @@ function formatMiB(bytes: number) {
 }
 
 function Composer({
+  agentId,
   name,
   value,
   setValue,
   submit,
   blocked,
   notice,
+  micDenied,
   mode,
   placeholder,
   attachment,
@@ -330,12 +335,14 @@ function Composer({
   voiceStatus,
   cancelSending,
 }: {
+  agentId: string;
   name: string;
   value: string;
   setValue: (text: string) => void;
   submit: (event: FormEvent) => void;
   blocked: boolean;
   notice?: string;
+  micDenied?: boolean;
   mode: "sample" | "live";
   placeholder: string;
   attachment?: File;
@@ -349,6 +356,8 @@ function Composer({
   const box = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
+  const valueRef = useRef(value);
+  valueRef.current = value;
   const [attachOpen, setAttachOpen] = useState(false);
   const [attachmentError, setAttachmentError] = useState("");
   const [dragOver, setDragOver] = useState(false);
@@ -356,6 +365,25 @@ function Composer({
   const closeAttach = useCallback(() => setAttachOpen(false), []);
   const showAttach = Boolean(attachmentLimit || attachmentHelp);
   useDismiss(box, attachOpen, closeAttach);
+
+  const appendTranscript = useCallback(
+    (spoken: string) => {
+      const clean = spoken.trim();
+      if (!clean) return;
+      const current = valueRef.current;
+      const next = current.trim() ? `${current.trimEnd()} ${clean}` : clean;
+      setValue(next.slice(0, COMPOSER_MAX_CHARS));
+      requestAnimationFrame(() => field.current?.focus());
+    },
+    [setValue],
+  );
+  const dictation = useDictation({ agentId, mode, onTranscript: appendTranscript });
+  const activeNotice = (dictation.status === "error" ? dictation.error : undefined) || notice;
+  const showMicSettings = Boolean(
+    (dictation.status === "error" && dictation.micDenied) || micDenied,
+  );
+  const inVoiceCall =
+    voiceStatus === "connecting" || voiceStatus === "listening" || voiceStatus === "speaking";
 
   useEffect(() => {
     if (!attachment?.type.startsWith("image/")) {
@@ -496,9 +524,27 @@ function Composer({
           {attachmentError}
         </div>
       )}
-      {notice && (
+      {dictation.status === "recording" && dictation.interim && (
+        <div
+          className="agent-composer-notice mossline-dictation-preview"
+          role="status"
+          aria-live="polite"
+        >
+          <span>{dictation.interim}</span>
+        </div>
+      )}
+      {activeNotice && (
         <div className="agent-composer-notice" role="status">
-          <span>{notice}</span>
+          <span>{activeNotice}</span>
+          {showMicSettings && (
+            <button
+              type="button"
+              className="mossline-inline-action mossline-mic-settings-btn"
+              onClick={() => void openMicrophoneSettings().catch(() => {})}
+            >
+              Open Microphone Settings
+            </button>
+          )}
           {cancelSending && (
             <button type="button" className="mossline-inline-action" onClick={cancelSending}>
               Cancel
@@ -565,10 +611,74 @@ function Composer({
               {value.length.toLocaleString()} / {COMPOSER_MAX_CHARS.toLocaleString()}
             </span>
           )}
+          {dictation.supported &&
+            !inVoiceCall &&
+            (dictation.status === "recording" ? (
+              <div className="mossline-dictation-active">
+                <button
+                  type="button"
+                  className="mossline-dictation-cancel"
+                  aria-label="Cancel dictation"
+                  onClick={dictation.cancel}
+                >
+                  <IconCrossSmall size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="mossline-dictation-stop"
+                  aria-label="Stop dictating and transcribe"
+                  onClick={() => void dictation.stop()}
+                >
+                  <span className="mossline-dictation-bars" aria-hidden="true">
+                    {[0.55, 1, 0.78, 0.45].map((weight) => (
+                      <i
+                        key={weight}
+                        style={{
+                          transform: `scaleY(${Math.max(0.25, Math.min(1, dictation.level * weight + 0.18))})`,
+                        }}
+                      />
+                    ))}
+                  </span>
+                  <span className="mossline-dictation-clock">
+                    {Math.floor(dictation.elapsed / 60)}:
+                    {String(dictation.elapsed % 60).padStart(2, "0")}
+                  </span>
+                </button>
+              </div>
+            ) : dictation.status === "transcribing" ? (
+              <span
+                className="mossline-dictation-busy"
+                role="status"
+                aria-label="Transcribing speech"
+              >
+                <Spinner size="sm" />
+                <span>Transcribing…</span>
+              </span>
+            ) : (
+              <HoverTip tip="Dictate (speech to text)" compact>
+                <button
+                  type="button"
+                  className="mossline-dictate-btn"
+                  aria-label="Dictate message"
+                  disabled={blocked}
+                  onClick={() => {
+                    dictation.clearError();
+                    void dictation.start();
+                  }}
+                >
+                  <IconMicrophone size={17} />
+                </button>
+              </HoverTip>
+            ))}
           <button
             type="submit"
             className="agent-composer-send"
-            disabled={blocked || (!value.trim() && !attachment)}
+            disabled={
+              blocked ||
+              dictation.status === "recording" ||
+              dictation.status === "transcribing" ||
+              (!value.trim() && !attachment)
+            }
             aria-label="Send message"
           >
             <IconArrowUp size={18} />
@@ -2653,6 +2763,7 @@ export function Mossline() {
                   />
                   <Composer
                     key={`slack-composer:${slack.selected ?? ""}`}
+                    agentId="instinct"
                     name="Instinct on Slack"
                     value={slack.value}
                     setValue={slack.setDraft}
@@ -2966,6 +3077,7 @@ export function Mossline() {
               </ErrorBoundary>
               <Composer
                 key={draftKey}
+                agentId={active}
                 name={name}
                 value={drafts[draftKey] || ""}
                 setValue={draft}
@@ -2977,6 +3089,7 @@ export function Mossline() {
                   inbox.alerts[active] ||
                   (usingLive && sync?.messages?.length ? syncError : undefined)
                 }
+                micDenied={voiceStatus === "error" && voice.micDenied}
                 voiceStatus={canVoice ? voiceStatus : undefined}
                 mode={inbox.mode}
                 attachment={attachments[draftKey]}

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { bodyFor, client, createAvatar, paintOf } from "./grok-avatar/index.mjs";
+import { bodyFor, client, colorValue, createAvatar, paintOf } from "./grok-avatar/index.mjs";
 import type { GrokActivity } from "./model";
 
 type AvatarController = ReturnType<typeof createAvatar>;
@@ -7,6 +7,29 @@ type AvatarController = ReturnType<typeof createAvatar>;
 function readDarkTheme() {
   if (typeof document === "undefined") return false;
   return document.documentElement.dataset.theme === "dark";
+}
+
+function isDarkHexColor(raw: string): boolean {
+  const lower = raw.trim().toLowerCase();
+  if (lower === "black" || lower === "obsidian" || lower === "charcoal") return true;
+  const resolved = (colorValue(lower) ?? lower).trim();
+  const hex = resolved.startsWith("#") ? resolved.slice(1) : "";
+  let r: number;
+  let g: number;
+  let b: number;
+  if (/^[0-9a-f]{3}$/i.test(hex)) {
+    r = Number.parseInt(hex[0] + hex[0], 16) / 255;
+    g = Number.parseInt(hex[1] + hex[1], 16) / 255;
+    b = Number.parseInt(hex[2] + hex[2], 16) / 255;
+  } else if (/^[0-9a-f]{6}$/i.test(hex)) {
+    r = Number.parseInt(hex.slice(0, 2), 16) / 255;
+    g = Number.parseInt(hex.slice(2, 4), 16) / 255;
+    b = Number.parseInt(hex.slice(4, 6), 16) / 255;
+  } else {
+    return false;
+  }
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return lum < 0.14;
 }
 
 export function GrokAvatar({
@@ -29,15 +52,11 @@ export function GrokAvatar({
   const svgId = `grok-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const state = activity ?? "idle";
   const normalized = color.trim().toLowerCase();
-  const isNeutralBlack =
-    normalized === "#000" ||
-    normalized === "#000000" ||
-    normalized === "black" ||
-    normalized === "#111" ||
-    normalized === "#111111";
+  const isNeutralBlack = isDarkHexColor(normalized);
   // Grok's avatar engine expects a valid hex string (never CSS "currentColor").
-  // In dark mode, lift pitch-black neutral ink to crisp silver-white so it stays luminous.
-  const ink = isNeutralBlack ? (isDark ? "#e4e4e7" : "#000000") : color;
+  // In dark mode, lift any near-black ink (luminance < 0.14) to crisp silver-white so it never vanishes.
+  const lightFallback = normalized === "black" ? "#000000" : (colorValue(normalized) ?? color);
+  const ink = isNeutralBlack ? (isDark ? "#e4e4e7" : lightFallback) : color;
   const initialRef = useRef({ shape, ink, state, animate });
   initialRef.current = { shape, ink, state, animate };
 

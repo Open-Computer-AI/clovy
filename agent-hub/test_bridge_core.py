@@ -73,6 +73,32 @@ def _inprocess_get(inbox, path):
     return out.getvalue()
 
 
+def _inprocess_post(inbox, path, body):
+    """Invoke Inbox Handler.route() for a JSON POST in-process."""
+    from email.message import Message
+    raw = json.dumps(body).encode()
+    out = io.BytesIO()
+    handler = object.__new__(Handler)
+    handler.command = 'POST'
+    handler.path = path
+    handler.request_version = 'HTTP/1.1'
+    hdrs = Message()
+    hdrs['Host'] = inbox.origin.removeprefix('http://')
+    hdrs['Origin'] = inbox.origin
+    hdrs['Cookie'] = f'inbox_session={inbox.session}'
+    hdrs['Content-Type'] = 'application/json'
+    hdrs['Content-Length'] = str(len(raw))
+    handler.headers = hdrs
+    handler.rfile = io.BytesIO(raw)
+    handler.wfile = out
+    handler.server = type('S', (), {'inbox': inbox})()
+    handler.send_response = lambda code, msg=None: out.write(f'HTTP/1.1 {code}\r\n'.encode())
+    handler.send_header = lambda k, v: out.write(f'{k}: {v}\r\n'.encode())
+    handler.end_headers = lambda: out.write(b'\r\n')
+    handler.route()
+    return out.getvalue()
+
+
 class BridgeCoreTest(unittest.TestCase):
     def test_http_pool_reuses_keepalive_and_enforces_caps(self):
         pool = HttpPool()
@@ -395,6 +421,45 @@ class BridgeCoreTest(unittest.TestCase):
                 # Removing extra account leaves primary intact.
                 self.assertTrue(n.remove_account(extra_acct_id))
                 self.assertEqual([a['id'] for a in n.accounts_summary()], ['default'])
+
+    def test_microphone_access_and_unified_transcribe_router(self):
+        import base64
+        import inbox_server
+
+        opened = []
+        inbox = Inbox('http://127.0.0.1:4391', None, None)
+        inbox.open_url = lambda url: opened.append(url)
+        inbox.dot = MagicMock()
+        inbox.dot.transcribe.return_value = {'text': 'Hello from ChatGPT Whisper', 'provider': 'chatgpt'}
+        inbox.nuncio = MagicMock()
+        inbox.nuncio.transcribe.return_value = {'text': 'Hello from Grok Transcribe', 'provider': 'grok'}
+
+        try:
+            # 1. Microphone settings opener calls Privacy_Microphone URL on macOS.
+            with patch.object(inbox_server.sys, 'platform', 'darwin'):
+                raw = _inprocess_post(inbox, '/api/system/microphone-access', {})
+                self.assertIn(b'200', raw.split(b'\r\n', 1)[0])
+                self.assertEqual(opened, ['x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'])
+
+            # 2. Grok route prefers Grok transcribe; Dot / Fo / Instinct / Boardy prefer ChatGPT Whisper.
+            wav_b64 = base64.b64encode(b'RIFFxxxxWAVEfmt ').decode()
+            pcm_b64 = base64.b64encode(b'\x00\x00' * 100).decode()
+
+            r_grok = inbox.transcribe({'agent': 'grok', 'wavBase64': wav_b64, 'pcmBase64': pcm_b64})
+            self.assertEqual(r_grok, {'text': 'Hello from Grok Transcribe', 'provider': 'grok'})
+
+            r_dot = inbox.transcribe({'agent': 'dot', 'wavBase64': wav_b64, 'pcmBase64': pcm_b64})
+            self.assertEqual(r_dot, {'text': 'Hello from ChatGPT Whisper', 'provider': 'chatgpt'})
+
+            r_fo = inbox.transcribe({'agent': 'fo', 'wavBase64': wav_b64, 'pcmBase64': pcm_b64})
+            self.assertEqual(r_fo, {'text': 'Hello from ChatGPT Whisper', 'provider': 'chatgpt'})
+
+            # 3. Fallback: if ChatGPT fails on Boardy, automatically falls back to Grok!
+            inbox.dot.transcribe.side_effect = inbox_server.DotError('Dot signed out')
+            r_boardy = inbox.transcribe({'agent': 'boardy', 'wavBase64': wav_b64, 'pcmBase64': pcm_b64})
+            self.assertEqual(r_boardy, {'text': 'Hello from Grok Transcribe', 'provider': 'grok'})
+        finally:
+            inbox.hub.stop_all()
 
 
 if __name__ == '__main__':
