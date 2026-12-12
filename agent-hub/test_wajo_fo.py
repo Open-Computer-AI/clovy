@@ -422,3 +422,35 @@ class AgentHubTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ExtraAccountTests(unittest.TestCase):
+    SLOT = 'acct-aaaaaaaaaaaa'
+    OTHER = {**SESSION, 'wajo_token': 'access-2', 'refresh_token': 'refresh-2', 'user_id': 'user-2'}
+
+    def client(self, primary, slot_session, redeem):
+        from pathlib import Path
+        folder = tempfile.mkdtemp()
+        (Path(folder) / 'accounts.json').write_text(json.dumps([{'id': self.SLOT}]))
+        vaults = {self.SLOT: Vault(dict(slot_session) if slot_session else None)}
+        client = WajoFo(folder, vault=Vault(dict(primary) if primary else None),
+                        opener=Wajo({('POST', '/auth/native-redeem'): redeem}), clock=lambda: 1_800_000_000,
+                        _vault_factory=lambda slot: vaults.setdefault(slot, Vault()))
+        return client, Path(folder) / 'accounts.json'
+
+    def test_an_extra_account_survives_a_failed_keychain_read(self):
+        third = {**SESSION, 'user_id': 'user-3'}
+        client, accounts = self.client(SESSION, None, third)  # the extra account's read fails
+        client.begin_login()
+        client.finish_login('wajo://auth?code=abc')  # adding another account saves the list
+        saved = [row['id'] for row in json.loads(accounts.read_text())]
+        self.assertIn(self.SLOT, saved)
+        self.assertEqual(len(saved), 2)
+
+    def test_signing_back_in_to_an_extra_account_does_not_copy_it_to_the_main_slot(self):
+        client, _ = self.client(None, self.OTHER, self.OTHER)  # main account signed out
+        client.begin_login()
+        result = client.finish_login('wajo://auth?code=abc')
+        self.assertFalse(result['added'])
+        self.assertIsNone(client.session)
+        self.assertEqual(client.extra[self.SLOT].session['user_id'], 'user-2')

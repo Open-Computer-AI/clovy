@@ -237,6 +237,9 @@ class WajoFo:
         self.history_cache = {}
         self.on_change = lambda: None
         self.extra = {}
+        # Saved accounts whose Keychain read failed at startup. They stay in
+        # accounts.json so one failed read does not lose them for good.
+        self._unreadable = []
         if not _child:
             self._load_extra_accounts()
 
@@ -261,12 +264,14 @@ class WajoFo:
             if child.session:
                 child.on_change = lambda: self.on_change()
                 self.extra[slot] = child
+            elif slot not in self._unreadable:
+                self._unreadable.append(slot)
 
     def _save_extra_accounts(self):
         if self._child:
             return
         self.data.mkdir(parents=True, exist_ok=True)
-        rows = [{'id': slot} for slot in self.extra]
+        rows = [{'id': slot} for slot in (*self.extra, *(s for s in self._unreadable if s not in self.extra))]
         write_private(self._accounts_file(), rows)
 
     def _all_accounts(self):
@@ -363,7 +368,9 @@ class WajoFo:
                 (child for child in self.extra.values() if child.session and child.session.get('user_id') == user_id),
                 None,
             )
-        if not primary_uid or primary_uid == user_id:
+        # An account that is already an extra stays one, even while the main
+        # account is signed out, so the same user never appears twice.
+        if primary_uid == user_id or (not primary_uid and matching_extra is None):
             self._apply_session(session)
             added = False
         elif matching_extra is not None:
