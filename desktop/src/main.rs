@@ -64,11 +64,22 @@ fn hub_log_file() -> Option<std::fs::File> {
             let _ = std::fs::write(&path, b"");
         }
     }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .ok()
+    // The log can hold message previews and account names: keep it readable
+    // by this user only, including a log an older version created as 0644.
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Some(file)
 }
 
 fn wait_for_hub(port: u16) -> Result<(), String> {
