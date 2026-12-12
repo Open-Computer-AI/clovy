@@ -24,9 +24,6 @@ _SECRETS = [
     (re.compile(r'(?i)\b(bearer)\s+\S+'), r'\1 [removed]'),
     (re.compile(r'(https?://)[^/\s@]+@'), r'\1[removed]@'),
     (re.compile(r'(https?://[^\s?#]+)\?\S+'), r'\1?[removed]'),
-    (re.compile(r'(?i)([\w-]*(?:token|key|secret|code|session|sig|password|passwd|auth|cookie|credential)[\w-]*)'
-                r'(?<!error)(?<!exception)(\s*[:=]\s*)(?!bearer\b)(?!\[removed\])\S+'),
-     r'\1\2[removed]'),
     (re.compile(r'\bsk-[A-Za-z0-9_-]{16,}'), '[removed]'),
     (re.compile(r'\bxox[a-z]-[A-Za-z0-9-]+'), '[removed]'),
     (re.compile(r'\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?'), '[removed]'),
@@ -34,6 +31,10 @@ _SECRETS = [
     (re.compile(r'\b[A-Fa-f0-9]{32,}\b'), '[removed]'),
     (re.compile(r'[A-Za-z0-9+/_-]{40,}={0,2}'), '[removed]'),
 ]
+_PAIR = re.compile(r'(?<![\w-])([\w-]{1,60})(\s{0,3}[:=]\s{0,3})(\S+)')
+_SECRET_KEY = re.compile(r'(?i)token|key|secret|code|session|sig|password|passwd|auth|cookie|credential')
+_NOT_SECRET = re.compile(r'(?i)error$|exception$')
+MAX_LINE = 1000
 _QUOTED = re.compile(r'"([^"]*)"|\'([^\']*)\'')
 _ERROR = re.compile(r'Error|Exception|Traceback| 5\d\d\b')
 _KINDS = {'dot': 'Dot', 'grok': 'Grok', 'fo': 'Fo', 'instinct': 'Instinct (iMessage)',
@@ -47,7 +48,15 @@ def scrub(line: str) -> str:
         inner = match.group(1) if match.group(1) is not None else match.group(2)
         return match.group(0) if _SOURCE_FILE.match(inner) else '[removed]'
 
-    line = _QUOTED.sub(quoted, line)
+    def pair(match):
+        key, sep, value = match.groups()
+        if (not _SECRET_KEY.search(key) or _NOT_SECRET.search(key)
+                or value.lower() == 'bearer' or value.startswith('[removed]')):
+            return match.group(0)
+        return f'{key}{sep}[removed]'
+
+    line = _QUOTED.sub(quoted, line[:MAX_LINE])
+    line = _PAIR.sub(pair, line)
     for pattern, replacement in _SECRETS:
         line = pattern.sub(replacement, line)
     return line

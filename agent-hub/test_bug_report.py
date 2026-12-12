@@ -45,6 +45,13 @@ class ScrubTests(unittest.TestCase):
         self.assertIn('https://login.wajo.ai/cb?[removed]', scrub('GET https://login.wajo.ai/cb?code=xyz789 302'))
         self.assertEqual(scrub('KeyError: route'), 'KeyError: route')
 
+    def test_a_huge_log_line_is_scrubbed_quickly(self):
+        import time
+        started = time.monotonic()
+        for line in ('a' * 200_000, 'token' * 40_000, 'x-' * 100_000 + 'key'):
+            self.assertLessEqual(len(scrub(line)), 1000)
+        self.assertLess(time.monotonic() - started, 1.0)
+
 
 class SummaryTests(unittest.TestCase):
     def test_counts_dot_and_grok_and_lists_the_rest_without_names(self):
