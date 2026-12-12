@@ -201,3 +201,61 @@ class GrokRouteInputTests(unittest.TestCase):
     def test_a_known_agent_still_works(self):
         reply, nuncio = self.post('/api/grok/files/delete', {'agent': 'grok', 'section': 'team', 'name': 'a.md'})
         nuncio.delete_file.assert_called_once_with('grok', 'team', 'a.md', '')
+
+
+class GrokApprovalTests(unittest.TestCase):
+    def test_a_session_approval_is_refused_not_turned_into_a_single_approval(self):
+        from unittest.mock import patch
+        from grok_nuncio import GrokError
+        grok = Nuncio(__file__, cache_path=Path(tempfile.mkdtemp()) / 'history.json')
+        grok.agent = 'main'
+        grok.bots = {'main': 'Grok Bot'}
+        row = {'entryId': 'card-1', 'open': True, 'ask': {'type': 'approval', 'title': 'Run a command'}}
+        with patch.object(grok, 'known_row', return_value=row), \
+                patch('grok_nuncio.subprocess.run') as run:
+            with self.assertRaises(GrokError):
+                grok.resolve_card('grok', 'card-1', 'session')
+            run.assert_not_called()
+            grok.resolve_card('grok', 'card-1', 'approve')
+            self.assertEqual(run.call_count, 1)
+
+
+class ExtraGrokAccountTests(unittest.TestCase):
+    """A bot on an extra Grok account never acts through the main account's sign-in."""
+
+    def setUp(self):
+        self.grok = Nuncio(__file__, cache_path=Path(tempfile.mkdtemp()) / 'history.json')
+        self.grok.node = '/usr/bin/false'
+        self.grok.agent = 'main'
+        self.grok.bots = {'main': 'Grok Bot', 'other': 'Other Bot'}
+        self.grok.bot_accounts = {'other': 'second'}
+        self.route = self.grok.route('other')
+
+    def test_main_account_fallbacks_are_refused_for_an_extra_account(self):
+        from unittest.mock import patch
+        from grok_nuncio import GrokError
+        row = {'entryId': 'card-1', 'open': True, 'ask': {'type': 'approval', 'title': 'Run a command'}}
+        actions = {
+            'send': lambda: self.grok.run('send', 'hello', route=self.route),
+            'card': lambda: self.grok.resolve_card(self.route, 'card-1', 'approve'),
+            'computer': lambda: self.grok.computer(self.route),
+            'attachment': lambda: self.grok.send_attachment(
+                self.route, 'hi', ('a.txt', 'text/plain', b'x')),
+            'profile': lambda: self.grok.profile(self.route, {'name': 'New name'}),
+            'older': lambda: self.grok.read({'action': 'history', 'agentId': 'other', 'beforeSeq': '1'}),
+            'voice': lambda: self.grok.voice_request({'action': 'start', 'agentId': 'other'}),
+        }
+        for name, action in actions.items():
+            with patch.object(self.grok, 'known_row', return_value=row), \
+                    patch('grok_nuncio.subprocess.run') as run:
+                with self.assertRaises(GrokError, msg=name) as raised:
+                    action()
+                run.assert_not_called()
+                self.assertIn("Open this in Grok", str(raised.exception), name)
+
+    def test_the_main_account_still_uses_its_own_sign_in(self):
+        from unittest.mock import MagicMock, patch
+        done = MagicMock(stdout='{"ok": true}', returncode=0)
+        with patch('grok_nuncio.subprocess.run', return_value=done) as run:
+            self.grok.run('send', 'hello', route='grok')
+        run.assert_called_once()

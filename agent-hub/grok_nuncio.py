@@ -192,6 +192,7 @@ class GrokError(Exception):
     """A Grok failure with UI-safe text."""
 
 
+EXTRA_ACCOUNT_ONLY = "Clovy can't do this for a bot on another Grok account yet. Open this in Grok for that account."
 _ALL_ACCOUNTS = object()  # a feed 'closed' for every account (the worker died)
 
 
@@ -605,6 +606,14 @@ class Nuncio:
             raise GrokError(self.state[1] if route == 'grok' else 'This bot is no longer available in Nuncio.')
         return agent
 
+    def main_account_only(self, agent):
+        """Refuse to act for a bot on an extra Grok account through tools that
+        only know the main account's sign-in, instead of acting as the wrong account."""
+        with self.lock:
+            account = self.bot_accounts.get(agent, 'default')
+        if account != 'default':
+            raise GrokError(EXTRA_ACCOUNT_ONLY)
+
     def publish(self, agent, update):
         current = self.feed.setdefault(agent, {})
         if any(current.get(name) != value for name, value in update.items()):
@@ -875,6 +884,7 @@ class Nuncio:
             if not isinstance(receipt, dict):
                 raise GrokError('Grok did not confirm the attachment send. Check the chat before retrying.')
             return {**receipt, 'sentMessageId': nonce}
+        self.main_account_only(agent)
         meta = json.dumps({'agentId': agent, 'messageId': nonce, 'name': name, 'text': text}).encode()
         try:
             result = subprocess.run(
@@ -920,6 +930,7 @@ class Nuncio:
             if not isinstance(reply, dict) or not isinstance(reply.get('name'), str) or not isinstance(reply.get('profile'), dict):
                 raise GrokError('Grok could not update this bot.')
         else:
+            self.main_account_only(agent)
             try:
                 result = subprocess.run(
                     [self.node, str(PROFILE_EDITOR), cli],
@@ -967,6 +978,7 @@ class Nuncio:
                     return base64.b64decode(result.get('dataBase64', ''))
             except (NodeBridgeError, ValueError, TypeError) as error:
                 raise GrokError(str(error) or 'Grok could not be reached.') from error
+        self.main_account_only(request.get('agentId'))
         try:
             result = subprocess.run([self.node, str(READER), cli], input=json.dumps(request).encode(),
                                     capture_output=True, timeout=timeout)
@@ -1010,6 +1022,7 @@ class Nuncio:
         ask = (row or {}).get('ask') if (row or {}).get('open') else None
         if not ask:
             raise GrokError('That card is no longer waiting for you.')
+        self.main_account_only(agent)
         kind = ask['type']
         if kind == 'question' and action == 'answer' and isinstance(value, str) and value.strip():
             if len(value.strip()) > ANSWER_LIMIT:
@@ -1017,7 +1030,9 @@ class Nuncio:
             arguments = ('answer', '--agent', agent, '--card', entry_id, '--', value.strip())
         elif kind == 'question' and action == 'dismiss':
             arguments = ('answer', '--agent', agent, '--card', entry_id, '--dismiss')
-        elif kind == 'approval' and action in {'approve', 'always', 'session', 'deny'}:
+        # Grok has no per-chat approval, so 'session' is refused rather than
+        # quietly approving just this one card.
+        elif kind == 'approval' and action in {'approve', 'always', 'deny'}:
             arguments = ('deny' if action == 'deny' else 'approve', '--agent', agent, '--card', entry_id, '--yes',
                          *(('--always',) if action == 'always' else ()))
         else:
@@ -1062,6 +1077,7 @@ class Nuncio:
             if not isinstance(reply, dict):
                 raise GrokError('Grok voice could not reach the selected bot.')
             return reply
+        self.main_account_only(payload.get('agentId'))
         try:
             result = subprocess.run(
                 [self.node, str(VOICE_BRIDGE), cli], input=json.dumps(payload).encode(),
@@ -1195,6 +1211,7 @@ class Nuncio:
                 )
             except NodeBridgeError as error:
                 raise GrokError(str(error) or 'Grok did not confirm the send.') from error
+        self.main_account_only(agent)
         return self.call(command, '--agent', agent, *arguments)
 
     def inspector(self, route='grok'):
@@ -1297,6 +1314,7 @@ class Nuncio:
             except NodeBridgeError:
                 result = None
         if not isinstance(result, dict) or not result.get('url'):
+            self.main_account_only(agent)
             result = self.call('vnc', '--window', '1', '--print-url')
         try:
             viewer = urlsplit(result['url'])
