@@ -162,6 +162,8 @@ class SlackDirect:
         self.process = None
         self.node = shutil.which('node')
         self.stopped = False
+        self.retry_min = 2.0
+        self.retry_max = 30.0
         if self.worker is not None:
             self.worker.on_stream('slack', self._on_worker_event)
 
@@ -222,9 +224,30 @@ class SlackDirect:
                 self.live = False
                 self.publish({'live': False})
                 return
+            if event.get('workerExited'):
+                # The watch died with the worker; start it again on a new one.
+                self.live = False
+                self.publish({'live': False})
+                connection = self.connection
+                threading.Thread(target=self._restart_worker_watch, args=(connection,), daemon=True).start()
+                return
             if 'live' in event:
                 self.live = bool(event['live'])
             self.publish(event)
+
+    def _restart_worker_watch(self, connection):
+        delay = self.retry_min
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: self.stopped or self.connection is not connection, timeout=delay)
+                if self.stopped or self.connection is not connection:
+                    return
+            try:
+                self.worker.call('slack.watchStart', {k: connection[k] for k in ('app', 'channel', 'team', 'actor')},
+                                 timeout=10)
+                return
+            except Exception:
+                delay = min(delay * 2, self.retry_max)
 
     def use(self, connection):
         with self.condition:

@@ -1,0 +1,166 @@
+"""Live Grok and Slack feeds over the shared Node bridge worker.
+
+These pin what happens when a feed fails, when the worker process dies, and
+when the Grok bot list changes while a feed is running.
+"""
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from bridge_core import NodeBridgeWorker
+from grok_nuncio import Nuncio
+from slack_direct import SlackDirect
+
+
+class FakeWorker:
+    """Records calls; feed behaviour per account is set by the test."""
+
+    def __init__(self, lock_to_watch=None):
+        self.handlers = {}
+        self.calls = []
+        self.closes_at_once = set()
+        self.lock_to_watch = lock_to_watch
+        self.mutex = threading.Lock()
+
+    def available(self):
+        return True
+
+    def on_stream(self, name, callback):
+        self.handlers.setdefault(name, []).append(callback)
+
+    def emit(self, name, event):
+        for handler in list(self.handlers.get(name, ())):
+            handler(event)
+
+    def call(self, method, params=None, timeout=20):
+        params = params or {}
+        locked = self.lock_to_watch.locked() if self.lock_to_watch is not None else None
+        with self.mutex:
+            self.calls.append((time.monotonic(), method, dict(params), locked))
+        if method == 'grok.feedStart' and params.get('accountId') in self.closes_at_once:
+            threading.Thread(target=self.emit, args=('grok', {'accountId': params['accountId'], 'closed': True}),
+                             daemon=True).start()
+        return {'started': True}
+
+    def of(self, method, account=None):
+        with self.mutex:
+            return [c for c in self.calls if c[1] == method and (account is None or c[2].get('accountId') == account)]
+
+
+def wait_for(check, timeout=3.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if check():
+            return True
+        time.sleep(0.02)
+    return check()
+
+
+class GrokFeedTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.worker = FakeWorker()
+        self.grok = Nuncio(__file__, cache_path=Path(self.temp.name) / 'history.json', worker=self.worker,
+                           accounts_path=Path(self.temp.name) / 'accounts.json')
+        self.worker.lock_to_watch = self.grok.lock
+        self.grok.feed_retry_min = 0.05
+        self.grok.feed_retry_max = 0.4
+        self.grok.feed_healthy_after = 5.0
+        self.addCleanup(self.grok.stop)
+
+    def start(self, bots, accounts):
+        with self.grok.lock:
+            self.grok.bots = {bot: bot for bot in bots}
+            self.grok.bot_accounts = dict(accounts)
+            self.grok.feed_key = key = object()
+        threading.Thread(target=self.grok.watch, args=(tuple(bots), key), daemon=True).start()
+        return key
+
+    def test_a_feed_that_fails_at_once_backs_off(self):
+        self.worker.closes_at_once.add('default')
+        self.start(['main'], {})
+        self.assertTrue(wait_for(lambda: len(self.worker.of('grok.feedStart')) >= 4, timeout=3))
+        times = [c[0] for c in self.worker.of('grok.feedStart')]
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        self.assertGreater(gaps[-1], gaps[0] * 1.5, gaps)
+
+    def test_a_failing_account_does_not_restart_a_healthy_one(self):
+        self.worker.closes_at_once.add('second')
+        self.start(['main', 'other'], {'other': 'second'})
+        self.assertTrue(wait_for(lambda: len(self.worker.of('grok.feedStart', 'second')) >= 3))
+        self.assertEqual(len(self.worker.of('grok.feedStart', 'default')), 1)
+
+    def test_the_feed_restarts_after_the_worker_dies(self):
+        self.start(['main'], {})
+        self.assertTrue(wait_for(lambda: len(self.worker.of('grok.feedStart')) == 1))
+        self.worker.emit('grok', {'workerExited': True})
+        self.assertTrue(wait_for(lambda: len(self.worker.of('grok.feedStart')) == 2))
+
+    def test_a_replaced_watcher_stops_only_dropped_accounts_without_the_lock(self):
+        self.start(['main', 'other'], {'other': 'second'})
+        self.assertTrue(wait_for(lambda: len(self.worker.of('grok.feedStart')) == 2))
+        with self.grok.lock:
+            # The new bot list keeps the default account and drops "second".
+            self.grok.bots = {'main': 'main'}
+            self.grok.bot_accounts = {}
+            self.grok.feed_key = object()
+        self.assertTrue(wait_for(lambda: self.worker.of('grok.feedStop')))
+        time.sleep(0.3)
+        stops = self.worker.of('grok.feedStop')
+        self.assertEqual([c[2].get('accountId') for c in stops], ['second'])
+        self.assertFalse(any(c[3] for c in stops), 'feedStop was called while holding the Grok lock')
+
+
+class SlackFeedTests(unittest.TestCase):
+    def test_the_watch_restarts_after_the_worker_dies(self):
+        worker = FakeWorker()
+        slack = SlackDirect(worker=worker)
+        slack.retry_min = 0.05
+        slack.retry_max = 0.2
+        self.addCleanup(slack.stop)
+        slack.use({'app': 'x', 'channel': 'D1', 'team': 'T1', 'actor': 'U1', 'user': 'u'})
+        self.assertTrue(wait_for(lambda: len(worker.of('slack.watchStart')) == 1))
+        worker.emit('slack', {'live': True})
+        self.assertTrue(slack.status()['live'])
+        worker.emit('slack', {'workerExited': True})
+        self.assertFalse(slack.status()['live'])
+        self.assertTrue(wait_for(lambda: len(worker.of('slack.watchStart')) == 2))
+
+
+class WorkerExitTests(unittest.TestCase):
+    def test_stream_handlers_hear_when_the_worker_exits(self):
+        with tempfile.TemporaryDirectory() as temp:
+            script = Path(temp) / 'worker.py'
+            script.write_text(textwrap.dedent('''
+                import sys
+                sys.stdin.readline()
+            '''))
+            worker = NodeBridgeWorker(sys.executable, script)
+            heard = []
+            worker.on_stream('grok', heard.append)
+            worker.on_stream('slack', heard.append)
+            with self.assertRaises(Exception):
+                worker.call('ping', timeout=3)
+            self.assertTrue(wait_for(lambda: len(heard) == 2))
+            self.assertEqual(heard, [{'workerExited': True}, {'workerExited': True}])
+
+    def test_a_deliberate_stop_is_not_reported_as_an_exit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            script = Path(temp) / 'worker.py'
+            script.write_text('import sys, time\nsys.stdin.readline()\ntime.sleep(30)\n')
+            worker = NodeBridgeWorker(sys.executable, script)
+            heard = []
+            worker.on_stream('grok', heard.append)
+            worker._ensure_started()
+            worker.stop()
+            time.sleep(0.3)
+            self.assertEqual(heard, [])
+
+
+if __name__ == '__main__':
+    unittest.main()

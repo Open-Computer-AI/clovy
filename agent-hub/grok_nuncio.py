@@ -192,6 +192,9 @@ class GrokError(Exception):
     """A Grok failure with UI-safe text."""
 
 
+_ALL_ACCOUNTS = object()  # a feed 'closed' for every account (the worker died)
+
+
 class Nuncio:
     def __init__(self, executable, selector=None, cache_path=CACHE, *, worker=None, on_change=None,
                  accounts_path=ACCOUNTS_FILE):
@@ -218,6 +221,13 @@ class Nuncio:
         self.feed_key = None
         self._worker_feed_key = None
         self._worker_feed_closed = threading.Event()
+        self._feed_closed_lock = threading.Lock()
+        self._feed_closed_accounts = set()
+        # Feed restarts back off from feed_retry_min to feed_retry_max seconds;
+        # a feed that stayed up for feed_healthy_after seconds starts over.
+        self.feed_retry_min = 2.0
+        self.feed_retry_max = 30.0
+        self.feed_healthy_after = 60.0
         self.stopped = threading.Event()
         self.revision = 0
         self.feed = {}
@@ -629,7 +639,10 @@ class Nuncio:
     def _on_worker_feed(self, update):
         if not isinstance(update, dict):
             return
-        if update.get('closed'):
+        if update.get('closed') or update.get('workerExited'):
+            account = _ALL_ACCOUNTS if update.get('workerExited') else (update.get('accountId') or 'default')
+            with self._feed_closed_lock:
+                self._feed_closed_accounts.add(account)
             self._worker_feed_closed.set()
             return
         update = dict(update)
@@ -675,50 +688,88 @@ class Nuncio:
                 pass
         self._reap_process(process)
 
+    def _stop_account_feed(self, account):
+        try:
+            self.worker.call('grok.feedStop', {'accountId': account}, timeout=2)
+        except Exception:
+            pass
+
+    def _watch_worker(self, agents, key, cli):
+        """Run one worker feed per Grok account until the bot list changes.
+
+        A feed that closes (or dies with the worker) is restarted on its own,
+        with backoff, so one failing account never resets a healthy one. No
+        worker call is made while holding self.lock: the worker's reader
+        thread needs that lock to deliver feed updates.
+        """
+        with self.lock:
+            if key is not self.feed_key:
+                return
+            self._worker_feed_key = key
+            by_account = {}
+            for agent in agents:
+                by_account.setdefault(self.bot_accounts.get(agent, 'default'), []).append(agent)
+        with self._feed_closed_lock:
+            self._feed_closed_accounts.clear()
+        self._worker_feed_closed.clear()
+        now = time.monotonic()
+        due = {account: now for account in by_account}
+        delays = {account: 0.0 for account in by_account}
+        started = {}
+
+        def closed(account):
+            ran = time.monotonic() - started.pop(account, time.monotonic())
+            if ran >= self.feed_healthy_after or not delays[account]:
+                delays[account] = self.feed_retry_min
+            else:
+                delays[account] = min(delays[account] * 2, self.feed_retry_max)
+            due[account] = time.monotonic() + delays[account]
+            with self.lock:
+                if key is self.feed_key:
+                    for agent in by_account[account]:
+                        self.publish(agent, {'streaming': False, 'activity': None})
+
+        while not self.stopped.is_set():
+            with self.lock:
+                current = key is self.feed_key
+                kept = {self.bot_accounts.get(agent, 'default') for agent in self.bots} \
+                    if not current and self.feed_key is not None else set()
+            if not current:
+                # A newer watcher restarts the accounts it still uses; stopping
+                # those here would kill its fresh feed.
+                for account in by_account:
+                    if account not in kept:
+                        self._stop_account_feed(account)
+                return
+            for account, account_agents in by_account.items():
+                if due[account] is None or time.monotonic() < due[account]:
+                    continue
+                due[account] = None
+                with self.lock:
+                    saved = {agent: self.transcripts[agent]['cursor']
+                             for agent in account_agents if agent in self.transcripts}
+                try:
+                    self.worker.call('grok.feedStart', {'cli': cli, 'accountId': account,
+                                                        'agentIds': account_agents, 'saved': saved}, timeout=15)
+                    started[account] = time.monotonic()
+                except Exception:
+                    closed(account)
+            waits = [when - time.monotonic() for when in due.values() if when is not None]
+            self._worker_feed_closed.wait(timeout=max(0.0, min([1.0, *waits])))
+            self._worker_feed_closed.clear()
+            with self._feed_closed_lock:
+                ended, self._feed_closed_accounts = self._feed_closed_accounts, set()
+            if _ALL_ACCOUNTS in ended:
+                ended = set(by_account)
+            for account in ended:
+                if account in by_account and due[account] is None:
+                    closed(account)
+
     def watch(self, agents, key):
         delay = 2
         cli = str(Path(self.executable).resolve())
         if self.worker is not None and self.worker.available():
-            while not self.stopped.is_set():
-                with self.lock:
-                    if key is not self.feed_key:
-                        return
-                    self._worker_feed_key = key
-                    self._worker_feed_closed.clear()
-                    cursors = {agent: self.transcripts[agent]['cursor'] for agent in agents if agent in self.transcripts}
-                try:
-                    with self.lock:
-                        by_account = {}
-                        for aid in agents:
-                            by_account.setdefault(self.bot_accounts.get(aid, 'default'), []).append(aid)
-                    for acct_id, acct_agents in by_account.items():
-                        self.worker.call(
-                            'grok.feedStart',
-                            {
-                                'cli': cli,
-                                'accountId': acct_id,
-                                'agentIds': acct_agents,
-                                'saved': {a: cursors[a] for a in acct_agents if a in cursors},
-                            },
-                            timeout=15,
-                        )
-                    delay = 2
-                    while not self.stopped.is_set() and not self._worker_feed_closed.wait(timeout=1.0):
-                        with self.lock:
-                            if key is not self.feed_key:
-                                try:
-                                    self.worker.call('grok.feedStop', {}, timeout=2)
-                                except Exception:
-                                    pass
-                                return
-                except Exception:
-                    pass
-                with self.lock:
-                    if key is self.feed_key:
-                        for agent in agents:
-                            self.publish(agent, {'streaming': False, 'activity': None})
-                self.stopped.wait(delay)
-                delay = min(delay * 2, 30)
+            self._watch_worker(agents, key, cli)
             return
         while not self.stopped.is_set():
             with self.lock:

@@ -553,13 +553,23 @@ class NodeBridgeWorker:
                 except OSError:
                     pass
             with self._lock:
-                if self._proc is proc:
+                current = self._proc is proc
+                if current:
                     self._proc = None
                 pending = list(self._pending.values())
                 self._pending.clear()
+                # Live streams (Grok feed, Slack watch) die with the process:
+                # tell their owners so they start again on a new worker.
+                exited = current and not self._stopped
+                handlers = [h for hs in self._stream_handlers.values() for h in hs] if exited else []
             for slot in pending:
                 slot.error = NodeBridgeError("Bridge worker exited unexpectedly.", "worker_exited")
                 slot.event.set()
+            for handler in handlers:
+                try:
+                    handler({"workerExited": True})
+                except Exception:
+                    pass
 
     def call(self, method: str, params: dict | None = None, timeout: float = 20.0):
         proc = self._ensure_started()
