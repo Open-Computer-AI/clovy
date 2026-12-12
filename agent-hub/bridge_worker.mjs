@@ -17,6 +17,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { securityAddLine } from "./keychain_line.mjs";
 import { setTimeout as pause } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
@@ -74,7 +75,7 @@ function accountCredentialStore(accountId) {
   const fallbackPath = join(fallbackDir, `${safeId}.json`);
   const onMac = process.platform === "darwin";
 
-  return {
+  const store = {
     async load() {
       if (!onMac) {
         try {
@@ -101,10 +102,15 @@ function accountCredentialStore(accountId) {
         return;
       }
       const encoded = Buffer.from(JSON.stringify(pair), "utf8").toString("base64");
-      const line = `add-generic-password -U -a ${safeId} -s ${EXTRA_GROK_SERVICE} -w ${encoded}\n`;
-      const res = await runSecurityCmd(["-i"], line);
+      const res = await runSecurityCmd(["-i"], securityAddLine(safeId, EXTRA_GROK_SERVICE, encoded));
       if (res.code !== 0) {
         throw Object.assign(new Error("Could not save Grok account credentials in Keychain."), { code: "keychain_error" });
+      }
+      const saved = await store.load();
+      if (saved?.accessToken !== pair.accessToken || saved?.refreshToken !== pair.refreshToken) {
+        throw Object.assign(new Error("Could not verify the saved Grok credentials in Keychain."), {
+          code: "keychain_error",
+        });
       }
     },
     async clear() {
@@ -119,6 +125,7 @@ function accountCredentialStore(accountId) {
       return "silent";
     },
   };
+  return store;
 }
 
 async function getGrokRuntime(cli, accountId = "default") {
