@@ -54,6 +54,39 @@ class ScrubTests(unittest.TestCase):
         line = 'sent "' + 'private words ' * 100
         self.assertNotIn('private', scrub(line))
 
+    def test_removes_other_auth_schemes_bare_secrets_and_cloud_keys(self):
+        for line, leaked in [
+            ('Authorization: Basic dXNlcjpwYXNzd29yZA', 'dXNlcjpwYXNzd29yZA'),
+            ('Token ghs_abcd1234 rejected', 'ghs_abcd1234'),
+            ('Digest abc999 failed', 'abc999'),
+            ('token abc123def expired', 'abc123def'),
+            ('password hunter2 wrong', 'hunter2'),
+            ('aws AKIAIOSFODNN7EXAMPLE denied', 'AKIAIOSFODNN7EXAMPLE'),
+            ('github ghp_' + 'x' * 20 + ' bad', 'ghp_'),
+        ]:
+            self.assertNotIn(leaked, scrub(line), line)
+        self.assertEqual(scrub('Token refresh failed'), 'Token refresh failed')
+
+    def test_removes_the_account_name_from_home_paths(self):
+        home = str(Path.home())
+        for line in (f'OSError: {home}/Library/x.db locked', 'at /Users/alice/proj/a.py line 3',
+                     'File "/home/bob/app/x.py", line 9'):
+            cleaned = scrub(line)
+            self.assertNotIn('/Users/alice', cleaned)
+            self.assertNotIn('/home/bob', cleaned)
+            self.assertNotIn(home, cleaned)
+        self.assertIn('~/proj/a.py', scrub('at /Users/alice/proj/a.py line 3'))
+
+    def test_keeps_log_timestamps(self):
+        self.assertEqual(scrub('2026-12-12 15:02:03,123 ERROR boom'), '2026-12-12 15:02:03,123 ERROR boom')
+
+    def test_removes_phone_numbers_and_imessage_handles(self):
+        line = 'Error sending to +14155551234 chat iMessage;-;+14155551234 (415) 555-1234'
+        cleaned = scrub(line)
+        self.assertNotIn('5551234', cleaned)
+        self.assertNotIn('555-1234', cleaned)
+        self.assertEqual(scrub('GET /api/status 500 in 1234 ms'), 'GET /api/status 500 in 1234 ms')
+
     def test_a_huge_log_line_is_scrubbed_quickly(self):
         import time
         started = time.monotonic()
@@ -110,6 +143,11 @@ class UrlTests(unittest.TestCase):
 
 
 class DetailsTests(unittest.TestCase):
+    def test_version_and_commit_keep_only_safe_characters(self):
+        info = details({}, Path('/nonexistent'), '0.2.0 <script>', 'abc1234\nInjected')
+        self.assertEqual((info['version'], info['commit']), ('unknown', 'unknown'))
+        self.assertEqual(details({}, Path('/nonexistent'), '0.2.0', 'f2d4030')['version'], '0.2.0')
+
     def test_reads_only_error_lines_scrubbed_and_survives_a_missing_log(self):
         with tempfile.TemporaryDirectory() as scratch:
             log = Path(scratch) / 'agent-hub.log'
@@ -141,7 +179,8 @@ class RouteTests(unittest.TestCase):
     def test_rejects_blank_text_and_bad_types_without_dropping_the_connection(self):
         opened = MagicMock()
         inbox = Inbox('http://127.0.0.1:4391', None, None, open_url=opened)
-        for body in ({'text': '   ', 'agent': 'Dot'}, {'text': 'Hi', 'agent': 5}, {'text': 7}):
+        for body in ({'text': '   ', 'agent': 'Dot'}, {'text': 'Hi', 'agent': 5}, {'text': 7},
+                     {'text': 'Hi', 'agent': 'Anything I like'}, {'text': 'Hi', 'agent': ['Dot']}):
             reply = self.post(inbox, body)
             self.assertEqual(reply.call_args.args[1], 400, body)
         opened.assert_not_called()

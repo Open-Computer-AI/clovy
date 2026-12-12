@@ -1139,7 +1139,7 @@ class Handler(BaseHTTPRequestHandler):
                 text, agent = body.get('text'), body.get('agent', '')
                 if not isinstance(text, str) or not text.strip():
                     raise InboxError('Describe what happened.', 400)
-                if not isinstance(agent, str) or len(agent) > 40:
+                if not isinstance(agent, str) or agent not in bug_report.REPORT_AGENTS:
                     raise InboxError('Pick an agent from the list.', 400)
                 info = None
                 if body.get('details') is True:

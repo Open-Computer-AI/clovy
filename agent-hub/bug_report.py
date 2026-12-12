@@ -22,6 +22,12 @@ LOG_TAIL_BYTES = 256 * 1024
 _SOURCE_FILE = re.compile(r'^[\w./~ -]+\.(py|mjs|js|ts|tsx|rs)$')
 _SECRETS = [
     (re.compile(r'(?i)\b(bearer)\s+\S+'), r'\1 [removed]'),
+    (re.compile(r'(?i)\b(basic|digest|negotiate|token|password|passwd|secret|api[-_]?key)\s+(?=[^\s\d_]{0,200}[\d_])\S+'),
+     r'\1 [removed]'),
+    (re.compile(r'\b(?:AKIA|ASIA)[A-Z0-9]{12,}\b'), '[removed]'),
+    (re.compile(r'\bgh[pousr]_[A-Za-z0-9]{16,}'), '[removed]'),
+    (re.compile(r'\+\d{7,15}\b'), '[removed]'),
+    (re.compile(r'\(\d{3}\)\s?\d{3}-\d{4}\b|\b\d{3}-\d{3}-\d{4}\b'), '[removed]'),
     (re.compile(r'(https?://)[^/\s@]+@'), r'\1[removed]@'),
     (re.compile(r'(https?://[^\s?#]+)\?\S+'), r'\1?[removed]'),
     (re.compile(r'\bsk-[A-Za-z0-9_-]{16,}'), '[removed]'),
@@ -36,6 +42,9 @@ _VALUE = re.compile(r'\S+')
 _SECRET_KEY = re.compile(r'(?i)token|key|secret|code|session|sig|password|passwd|auth|cookie|credential')
 _NOT_SECRET = re.compile(r'(?i)error$|exception$')
 MAX_LINE = 1000
+# Auth scheme words: the secret is the word after them, removed by _SECRETS.
+_SCHEMES = {'bearer', 'basic', 'digest', 'negotiate', 'token'}
+_HOME = re.compile(r'/(?:Users|home)/[^/\s"\']+')
 _QUOTED = re.compile(r'"([^"]*)(?:"|$)|\'([^\']*)(?:\'|$)')
 _ERROR = re.compile(r'Error|Exception|Traceback| 5\d\d\b')
 _KINDS = {'dot': 'Dot', 'grok': 'Grok', 'fo': 'Fo', 'instinct': 'Instinct (iMessage)',
@@ -57,7 +66,7 @@ def scrub(line: str) -> str:
             key = match.group(1)
             value = _VALUE.match(text, match.end())
             secret = (_SECRET_KEY.search(key) and not _NOT_SECRET.search(key) and value
-                      and value.group(0).lower() != 'bearer' and not value.group(0).startswith('[removed]'))
+                      and value.group(0).lower() not in _SCHEMES and not value.group(0).startswith('[removed]'))
             if secret:
                 out.append(text[pos:match.end()] + '[removed]')
                 pos = value.end()
@@ -67,7 +76,13 @@ def scrub(line: str) -> str:
         out.append(text[pos:])
         return ''.join(out)
 
-    line = _QUOTED.sub(quoted, line[:MAX_LINE])
+    line = line[:MAX_LINE]
+    # Home folders carry the account name: /Users/<name> becomes ~.
+    home = str(Path.home())
+    if len(home) > 1:
+        line = line.replace(home, '~')
+    line = _HOME.sub('~', line)
+    line = _QUOTED.sub(quoted, line)
     line = secret_pairs(line)
     for pattern, replacement in _SECRETS:
         line = pattern.sub(replacement, line)
@@ -109,10 +124,18 @@ def system_name() -> str:
     return f'{platform.system()} {platform.release()}'.strip()
 
 
+REPORT_AGENTS = {'', 'Dot', 'Grok', 'Fo', 'Instinct', 'Boardy', 'Slack'}
+_ID = re.compile(r'[\w.-]{1,40}')
+
+
+def _safe_id(value) -> str:
+    return value if isinstance(value, str) and _ID.fullmatch(value) else 'unknown'
+
+
 def details(connections: dict, path: Path, version: str, commit: str) -> dict:
     return {
-        'version': str(version or 'unknown')[:40],
-        'commit': str(commit or 'unknown')[:40],
+        'version': _safe_id(version),
+        'commit': _safe_id(commit),
         'os': system_name(),
         'arch': platform.machine(),
         'agents': agent_summary(connections),
