@@ -24,6 +24,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit
 from urllib.request import Request, build_opener
 
+import bug_report
 from bridge_core import BridgeHub, HttpPoolError, NodeBridgeWorker, SHARED_HTTP_POOL
 from dot_characters import CHARACTERS
 from dot_matrix import ATTACHMENT_LIMIT, DOT_ROUTE, DotError, DotMatrix, NoRedirect
@@ -1127,6 +1128,25 @@ class Handler(BaseHTTPRequestHandler):
                     raise InboxError('Full Disk Access settings are only available on macOS.', 400)
                 self.inbox.open_url(FULL_DISK_ACCESS)
                 self.json({'ok': True})
+                return
+            if self.command == 'GET' and url.path == '/api/report-bug/details':
+                query = parse_qs(url.query)
+                self.json(bug_report.details(self.inbox.connections(), bug_report.log_path(),
+                                             query.get('version', [''])[0], query.get('commit', [''])[0]))
+                return
+            if self.command == 'POST' and url.path == '/api/report-bug':
+                body = self.read_body()
+                text, agent = body.get('text'), body.get('agent', '')
+                if not isinstance(text, str) or not text.strip():
+                    raise InboxError('Describe what happened.', 400)
+                if not isinstance(agent, str) or len(agent) > 40:
+                    raise InboxError('Pick an agent from the list.', 400)
+                info = None
+                if body.get('details') is True:
+                    info = bug_report.details(self.inbox.connections(), bug_report.log_path(),
+                                              str(body.get('version', '')), str(body.get('commit', '')))
+                self.inbox.open_url(bug_report.issue_url(text[:20000], agent, info))
+                self.json({'opened': True})
                 return
             if self.command == 'POST' and url.path == '/api/system/microphone-access':
                 self.read_body()

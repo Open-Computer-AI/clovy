@@ -13,7 +13,7 @@
     "package:desktop": "node scripts/package-desktop.mjs",
     "mossline:preview": "node scripts/mossline-desktop.mjs --browser",
     "test:mossline": "vitest run --configLoader=runner src/test/mossline.test.ts",
-    "test:agent-hub": "cd agent-hub && node --test test_orb.cjs test_grok_voice.cjs test_grok_attachment.mjs test_grok_profile.mjs test_grok_reader.mjs && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_inbox_server test_dot_chatgpt test_slack_direct test_dot_characters test_wajo_fo test_dot_signin test_grok_signin test_bridge_core",
+    "test:agent-hub": "cd agent-hub && node --test test_orb.cjs test_grok_voice.cjs test_grok_attachment.mjs test_grok_profile.mjs test_grok_reader.mjs && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_inbox_server test_dot_chatgpt test_slack_direct test_dot_characters test_wajo_fo test_dot_signin test_grok_signin test_bridge_core test_bug_report",
     "check:mossline": "biome check src/main.tsx src/mossline/*.ts src/mossline/*.tsx src/mossline/mossline.css src/test/mossline.test.ts scripts/mossline-desktop.mjs",
     "agent-runtime:build": "pnpm --filter @clovy/agent-runtime build",
     "agent-runtime:test": "pnpm --filter @clovy/agent-runtime test",
