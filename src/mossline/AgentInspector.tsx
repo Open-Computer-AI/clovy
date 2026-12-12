@@ -165,6 +165,11 @@ function isComputerAwake(status?: string): boolean {
   return s === "running" || s === "connected" || s === "active" || s === "online" || s === "ready";
 }
 
+// Dot's pause request to ChatGPT was never confirmed: Agent Hub guesses two
+// addresses, so the switch could say "paused" while Dot keeps working. Keep it
+// hidden until the real request is captured from ChatGPT's own app.
+const DOT_PAUSE_CONFIRMED = false;
+
 export function AgentInspector({
   agentId,
   name,
@@ -744,7 +749,7 @@ export function AgentInspector({
                     </div>
                   </div>
                 </div>
-                {mode === "live" && (
+                {DOT_PAUSE_CONFIRMED && mode === "live" && (
                   <div className="mossline-inspector-card mossline-dot-pause-row">
                     <span>{dotData?.paused ? "Dot is paused" : "Pause Dot"}</span>
                     <button
