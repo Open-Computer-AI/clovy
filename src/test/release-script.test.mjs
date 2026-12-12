@@ -5,6 +5,7 @@ import {
   installerPaths,
   isNewer,
   releaseVersion,
+  unsafeUpdateEntries,
   originIsRepo,
   preflight,
   setVersion,
@@ -213,5 +214,25 @@ describe("choosing the version", () => {
 
   it("finishes the current version's upload when none is given with --upload-only", () => {
     expect(releaseVersion(undefined, "0.2.1", true)).toBe("0.2.1");
+  });
+});
+
+describe("the Mac update archive", () => {
+  it("accepts an archive of Clovy.app alone", () => {
+    expect(unsafeUpdateEntries(["Clovy.app/", "Clovy.app/Contents/Info.plist"])).toEqual([]);
+  });
+
+  it("rejects macOS metadata files, which the updater cannot unpack", () => {
+    expect(
+      unsafeUpdateEntries(["Clovy.app/", "._Clovy.app", "Clovy.app/Contents/._Info.plist"]),
+    ).toEqual(["._Clovy.app", "Clovy.app/Contents/._Info.plist"]);
+  });
+
+  it("rejects anything outside Clovy.app", () => {
+    expect(unsafeUpdateEntries(["Clovy.app/", "notes.txt"])).toEqual(["notes.txt"]);
+  });
+
+  it("rejects an empty archive", () => {
+    expect(unsafeUpdateEntries([])).toEqual(["(no Clovy.app)"]);
   });
 });

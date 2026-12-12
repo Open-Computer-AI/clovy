@@ -385,6 +385,9 @@ async fn prepare_update(app: AppHandle) -> Result<Option<String>, String> {
     }
     let result = download_update(&app).await;
     DOWNLOADING_UPDATE.store(false, Ordering::SeqCst);
+    if let Err(error) = &result {
+        log_update_error("download", error);
+    }
     result
 }
 
@@ -423,6 +426,14 @@ async fn download_update(app: &AppHandle) -> Result<Option<String>, String> {
     Ok(Some(version))
 }
 
+/// Note an update problem in the Clovy log: nothing else shows it, since the
+/// sidebar only offers updates that are ready.
+fn log_update_error(what: &str, error: &str) {
+    if let Some(mut log) = hub_log_file() {
+        let _ = writeln!(log, "Clovy update: {what} failed: {error}");
+    }
+}
+
 /// Install the waiting update, if any. True when one was installed.
 fn install_ready_update() -> Result<bool, String> {
     let Some(ready) = READY_UPDATE.lock().map_err(|e| e.to_string())?.take() else {
@@ -439,8 +450,13 @@ fn install_ready_update() -> Result<bool, String> {
 fn restart_to_update(app: AppHandle) -> Result<(), String> {
     // Agent Hub runs from inside the old app: stop it before replacing the app.
     stop_packaged_hub();
-    if !install_ready_update()? {
-        return Err("No update is ready yet.".into());
+    match install_ready_update() {
+        Ok(true) => {}
+        Ok(false) => return Err("No update is ready yet.".into()),
+        Err(error) => {
+            log_update_error("install", &error);
+            return Err(error);
+        }
     }
     app.restart()
 }
@@ -1009,7 +1025,9 @@ fn main() {
                 stop_packaged_hub();
                 // An update downloaded but not yet installed goes in on quit,
                 // so the next launch is already the new version.
-                let _ = install_ready_update();
+                if let Err(error) = install_ready_update() {
+                    log_update_error("install on quit", &error);
+                }
             }
             #[cfg(target_os = "macos")]
             RunEvent::Reopen {

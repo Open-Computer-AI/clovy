@@ -15,6 +15,7 @@ import {
   installerPaths,
   originIsRepo,
   releaseVersion,
+  unsafeUpdateEntries,
   preflight,
   REPO,
   setVersion,
@@ -60,7 +61,26 @@ function signUpdates() {
   const macDir = dirname(mac);
   if (!existsSync(join(macDir, "Clovy.app")))
     throw new Error(`Clovy.app is missing from ${macDir}.`);
-  step("tar", ["-czf", mac, "-C", macDir, "Clovy.app"]);
+  // No macOS metadata ("._" files): the updater cannot unpack them.
+  const packed = spawnSync(
+    "tar",
+    ["--no-mac-metadata", "--no-xattrs", "-czf", mac, "-C", macDir, "Clovy.app"],
+    { cwd: root, env: { ...process.env, COPYFILE_DISABLE: "1" }, stdio: "inherit" },
+  );
+  if (packed.status !== 0) throw new Error("Could not pack Clovy.app for app updates.");
+  // macOS tar hides "._" entries when listing, so read the archive with Python.
+  const names = execFileSync(
+    "/usr/bin/python3",
+    ["-I", "-c", "import sys,tarfile;print('\\n'.join(tarfile.open(sys.argv[1]).getnames()))", mac],
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+  )
+    .split("\n")
+    .filter(Boolean);
+  const unsafe = unsafeUpdateEntries(names);
+  if (unsafe.length)
+    throw new Error(
+      `The Mac update archive has entries the updater cannot unpack: ${unsafe.slice(0, 3).join(", ")}`,
+    );
   const signed = files.map(({ platform, file }) => {
     const result = spawnSync(
       join(root, "node_modules", ".bin", "tauri"),

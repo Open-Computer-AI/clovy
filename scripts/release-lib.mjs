@@ -10,6 +10,21 @@ export function checkVersion(version) {
 }
 
 /**
+ * Entries of the Mac update archive that the updater would unpack wrongly. It
+ * drops the first path part of every entry, so anything outside Clovy.app, and
+ * the "._" metadata files macOS tar adds, land on the unpack folder itself.
+ */
+export function unsafeUpdateEntries(names) {
+  if (!names.some((name) => name === "Clovy.app" || name === "Clovy.app/"))
+    return ["(no Clovy.app)"];
+  return names.filter((name) => {
+    const inside = name === "Clovy.app" || name.startsWith("Clovy.app/");
+    const base = name.replace(/\/$/, "").split("/").pop();
+    return !inside || base.startsWith("._");
+  });
+}
+
+/**
  * The version to release: the one given, or else the next patch after the
  * current one (--upload-only with none given finishes the current version).
  */
