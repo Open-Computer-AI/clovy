@@ -4,6 +4,7 @@ import {
   checkVersion,
   installerPaths,
   isNewer,
+  releaseVersion,
   originIsRepo,
   preflight,
   setVersion,
@@ -197,5 +198,20 @@ describe("app updates", () => {
       "https://github.com/Open-Computer-AI/clovy/releases/latest/download/latest.json",
     ]);
     expect(conf.plugins.updater.pubkey).toMatch(/^[A-Za-z0-9+/=]{100,}$/);
+  });
+});
+
+describe("choosing the version", () => {
+  it("uses the next patch version when none is given", () => {
+    expect(releaseVersion(undefined, "0.2.1", false)).toBe("0.2.2");
+    expect(releaseVersion(undefined, "1.9.9", false)).toBe("1.9.10");
+  });
+
+  it("uses the given version as is", () => {
+    expect(releaseVersion("0.3.0", "0.2.1", false)).toBe("0.3.0");
+  });
+
+  it("finishes the current version's upload when none is given with --upload-only", () => {
+    expect(releaseVersion(undefined, "0.2.1", true)).toBe("0.2.1");
   });
 });

@@ -24,9 +24,8 @@
     "allow-close-slack-composer",
     "core:window:allow-start-dragging",
     "core:window:allow-internal-toggle-maximize",
-    "allow-check-for-update",
-    "allow-install-update",
-    "core:event:allow-listen",
-    "core:event:allow-unlisten"
+    "allow-prepare-update",
+    "allow-restart-to-update",
+    "core:app:allow-version"
   ]
 }

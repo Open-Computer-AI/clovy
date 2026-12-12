@@ -9,6 +9,17 @@ export function checkVersion(version) {
   }
 }
 
+/**
+ * The version to release: the one given, or else the next patch after the
+ * current one (--upload-only with none given finishes the current version).
+ */
+export function releaseVersion(given, current, uploadOnly) {
+  if (given) return given;
+  if (uploadOnly) return current;
+  const [major, minor, patch] = current.split(".").map(Number);
+  return `${major}.${minor}.${patch + 1}`;
+}
+
 /** True when version a is higher than version b (both X.Y.Z). */
 export function isNewer(a, b) {
   const [x, y] = [a, b].map((v) => v.split(".").map(Number));

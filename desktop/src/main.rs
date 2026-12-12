@@ -1,13 +1,13 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::ipc::{InvokeBody, Request};
 use tauri::webview::NewWindowResponse;
 use tauri::{
-    AppHandle, Emitter, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_updater::UpdaterExt;
 
@@ -360,49 +360,88 @@ fn can_self_update() -> bool {
     true
 }
 
-/// The version of a newer signed Clovy release, if there is one.
+/// A newer release, downloaded and signature-checked, waiting to be installed.
+struct ReadyUpdate {
+    update: tauri_plugin_updater::Update,
+    file: std::path::PathBuf,
+}
+
+static READY_UPDATE: Mutex<Option<ReadyUpdate>> = Mutex::new(None);
+static DOWNLOADING_UPDATE: AtomicBool = AtomicBool::new(false);
+
+/// Look for a newer release and download it in the background. Returns its
+/// version once it is downloaded and ready to install, so Clovy only offers
+/// a restart that is instant.
 #[tauri::command]
-async fn check_for_update(app: AppHandle) -> Result<Option<String>, String> {
+async fn prepare_update(app: AppHandle) -> Result<Option<String>, String> {
     if !can_self_update() {
         return Ok(None);
     }
-    let update = app
-        .updater()
-        .map_err(|error| error.to_string())?
-        .check()
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(update.map(|update| update.version))
+    if let Some(ready) = READY_UPDATE.lock().map_err(|e| e.to_string())?.as_ref() {
+        return Ok(Some(ready.update.version.clone()));
+    }
+    if DOWNLOADING_UPDATE.swap(true, Ordering::SeqCst) {
+        return Ok(None);
+    }
+    let result = download_update(&app).await;
+    DOWNLOADING_UPDATE.store(false, Ordering::SeqCst);
+    result
 }
 
-/// Download the newer release, check its signature, install it, then restart.
-/// Progress goes to the page as `update-progress` events: [downloaded, total].
-#[tauri::command]
-async fn install_update(app: AppHandle) -> Result<(), String> {
-    if !can_self_update() {
-        return Err("This copy of Clovy cannot update itself.".into());
-    }
-    let update = app
+async fn download_update(app: &AppHandle) -> Result<Option<String>, String> {
+    let Some(update) = app
         .updater()
         .map_err(|error| error.to_string())?
         .check()
         .await
         .map_err(|error| error.to_string())?
-        .ok_or("Clovy is already up to date.")?;
-    let progress = app.clone();
-    let mut downloaded: u64 = 0;
-    update
-        .download_and_install(
-            move |chunk, total| {
-                downloaded += chunk as u64;
-                let _ = progress.emit("update-progress", (downloaded, total));
-            },
-            || {},
-        )
+    else {
+        return Ok(None);
+    };
+    // download() checks the release signature before it returns the bytes.
+    let bytes = update
+        .download(|_, _| {}, || {})
         .await
         .map_err(|error| error.to_string())?;
-    // Agent Hub runs from inside the old app: stop it before relaunching.
+    // Kept on disk rather than in memory: Clovy may run for days before a restart.
+    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join("pending-update");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(&file)
+        .and_then(|mut out| out.write_all(&bytes))
+        .map_err(|e| e.to_string())?;
+    let version = update.version.clone();
+    *READY_UPDATE.lock().map_err(|e| e.to_string())? = Some(ReadyUpdate { update, file });
+    Ok(Some(version))
+}
+
+/// Install the waiting update, if any. True when one was installed.
+fn install_ready_update() -> Result<bool, String> {
+    let Some(ready) = READY_UPDATE.lock().map_err(|e| e.to_string())?.take() else {
+        return Ok(false);
+    };
+    let bytes = std::fs::read(&ready.file).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&ready.file);
+    ready.update.install(bytes).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Install the downloaded update and restart into it.
+#[tauri::command]
+fn restart_to_update(app: AppHandle) -> Result<(), String> {
+    // Agent Hub runs from inside the old app: stop it before replacing the app.
     stop_packaged_hub();
+    if !install_ready_update()? {
+        return Err("No update is ready yet.".into());
+    }
     app.restart()
 }
 
@@ -958,15 +997,20 @@ fn main() {
             open_slack_composer,
             close_slack_composer,
             request_microphone_access,
-            check_for_update,
-            install_update
+            prepare_update,
+            restart_to_update
         ])
         .build(tauri::generate_context!())
         .expect("Clovy desktop window should build");
 
     app.run(|handle, event| {
         match event {
-            RunEvent::Exit => stop_packaged_hub(),
+            RunEvent::Exit => {
+                stop_packaged_hub();
+                // An update downloaded but not yet installed goes in on quit,
+                // so the next launch is already the new version.
+                let _ = install_ready_update();
+            }
             #[cfg(target_os = "macos")]
             RunEvent::Reopen {
                 has_visible_windows: false,

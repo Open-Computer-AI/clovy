@@ -7,7 +7,7 @@
  * Stages desktop/, dist/, and a clean agent-hub/ inside .mossline/package/
  * and invokes `tauri build` without mutating tracked files.
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   access,
   chmod,
@@ -17,10 +17,12 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -34,6 +36,97 @@ const targetDir =
     : "/tmp/clovy-package-target");
 const outDir = join(root, ".mossline", "release");
 const tauriBin = join(root, "node_modules", ".bin", "tauri");
+// The "Clovy Release" certificate. Signing every build with it keeps the
+// app's identity the same across updates, so macOS keeps its permissions.
+// Without it (another Mac), builds fall back to an ad-hoc signature.
+const SIGNING_CERT = join(homedir(), ".tauri", "clovy-codesign.p12");
+const SIGNING_NAME = "Clovy Release";
+
+/** The Clovy certificate and its password, or null when this Mac lacks it. */
+async function macSigning() {
+  if (process.platform !== "darwin") return null;
+  try {
+    const p12 = await readFile(SIGNING_CERT);
+    const password = execFileSync(
+      "/usr/bin/security",
+      ["find-generic-password", "-a", "clovy-codesign", "-s", "clovy-codesign-p12", "-w"],
+      { encoding: "utf8" },
+    ).trim();
+    return { p12, password };
+  } catch {
+    console.warn(`No ${SIGNING_NAME} certificate on this Mac: signing ad-hoc instead.`);
+    return null;
+  }
+}
+
+/**
+ * Re-sign the bundled app with the Clovy certificate. Tauri only signs with
+ * Apple-issued identities, so it signs ad-hoc first and this replaces the
+ * outer signature. The certificate lives only in a throwaway keychain.
+ */
+async function signApp(app, signing) {
+  const keychain = join(tmpdir(), `clovy-sign-${process.pid}.keychain-db`);
+  const p12 = join(tmpdir(), `clovy-sign-${process.pid}.p12`);
+  const pass = randomBytes(24).toString("hex");
+  await writeFile(p12, signing.p12, { mode: 0o600 });
+  const quiet = { stdio: "ignore" };
+  try {
+    await run("security", ["create-keychain", "-p", pass, keychain], quiet);
+    await run("security", ["set-keychain-settings", keychain], quiet);
+    await run("security", ["unlock-keychain", "-p", pass, keychain], quiet);
+    await run(
+      "security",
+      ["import", p12, "-k", keychain, "-P", signing.password, "-T", "/usr/bin/codesign"],
+      quiet,
+    );
+    await run(
+      "security",
+      ["set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k", pass, keychain],
+      quiet,
+    );
+    await run("codesign", [
+      "--force",
+      "--options",
+      "runtime",
+      "--entitlements",
+      join(stage, "entitlements.plist"),
+      "--keychain",
+      keychain,
+      "--sign",
+      SIGNING_NAME,
+      app,
+    ]);
+    await run("codesign", ["--verify", "--strict", app]);
+  } finally {
+    await run("security", ["delete-keychain", keychain], quiet).catch(() => {});
+    await rm(p12, { force: true });
+  }
+}
+
+/** A drag-to-Applications disk image of the signed app. */
+async function makeDmg(app, dmg) {
+  const folder = join(tmpdir(), `clovy-dmg-${process.pid}`);
+  await rm(folder, { recursive: true, force: true });
+  await mkdir(folder, { recursive: true });
+  try {
+    await run("ditto", [app, join(folder, "Clovy.app")]);
+    await symlink("/Applications", join(folder, "Applications"));
+    await mkdir(dirname(dmg), { recursive: true });
+    await rm(dmg, { force: true });
+    await run("hdiutil", [
+      "create",
+      "-volname",
+      "Clovy",
+      "-srcfolder",
+      folder,
+      "-format",
+      "UDZO",
+      dmg,
+    ]);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+}
 
 function run(command, args, options = {}) {
   return new Promise((resolveExit, reject) => {
@@ -255,6 +348,10 @@ async function main() {
         ? ["deb", "appimage", "rpm"]
         : "all";
 
+  const signing = await macSigning();
+  const targets = explicitBundles ?? defaultBundles;
+  // With the Clovy certificate, the DMG is made after re-signing the app.
+  const wantDmg = signing !== null && Array.isArray(targets) && targets.includes("dmg");
   const packagedConfig = {
     ...baseConfig,
     build: {
@@ -268,7 +365,7 @@ async function main() {
     },
     bundle: {
       active: true,
-      targets: explicitBundles ?? defaultBundles,
+      targets: wantDmg ? targets.filter((target) => target !== "dmg") : targets,
       icon: [
         "icons/32x32.png",
         "icons/128x128.png",
@@ -318,6 +415,16 @@ async function main() {
   });
 
   const bundleDir = resolve(targetDir, "release", "bundle");
+  if (signing) {
+    const app = join(bundleDir, "macos", "Clovy.app");
+    console.log(`Signing Clovy.app with the ${SIGNING_NAME} certificate...`);
+    await signApp(app, signing);
+    if (wantDmg) {
+      const arch = process.arch === "arm64" ? "aarch64" : process.arch;
+      await rm(join(bundleDir, "dmg"), { recursive: true, force: true });
+      await makeDmg(app, join(bundleDir, "dmg", `Clovy_${baseConfig.version}_${arch}.dmg`));
+    }
+  }
   await mkdir(outDir, { recursive: true });
   for (const sub of await readdir(bundleDir)) {
     await rm(join(outDir, sub), { recursive: true, force: true });

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pnpm release X.Y.Z [--upload-only]
+// pnpm release [X.Y.Z] [--upload-only]   (no version: the next patch, e.g. 0.2.1 -> 0.2.2)
 // Builds the macOS and Linux installers on this Mac, then tags the commit and
 // publishes them as a GitHub Release on Open-Computer-AI/clovy.
 // It also signs the app update files (Clovy.app as .tar.gz, the AppImages)
@@ -14,6 +14,7 @@ import {
   checkVersion,
   installerPaths,
   originIsRepo,
+  releaseVersion,
   preflight,
   REPO,
   setVersion,
@@ -24,7 +25,11 @@ import {
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
 const uploadOnly = args.includes("--upload-only");
-const version = args.find((arg) => !arg.startsWith("--"));
+const version = releaseVersion(
+  args.find((arg) => !arg.startsWith("--")),
+  JSON.parse(readFileSync(join(root, "desktop", "tauri.conf.json"), "utf8")).version,
+  uploadOnly,
+);
 
 const UNDO = "The version commit is local only. Undo it with: git reset --hard HEAD~1";
 
