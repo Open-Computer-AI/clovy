@@ -164,3 +164,40 @@ class WorkerExitTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class GrokRouteInputTests(unittest.TestCase):
+    """A bad 'agent' value gets a 400 answer instead of a dropped connection."""
+
+    def post(self, path, body):
+        from unittest.mock import MagicMock, patch
+        from inbox_server import Handler, Inbox
+        inbox = Inbox('http://127.0.0.1:4391', None, None)
+        inbox.nuncio = MagicMock()
+        handler = Handler.__new__(Handler)
+        handler.server = type('Server', (), {'inbox': inbox})()
+        handler.command = 'POST'
+        handler.path = path
+        handler.headers = {'Host': '127.0.0.1:4391', 'Origin': 'http://127.0.0.1:4391',
+                           'Cookie': f'inbox_session={inbox.session}'}
+        with patch.object(handler, 'json') as reply, patch.object(handler, 'read_body', return_value=body):
+            handler.route()
+        return reply, inbox.nuncio
+
+    def test_non_string_or_unknown_agents_are_refused(self):
+        cases = [
+            ('/api/grok/routines/toggle', {'automationId': 'a1', 'enabled': True}),
+            ('/api/grok/routines/delete', {'automationId': 'a1'}),
+            ('/api/grok/files/delete', {'section': 'team', 'name': 'notes.md'}),
+            ('/api/grok/interrupt', {}),
+            ('/api/grok/voice/set', {'voice': 'ara'}),
+        ]
+        for path, body in cases:
+            for agent in (5, ['grok'], None, 'not-a-bot'):
+                reply, nuncio = self.post(path, {**body, 'agent': agent})
+                self.assertEqual(reply.call_args.args[1], 400, (path, agent))
+                self.assertEqual(nuncio.method_calls, [], (path, agent))
+
+    def test_a_known_agent_still_works(self):
+        reply, nuncio = self.post('/api/grok/files/delete', {'agent': 'grok', 'section': 'team', 'name': 'a.md'})
+        nuncio.delete_file.assert_called_once_with('grok', 'team', 'a.md', '')

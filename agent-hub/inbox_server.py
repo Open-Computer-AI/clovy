@@ -67,6 +67,11 @@ GROK_SIGN_IN_ROUTES = {('POST', '/api/grok/signin/start'): 'start',
                        ('GET', '/api/grok/signin/account'): 'account',
                        ('POST', '/api/grok/signin/check'): 'check'}
 GROK_ROUTE = re.compile(r'grok-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}')
+
+
+def is_grok_agent(value):
+    """True for 'grok' or a secondary Grok bot route; False for anything else, of any type."""
+    return isinstance(value, str) and (value == 'grok' or bool(GROK_ROUTE.fullmatch(value)))
 GROK_VIEWER_ROUTE = re.compile(r'/grok-viewer/([A-Za-z0-9_-]{32})/(index\.html|(?:core|vendor)/(?:[\w-]+/)*[\w.-]+\.(?:js|wasm))')
 NUNCIO_HEADER = re.compile(
     r'^\[(?:Project: [^\]\r\n]+? · )?Runtime: [^·\]\r\n]+'
@@ -1168,7 +1173,7 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.read_body()
                 agent = body.get('agent', 'grok')
                 auto_id = body.get('automationId', '')
-                if not isinstance(auto_id, str) or not auto_id or (agent != 'grok' and not GROK_ROUTE.fullmatch(agent)):
+                if not isinstance(auto_id, str) or not auto_id or not is_grok_agent(agent):
                     raise InboxError('Choose a valid routine to toggle.', 400)
                 self.json(nuncio.toggle_routine(agent, auto_id, bool(body.get('enabled'))))
                 return
@@ -1176,7 +1181,7 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.read_body()
                 agent = body.get('agent', 'grok')
                 auto_id = body.get('automationId', '')
-                if not isinstance(auto_id, str) or not auto_id or (agent != 'grok' and not GROK_ROUTE.fullmatch(agent)):
+                if not isinstance(auto_id, str) or not auto_id or not is_grok_agent(agent):
                     raise InboxError('Choose a valid routine to delete.', 400)
                 self.json(nuncio.delete_routine(agent, auto_id))
                 return
@@ -1186,14 +1191,14 @@ class Handler(BaseHTTPRequestHandler):
                 section = body.get('section', 'team')
                 name = body.get('name', '')
                 path = body.get('path', '')
-                if section not in ('team', 'only-you') or not isinstance(name, str) or not name:
+                if section not in ('team', 'only-you') or not isinstance(name, str) or not name or not is_grok_agent(agent):
                     raise InboxError('Choose a valid file to delete.', 400)
                 self.json(nuncio.delete_file(agent, section, name, path if isinstance(path, str) else ''))
                 return
             if nuncio and self.command == 'POST' and url.path == '/api/grok/interrupt':
                 body = self.read_body()
                 agent = body.get('agent', 'grok')
-                if agent != 'grok' and not GROK_ROUTE.fullmatch(agent):
+                if not is_grok_agent(agent):
                     raise InboxError('Unknown Grok bot.', 400)
                 self.json(nuncio.interrupt(agent))
                 return
@@ -1201,7 +1206,7 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.read_body()
                 agent = body.get('agent', 'grok')
                 voice = body.get('voice', '')
-                if not isinstance(voice, str) or not voice or (agent != 'grok' and not GROK_ROUTE.fullmatch(agent)):
+                if not isinstance(voice, str) or not voice or not is_grok_agent(agent):
                     raise InboxError('Choose a valid Grok voice.', 400)
                 self.json(nuncio.set_voice(agent, voice))
                 return
