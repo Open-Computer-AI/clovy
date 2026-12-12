@@ -101,3 +101,45 @@ export function installerPaths(root, version, macArch = "arm64") {
     join(release, "linux-amd64", `Clovy_${version}_amd64.AppImage`),
   ];
 }
+
+/**
+ * The files the app's updater downloads, one per platform it can update on.
+ * macOS updates from a .tar.gz of Clovy.app; Linux only from the AppImage
+ * (a .deb install cannot update itself).
+ */
+export function updateFiles(root, version, macArch = "arm64") {
+  const release = join(root, ".mossline", "release");
+  const macTarget = macArch === "arm64" ? "aarch64" : "x86_64";
+  const dmgArch = macArch === "arm64" ? "aarch64" : macArch;
+  return [
+    {
+      platform: `darwin-${macTarget}`,
+      file: join(release, "macos", `Clovy_${version}_${dmgArch}.app.tar.gz`),
+    },
+    {
+      platform: "linux-aarch64",
+      file: join(release, "linux-arm64", `Clovy_${version}_aarch64.AppImage`),
+    },
+    {
+      platform: "linux-x86_64",
+      file: join(release, "linux-amd64", `Clovy_${version}_amd64.AppImage`),
+    },
+  ];
+}
+
+/** latest.json for the app's updater: where each platform's signed file is. */
+export function updateManifest({ version, date, signed }) {
+  const base = `https://github.com/${REPO}/releases`;
+  const platforms = {};
+  for (const { platform, file, signature } of signed) {
+    if (!signature) throw new Error(`${file} has no update signature.`);
+    const name = file.split(/[\\/]/).pop();
+    platforms[platform] = { signature, url: `${base}/download/v${version}/${name}` };
+  }
+  return {
+    version,
+    notes: `${base}/tag/v${version}`,
+    pub_date: date.toISOString(),
+    platforms,
+  };
+}

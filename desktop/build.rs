@@ -12,6 +12,8 @@ fn main() {
             "open_fo_login",
             "open_slack_composer",
             "close_slack_composer",
+            "check_for_update",
+            "install_update",
         ]),
     ))
     .expect("build Mossline desktop permissions");

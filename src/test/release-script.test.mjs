@@ -7,6 +7,8 @@ import {
   originIsRepo,
   preflight,
   setVersion,
+  updateFiles,
+  updateManifest,
 } from "../../scripts/release-lib.mjs";
 
 const clean = {
@@ -128,5 +130,72 @@ describe("pnpm release", () => {
       "/r/.mossline/release/linux-amd64/Clovy_0.2.0_amd64.deb",
       "/r/.mossline/release/linux-amd64/Clovy_0.2.0_amd64.AppImage",
     ]);
+  });
+});
+
+describe("app updates", () => {
+  it("signs the Mac app archive and both AppImages", () => {
+    expect(updateFiles("/repo", "0.3.0", "arm64")).toEqual([
+      {
+        platform: "darwin-aarch64",
+        file: "/repo/.mossline/release/macos/Clovy_0.3.0_aarch64.app.tar.gz",
+      },
+      {
+        platform: "linux-aarch64",
+        file: "/repo/.mossline/release/linux-arm64/Clovy_0.3.0_aarch64.AppImage",
+      },
+      {
+        platform: "linux-x86_64",
+        file: "/repo/.mossline/release/linux-amd64/Clovy_0.3.0_amd64.AppImage",
+      },
+    ]);
+  });
+
+  it("points latest.json at this release's files with their signatures", () => {
+    const manifest = updateManifest({
+      version: "0.3.0",
+      date: new Date("2026-12-13T10:00:00Z"),
+      signed: [
+        {
+          platform: "darwin-aarch64",
+          file: "/x/Clovy_0.3.0_aarch64.app.tar.gz",
+          signature: "SIG-MAC",
+        },
+        { platform: "linux-x86_64", file: "/x/Clovy_0.3.0_amd64.AppImage", signature: "SIG-LINUX" },
+      ],
+    });
+    expect(manifest).toEqual({
+      version: "0.3.0",
+      notes: "https://github.com/Open-Computer-AI/clovy/releases/tag/v0.3.0",
+      pub_date: "2026-12-13T10:00:00.000Z",
+      platforms: {
+        "darwin-aarch64": {
+          signature: "SIG-MAC",
+          url: "https://github.com/Open-Computer-AI/clovy/releases/download/v0.3.0/Clovy_0.3.0_aarch64.app.tar.gz",
+        },
+        "linux-x86_64": {
+          signature: "SIG-LINUX",
+          url: "https://github.com/Open-Computer-AI/clovy/releases/download/v0.3.0/Clovy_0.3.0_amd64.AppImage",
+        },
+      },
+    });
+  });
+
+  it("refuses an unsigned file", () => {
+    expect(() =>
+      updateManifest({
+        version: "0.3.0",
+        date: new Date(),
+        signed: [{ platform: "linux-x86_64", file: "/x/a.AppImage", signature: "" }],
+      }),
+    ).toThrow(/signature/);
+  });
+
+  it("points the app at the latest release on GitHub, with the release key", () => {
+    const conf = JSON.parse(readFileSync("desktop/tauri.conf.json", "utf8"));
+    expect(conf.plugins.updater.endpoints).toEqual([
+      "https://github.com/Open-Computer-AI/clovy/releases/latest/download/latest.json",
+    ]);
+    expect(conf.plugins.updater.pubkey).toMatch(/^[A-Za-z0-9+/=]{100,}$/);
   });
 });

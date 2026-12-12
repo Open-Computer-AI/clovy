@@ -2,8 +2,12 @@
 // pnpm release X.Y.Z [--upload-only]
 // Builds the macOS and Linux installers on this Mac, then tags the commit and
 // publishes them as a GitHub Release on Open-Computer-AI/clovy.
+// It also signs the app update files (Clovy.app as .tar.gz, the AppImages)
+// with ~/.tauri/clovy-updater.key and uploads latest.json, which installed
+// copies of Clovy read to offer "Update to X.Y.Z".
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -13,6 +17,8 @@ import {
   preflight,
   REPO,
   setVersion,
+  updateFiles,
+  updateManifest,
 } from "./release-lib.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -22,6 +28,9 @@ const version = args.find((arg) => !arg.startsWith("--"));
 
 const UNDO = "The version commit is local only. Undo it with: git reset --hard HEAD~1";
 
+// The updater key lives outside the repo; its password is in this Mac's Keychain.
+const UPDATE_KEY = join(homedir(), ".tauri", "clovy-updater.key");
+
 const git = (...gitArgs) => execFileSync("git", gitArgs, { cwd: root, encoding: "utf8" }).trim();
 
 function step(command, commandArgs) {
@@ -29,6 +38,43 @@ function step(command, commandArgs) {
   const result = spawnSync(command, commandArgs, { cwd: root, stdio: "inherit" });
   if (result.status !== 0)
     throw new Error(`${command} ${commandArgs[0]} failed (exit ${result.status}).`);
+}
+
+/** Pack Clovy.app for the Mac updater, sign every update file, write latest.json. */
+function signUpdates() {
+  if (!existsSync(UPDATE_KEY)) {
+    throw new Error(`The app update key is missing (${UPDATE_KEY}). Releases are signed with it.`);
+  }
+  const password = execFileSync(
+    "/usr/bin/security",
+    ["find-generic-password", "-a", "clovy-updater", "-s", "clovy-updater-key", "-w"],
+    { encoding: "utf8" },
+  ).trim();
+  const files = updateFiles(root, version, process.arch);
+  const mac = files[0].file;
+  const macDir = dirname(mac);
+  if (!existsSync(join(macDir, "Clovy.app")))
+    throw new Error(`Clovy.app is missing from ${macDir}.`);
+  step("tar", ["-czf", mac, "-C", macDir, "Clovy.app"]);
+  const signed = files.map(({ platform, file }) => {
+    const result = spawnSync(
+      join(root, "node_modules", ".bin", "tauri"),
+      ["signer", "sign", "-f", UPDATE_KEY, file],
+      {
+        cwd: root,
+        env: { ...process.env, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: password },
+        stdio: "ignore",
+      },
+    );
+    if (result.status !== 0) throw new Error(`Could not sign ${file} for app updates.`);
+    return { platform, file, signature: readFileSync(`${file}.sig`, "utf8").trim() };
+  });
+  const manifest = join(root, ".mossline", "release", "latest.json");
+  writeFileSync(
+    manifest,
+    `${JSON.stringify(updateManifest({ version, date: new Date(), signed }), null, 2)}\n`,
+  );
+  return [mac, manifest];
 }
 
 function main() {
@@ -98,6 +144,15 @@ function main() {
     process.exit(1);
   }
 
+  let updates;
+  try {
+    updates = signUpdates();
+  } catch (error) {
+    console.error(`✗ ${error.message}`);
+    if (!uploadOnly) console.error(UNDO);
+    process.exit(1);
+  }
+
   if (!uploadOnly) git("tag", tag);
   // main and the tag reach GitHub together or not at all. --upload-only runs
   // this too, so it can finish a release whose push failed.
@@ -113,7 +168,7 @@ function main() {
   const exists =
     spawnSync("gh", ["release", "view", tag, "--repo", REPO], { stdio: "ignore" }).status === 0;
   if (exists) {
-    step("gh", ["release", "upload", tag, "--repo", REPO, "--clobber", ...installers]);
+    step("gh", ["release", "upload", tag, "--repo", REPO, "--clobber", ...installers, ...updates]);
   } else {
     step("gh", [
       "release",
@@ -125,6 +180,7 @@ function main() {
       `Clovy ${version}`,
       "--generate-notes",
       ...installers,
+      ...updates,
     ]);
   }
   console.log(`\n✓ Published https://github.com/${REPO}/releases/tag/${tag}`);

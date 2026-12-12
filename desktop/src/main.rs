@@ -6,8 +6,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::ipc::{InvokeBody, Request};
 use tauri::webview::NewWindowResponse;
 use tauri::{
-    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
 };
+use tauri_plugin_updater::UpdaterExt;
 
 struct HubConfig {
     port: u16,
@@ -343,6 +345,65 @@ fn json_text(response: &str, field: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether this copy of Clovy can replace itself. Dev builds never update, and
+/// on Linux only the AppImage can (a .deb belongs to the package manager).
+fn can_self_update() -> bool {
+    if cfg!(debug_assertions) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("APPIMAGE").is_none() {
+        return false;
+    }
+    true
+}
+
+/// The version of a newer signed Clovy release, if there is one.
+#[tauri::command]
+async fn check_for_update(app: AppHandle) -> Result<Option<String>, String> {
+    if !can_self_update() {
+        return Ok(None);
+    }
+    let update = app
+        .updater()
+        .map_err(|error| error.to_string())?
+        .check()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(update.map(|update| update.version))
+}
+
+/// Download the newer release, check its signature, install it, then restart.
+/// Progress goes to the page as `update-progress` events: [downloaded, total].
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    if !can_self_update() {
+        return Err("This copy of Clovy cannot update itself.".into());
+    }
+    let update = app
+        .updater()
+        .map_err(|error| error.to_string())?
+        .check()
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("Clovy is already up to date.")?;
+    let progress = app.clone();
+    let mut downloaded: u64 = 0;
+    update
+        .download_and_install(
+            move |chunk, total| {
+                downloaded += chunk as u64;
+                let _ = progress.emit("update-progress", (downloaded, total));
+            },
+            || {},
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    // Agent Hub runs from inside the old app: stop it before relaunching.
+    stop_packaged_hub();
+    app.restart()
 }
 
 #[tauri::command]
@@ -859,6 +920,7 @@ fn open_outside(url: Url) -> NewWindowResponse<tauri::Wry> {
 
 fn main() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let packaged_url = start_packaged_hub(app.handle())?;
             // The main window is built here rather than from the config alone,
@@ -895,7 +957,9 @@ fn main() {
             open_fo_login,
             open_slack_composer,
             close_slack_composer,
-            request_microphone_access
+            request_microphone_access,
+            check_for_update,
+            install_update
         ])
         .build(tauri::generate_context!())
         .expect("Clovy desktop window should build");

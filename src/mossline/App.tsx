@@ -150,6 +150,7 @@ import {
 } from "./model";
 import { FoHistory } from "./FoHistory";
 import { ReportBug } from "./ReportBug";
+import { UpdateRow } from "./UpdateRow";
 import { Settings } from "./Settings";
 import { SlackInbox } from "./SlackInbox";
 import { linkify } from "./slackFormat";
@@ -2719,6 +2720,7 @@ export function Mossline() {
           </SidebarContextMenu>
         )}
         <div className="mossline-sidebar-bottom">
+          <UpdateRow />
           <button
             className="mossline-nav"
             type="button"
