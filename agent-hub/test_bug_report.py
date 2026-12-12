@@ -45,6 +45,15 @@ class ScrubTests(unittest.TestCase):
         self.assertIn('https://login.wajo.ai/cb?[removed]', scrub('GET https://login.wajo.ai/cb?code=xyz789 302'))
         self.assertEqual(scrub('KeyError: route'), 'KeyError: route')
 
+    def test_a_secret_pair_after_another_key_is_still_removed(self):
+        for line in ('request: password=hunter2', 'user=bob token=t0k3n', 'a:b:c key=k3y'):
+            self.assertNotIn(line.split('=')[-1], scrub(line), line)
+        self.assertEqual(scrub('status=500 path=/api/x'), 'status=500 path=/api/x')
+
+    def test_a_quote_cut_off_by_the_length_limit_is_still_removed(self):
+        line = 'sent "' + 'private words ' * 100
+        self.assertNotIn('private', scrub(line))
+
     def test_a_huge_log_line_is_scrubbed_quickly(self):
         import time
         started = time.monotonic()

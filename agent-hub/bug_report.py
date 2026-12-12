@@ -31,11 +31,12 @@ _SECRETS = [
     (re.compile(r'\b[A-Fa-f0-9]{32,}\b'), '[removed]'),
     (re.compile(r'[A-Za-z0-9+/_-]{40,}={0,2}'), '[removed]'),
 ]
-_PAIR = re.compile(r'(?<![\w-])([\w-]{1,60})(\s{0,3}[:=]\s{0,3})(\S+)')
+_KEY = re.compile(r'(?<![\w-])([\w-]{1,60})\s{0,3}[:=]\s{0,3}')
+_VALUE = re.compile(r'\S+')
 _SECRET_KEY = re.compile(r'(?i)token|key|secret|code|session|sig|password|passwd|auth|cookie|credential')
 _NOT_SECRET = re.compile(r'(?i)error$|exception$')
 MAX_LINE = 1000
-_QUOTED = re.compile(r'"([^"]*)"|\'([^\']*)\'')
+_QUOTED = re.compile(r'"([^"]*)(?:"|$)|\'([^\']*)(?:\'|$)')
 _ERROR = re.compile(r'Error|Exception|Traceback| 5\d\d\b')
 _KINDS = {'dot': 'Dot', 'grok': 'Grok', 'fo': 'Fo', 'instinct': 'Instinct (iMessage)',
           'boardy': 'Boardy (iMessage)', 'slack': 'Slack'}
@@ -48,15 +49,26 @@ def scrub(line: str) -> str:
         inner = match.group(1) if match.group(1) is not None else match.group(2)
         return match.group(0) if _SOURCE_FILE.match(inner) else '[removed]'
 
-    def pair(match):
-        key, sep, value = match.groups()
-        if (not _SECRET_KEY.search(key) or _NOT_SECRET.search(key)
-                or value.lower() == 'bearer' or value.startswith('[removed]')):
-            return match.group(0)
-        return f'{key}{sep}[removed]'
+    def secret_pairs(text):
+        # Only the key and its separator are consumed when the key is not
+        # secret-looking, so a later pair (request: password=x) is still seen.
+        out, pos = [], 0
+        while (match := _KEY.search(text, pos)):
+            key = match.group(1)
+            value = _VALUE.match(text, match.end())
+            secret = (_SECRET_KEY.search(key) and not _NOT_SECRET.search(key) and value
+                      and value.group(0).lower() != 'bearer' and not value.group(0).startswith('[removed]'))
+            if secret:
+                out.append(text[pos:match.end()] + '[removed]')
+                pos = value.end()
+            else:
+                out.append(text[pos:match.end()])
+                pos = match.end()
+        out.append(text[pos:])
+        return ''.join(out)
 
     line = _QUOTED.sub(quoted, line[:MAX_LINE])
-    line = _PAIR.sub(pair, line)
+    line = secret_pairs(line)
     for pattern, replacement in _SECRETS:
         line = pattern.sub(replacement, line)
     return line
