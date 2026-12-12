@@ -7,7 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::ipc::{InvokeBody, Request};
 use tauri::webview::NewWindowResponse;
 use tauri::{
-    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
 };
 use tauri_plugin_updater::UpdaterExt;
 
@@ -443,6 +444,74 @@ fn install_ready_update() -> Result<bool, String> {
     let _ = std::fs::remove_file(&ready.file);
     ready.update.install(bytes).map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+static QUITTING_TO_INSTALL: AtomicBool = AtomicBool::new(false);
+
+/// Quitting with a downloaded update installs it, which takes a while for an
+/// app this size. Keep the window up saying so, install, then quit for real.
+/// False when there is nothing to install, so the quit goes ahead as usual.
+fn quit_and_install(app: &AppHandle) -> bool {
+    let ready = READY_UPDATE
+        .lock()
+        .map(|slot| slot.is_some())
+        .unwrap_or(false);
+    if !ready || QUITTING_TO_INSTALL.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.show();
+        if let Some(version) = READY_UPDATE
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|ready| ready.update.version.clone()))
+        {
+            let _ = main.emit("update-installing", version);
+        }
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // Give the window a moment to show the message.
+        std::thread::sleep(Duration::from_millis(400));
+        // Agent Hub keeps running meanwhile: the window is served by it, and
+        // stopping it first would reset the window and drop the message.
+        // Moving the new app into place leaves running files alone, and the
+        // exit below stops Agent Hub as usual.
+        if let Err(error) = install_ready_update() {
+            log_update_error("install on quit", &error);
+        }
+        app.exit(0);
+    });
+    true
+}
+
+const QUIT_ITEM: &str = "clovy-quit";
+
+/// The standard menu, except Quit is Clovy's own item. The built-in one tells
+/// macOS to end the app at once, which leaves no time to show that a
+/// downloaded update is being installed.
+#[cfg(target_os = "macos")]
+fn use_own_quit_item(app: &AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind};
+    let menu = Menu::default(app)?;
+    if let Some(MenuItemKind::Submenu(app_menu)) = menu.items()?.into_iter().next() {
+        let items = app_menu.items()?;
+        if let Some(MenuItemKind::Predefined(last)) = items.last() {
+            if last.text()?.starts_with("Quit") {
+                app_menu.remove_at(items.len() - 1)?;
+                let name = format!("Quit {}", app.package_info().name);
+                app_menu.append(&MenuItem::with_id(
+                    app,
+                    QUIT_ITEM,
+                    name,
+                    true,
+                    Some("CmdOrCtrl+Q"),
+                )?)?;
+            }
+        }
+    }
+    app.set_menu(menu)?;
+    Ok(())
 }
 
 /// Install the downloaded update and restart into it.
@@ -976,6 +1045,11 @@ fn open_outside(url: Url) -> NewWindowResponse<tauri::Wry> {
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .on_menu_event(|app, event| {
+            if event.id() == QUIT_ITEM && !quit_and_install(app) {
+                app.exit(0);
+            }
+        })
         .setup(|app| {
             let packaged_url = start_packaged_hub(app.handle())?;
             // The main window is built here rather than from the config alone,
@@ -994,6 +1068,16 @@ fn main() {
             let window = WebviewWindowBuilder::from_config(app.handle(), &config)?
                 .on_new_window(|url, _| open_outside(url))
                 .build()?;
+            let quitting = app.handle().clone();
+            window.on_window_event(move |event| {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    if quit_and_install(&quitting) {
+                        api.prevent_close();
+                    }
+                }
+            });
+            #[cfg(target_os = "macos")]
+            use_own_quit_item(app.handle())?;
             #[cfg(target_os = "macos")]
             enable_media_capture(&window);
             #[cfg(not(target_os = "macos"))]
@@ -1021,6 +1105,11 @@ fn main() {
 
     app.run(|handle, event| {
         match event {
+            RunEvent::ExitRequested { api, .. } => {
+                if quit_and_install(handle) {
+                    api.prevent_exit();
+                }
+            }
             RunEvent::Exit => {
                 stop_packaged_hub();
                 // An update downloaded but not yet installed goes in on quit,

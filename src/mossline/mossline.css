@@ -4411,3 +4411,35 @@ hr.context-menu-separator {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+/* A downloaded update is the one sidebar row that asks for something, so it
+   takes the unread colour: an icon and a dot, never a filled banner. */
+.mossline-update[data-ready="true"] svg {
+  color: var(--warm-strong);
+}
+.mossline-update[data-ready="true"]::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  margin-inline-start: auto;
+  border-radius: var(--r-pill);
+  background: var(--warm-strong);
+}
+.mossline-update {
+  white-space: nowrap;
+}
+/* Shown for a few seconds while Clovy quits: it appears at once, since a
+   window being quit may already be in the background, where macOS pauses
+   animations and a fade-in would never finish. */
+.mossline-update-installing-backdrop {
+  animation: none;
+}
+.mossline-update-installing {
+  animation: none;
+  width: 340px;
+  gap: var(--sp-2);
+}
+.mossline-update-installing p {
+  margin: 0;
+  color: var(--muted-foreground);
+}
