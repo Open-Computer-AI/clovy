@@ -1139,7 +1139,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(self.inbox.transcribe(self.read_body(max_bytes=16 * 1024 * 1024)))
                 return
             if nuncio and self.command == 'GET' and url.path == '/api/grok/inspector':
-                agent = query.get('agent', ['grok'])[0]
+                agent = parse_qs(url.query).get('agent', ['grok'])[0]
                 if agent != 'grok' and not GROK_ROUTE.fullmatch(agent):
                     raise InboxError('Unknown Grok bot.', 400)
                 self.json(nuncio.inspector(agent))

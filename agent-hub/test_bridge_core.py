@@ -99,7 +99,62 @@ def _inprocess_post(inbox, path, body):
     return out.getvalue()
 
 
+def _dropping_server(idle):
+    """A local HTTP/1.1 server that closes keep-alive connections after `idle` seconds."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    seen = []
+
+    class Handler_(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+        timeout = idle
+
+        def do_POST(self):
+            seen.append(self.rfile.read(int(self.headers.get('Content-Length', 0))))
+            self.send_response(200)
+            self.send_header('Content-Length', '2')
+            self.end_headers()
+            self.wfile.write(b'ok')
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler_)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, seen
+
+
 class BridgeCoreTest(unittest.TestCase):
+    def test_http_pool_sends_after_the_server_drops_an_idle_connection(self):
+        server, seen = _dropping_server(0.3)
+        pool = HttpPool()
+        url = f'http://127.0.0.1:{server.server_address[1]}/send'
+        try:
+            self.assertEqual(pool.request(url, method='POST', body=b'one', timeout=5)[0], 200)
+            time.sleep(0.8)
+            self.assertEqual(pool.request(url, method='POST', body=b'two', timeout=5)[0], 200)
+            self.assertEqual(seen, [b'one', b'two'])
+        finally:
+            pool.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_http_pool_opens_a_fresh_connection_for_a_send_after_a_long_idle(self):
+        server, seen = _dropping_server(30)
+        pool = HttpPool()
+        pool.send_idle_max = 0.2
+        url = f'http://127.0.0.1:{server.server_address[1]}/send'
+        try:
+            pool.request(url, method='POST', body=b'one', timeout=5)
+            time.sleep(0.4)
+            pool.request(url, method='POST', body=b'two', timeout=5)
+            self.assertEqual(pool.stats()['reused'], 0)
+            pool.request(url, method='POST', body=b'three', timeout=5)
+            self.assertEqual(pool.stats()['reused'], 1)
+            self.assertEqual(seen, [b'one', b'two', b'three'])
+        finally:
+            pool.close()
+            server.shutdown()
+            server.server_close()
     def test_http_pool_reuses_keepalive_and_enforces_caps(self):
         pool = HttpPool()
         fake = _FakeConn([
@@ -111,7 +166,7 @@ class BridgeCoreTest(unittest.TestCase):
         created = []
         orig_acquire = pool._acquire
 
-        def patched_acquire(scheme, host, port, timeout):
+        def patched_acquire(scheme, host, port, timeout, **_):
             # Reuse pooled socket if present, otherwise return our fake once.
             with pool._lock:
                 bucket = pool._pools.get((scheme, host, port))

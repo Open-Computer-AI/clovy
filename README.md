@@ -53,13 +53,15 @@ Because local release builds are ad-hoc signed, right-click **Clovy.app → Open
 
 ### Prerequisites
 - **Node.js** 22+ and **pnpm** (`corepack enable`)
-- **Python** 3.10+
+- **Python** 3.9+ (Agent Hub also runs on the system `python3` that ships with macOS)
 - **Rust** toolchain (`rustup`) — for native Tauri builds
 - **Linux build libs** (if building natively on Linux): `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev libsoup-3.0-dev patchelf`
 
 ### Start in development mode
 
 ```bash
+git clone https://github.com/Open-Computer-AI/clovy
+cd clovy
 pnpm install
 
 # Launch the native Tauri desktop app (starts Agent Hub + Vite + Tauri shell)

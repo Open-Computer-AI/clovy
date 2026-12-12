@@ -120,6 +120,21 @@ class InboxTests(unittest.TestCase):
             response.assert_called_once_with({'error': 'This connection does not support sending attachments.'}, 415)
             read.assert_not_called()
 
+    def test_grok_inspector_route_reads_the_bot_from_the_query(self):
+        nuncio = MagicMock()
+        nuncio.inspector.return_value = {'routines': []}
+        inbox = Inbox('http://127.0.0.1:4391', None, None, nuncio=nuncio)
+        route = 'grok-22222222-2222-2222-2222-222222222222'
+        handler = Handler.__new__(Handler)
+        handler.server = type('Server', (), {'inbox': inbox})()
+        handler.command = 'GET'
+        handler.path = f'/api/grok/inspector?agent={route}'
+        handler.headers = {'Host': '127.0.0.1:4391', 'Cookie': f'inbox_session={inbox.session}'}
+        with patch.object(handler, 'json') as reply:
+            handler.route()
+        nuncio.inspector.assert_called_once_with(route)
+        self.assertEqual(reply.call_args.args, ({'routines': []},))
+
     def test_grok_attachment_uses_the_exact_bot_and_retains_the_file_name_in_history(self):
         with tempfile.TemporaryDirectory() as scratch:
             first = '11111111-1111-1111-1111-111111111111'

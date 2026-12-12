@@ -14,12 +14,15 @@ iMessage/Beeper into one stdlib-only core:
 - Shared atomic private file I/O, bounded reads, NoRedirect, and process reaping.
 """
 
+from __future__ import annotations
+
 from collections import deque
 from dataclasses import dataclass, field
 import http.client
 import json
 import os
 from pathlib import Path
+import select
 import ssl
 import subprocess
 import tempfile
@@ -112,6 +115,10 @@ class HttpPool:
     def __init__(self, max_per_origin: int = 6, idle_ttl: float = 45.0):
         self._max_per_origin = max_per_origin
         self._idle_ttl = idle_ttl
+        # A send is never retried (it could be delivered twice), so it only
+        # goes out on a connection that was busy moments ago. Many servers
+        # close idle keep-alive sockets within a few seconds.
+        self.send_idle_max = 2.0
         self._lock = threading.Lock()
         self._pools: dict[tuple[str, str, int], deque[tuple[http.client.HTTPConnection, float]]] = {}
         self._ssl_context = ssl.create_default_context()
@@ -121,14 +128,15 @@ class HttpPool:
         self._errors = 0
         self._total_ms = 0.0
 
-    def _acquire(self, scheme: str, host: str, port: int, timeout: float):
+    def _acquire(self, scheme: str, host: str, port: int, timeout: float, *, idempotent: bool = True):
         key = (scheme, host, port)
         now = time.monotonic()
+        max_idle = self._idle_ttl if idempotent else min(self._idle_ttl, self.send_idle_max)
         with self._lock:
             bucket = self._pools.get(key)
             while bucket:
                 conn, stored_at = bucket.pop()
-                if now - stored_at <= self._idle_ttl and conn.sock is not None:
+                if now - stored_at <= max_idle and conn.sock is not None and self._still_open(conn):
                     conn.timeout = timeout
                     try:
                         conn.sock.settimeout(timeout)
@@ -154,6 +162,15 @@ class HttpPool:
                 self._close_conn(conn)
                 return
             bucket.append((conn, time.monotonic()))
+
+    @staticmethod
+    def _still_open(conn) -> bool:
+        """An idle keep-alive socket that reads as ready was closed by the server."""
+        try:
+            readable, _, _ = select.select([conn.sock], [], [], 0)
+        except (OSError, ValueError, TypeError):
+            return False
+        return not readable
 
     @staticmethod
     def _close_conn(conn):
@@ -188,7 +205,7 @@ class HttpPool:
         started = time.monotonic()
 
         for attempt in range(2):
-            conn, was_reused = self._acquire(scheme, host, port, timeout)
+            conn, was_reused = self._acquire(scheme, host, port, timeout, idempotent=idempotent)
             try:
                 conn.request(method.upper(), target, body=body, headers=req_headers)
                 response = conn.getresponse()

@@ -228,11 +228,12 @@ function renderMarkdownBlocks(
 
     if (trimmed.startsWith("```")) {
       flushParagraph();
-      const language = trimmed
-        .slice(3)
-        .trim()
-        .split(/\s+/)[0]
-        ?.replace(/[^a-zA-Z0-9_+#.-]/g, "") ?? "";
+      const language =
+        trimmed
+          .slice(3)
+          .trim()
+          .split(/\s+/)[0]
+          ?.replace(/[^a-zA-Z0-9_+#.-]/g, "") ?? "";
       const code: string[] = [];
       index += 1;
       while (index < lines.length && !lines[index].trim().startsWith("```")) {

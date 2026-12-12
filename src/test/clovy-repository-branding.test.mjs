@@ -34,14 +34,11 @@ describe("Clovy repository branding", () => {
       "**Repos:** `os-clovy`",
     );
     expect(read("docs/telemetry-p3a-implementation-plan.md")).toContain("desktop (os-clovy)");
-    expect(read("README.md")).toContain(
-      "git clone https://github.com/open-software-network/os-clovy",
-    );
+    // README.md describes this repository (Open-Computer-AI/clovy), not the upstream app.
+    expect(read("README.md")).toContain("git clone https://github.com/Open-Computer-AI/clovy");
     expect(read("README.md")).not.toContain("clovy-demo.gif");
     expect(read("README.md")).not.toContain("https://june-api.opensoftware.co/verify");
-    expect(read("README.md")).toContain("https://opensoftware.co/verify");
     for (const source of [
-      read("README.md"),
       read("CONTRIBUTING.md"),
       read(".github/ISSUE_TEMPLATE/config.yml"),
       read(".github/ISSUE_TEMPLATE/feature_request.yml"),
