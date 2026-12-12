@@ -31,6 +31,20 @@ class ScrubTests(unittest.TestCase):
         self.assertTrue(scrub(secrets[1]).endswith('rejected'))
         self.assertEqual(scrub('GET /api/status 500'), 'GET /api/status 500')
 
+    def test_removes_any_secret_looking_key_and_url_queries_and_logins(self):
+        for line, leaked in [
+            ('refresh access_token=Ab12cd failed', 'Ab12cd'),
+            ('x-api-key: k_live_77 rejected', 'k_live_77'),
+            ('session_id=s3ss1on ok', 's3ss1on'),
+            ('client_secret=shh ok', 'shh'),
+            ('auth=abc123 ok', 'abc123'),
+            ('GET https://login.wajo.ai/cb?code=xyz789&state=st8 302', 'xyz789'),
+            ('GET https://user:pa55@host.example/path 500', 'pa55'),
+        ]:
+            self.assertNotIn(leaked, scrub(line), line)
+        self.assertIn('https://login.wajo.ai/cb?[removed]', scrub('GET https://login.wajo.ai/cb?code=xyz789 302'))
+        self.assertEqual(scrub('KeyError: route'), 'KeyError: route')
+
 
 class SummaryTests(unittest.TestCase):
     def test_counts_dot_and_grok_and_lists_the_rest_without_names(self):

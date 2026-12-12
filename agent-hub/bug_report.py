@@ -22,7 +22,10 @@ LOG_TAIL_BYTES = 256 * 1024
 _SOURCE_FILE = re.compile(r'^[\w./~ -]+\.(py|mjs|js|ts|tsx|rs)$')
 _SECRETS = [
     (re.compile(r'(?i)\b(bearer)\s+\S+'), r'\1 [removed]'),
-    (re.compile(r'(?i)\b(token|cookie|authorization|password)(\s*[:=]\s*)(?!bearer\b)(?!\[removed\])\S+'),
+    (re.compile(r'(https?://)[^/\s@]+@'), r'\1[removed]@'),
+    (re.compile(r'(https?://[^\s?#]+)\?\S+'), r'\1?[removed]'),
+    (re.compile(r'(?i)([\w-]*(?:token|key|secret|code|session|sig|password|passwd|auth|cookie|credential)[\w-]*)'
+                r'(?<!error)(?<!exception)(\s*[:=]\s*)(?!bearer\b)(?!\[removed\])\S+'),
      r'\1\2[removed]'),
     (re.compile(r'\bsk-[A-Za-z0-9_-]{16,}'), '[removed]'),
     (re.compile(r'\bxox[a-z]-[A-Za-z0-9-]+'), '[removed]'),
