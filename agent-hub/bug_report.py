@@ -22,8 +22,12 @@ LOG_TAIL_BYTES = 256 * 1024
 _SOURCE_FILE = re.compile(r'^[\w./~ -]+\.(py|mjs|js|ts|tsx|rs)$')
 _SECRETS = [
     (re.compile(r'(?i)\b(bearer)\s+\S+'), r'\1 [removed]'),
-    (re.compile(r'(?i)\b(basic|digest|negotiate|token|password|passwd|secret|api[-_]?key)\s+(?=[^\s\d_]{0,200}[\d_])\S+'),
+    # The word after these is always the secret.
+    (re.compile(r'(?i)\b(basic|digest|negotiate|password|passwd|secret|api[-_]?key)\s+(?!\[removed\])\S+'),
      r'\1 [removed]'),
+    # "token" is also an ordinary word (Token refresh failed): only a value
+    # with a digit or underscore is taken as the secret.
+    (re.compile(r'(?i)\b(token)\s+(?=[^\s\d_]{0,200}[\d_])\S+'), r'\1 [removed]'),
     (re.compile(r'\b(?:AKIA|ASIA)[A-Z0-9]{12,}\b'), '[removed]'),
     (re.compile(r'\bgh[pousr]_[A-Za-z0-9]{16,}'), '[removed]'),
     (re.compile(r'\+\d{7,15}\b'), '[removed]'),
