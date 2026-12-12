@@ -112,4 +112,36 @@ describe("Report a bug", () => {
     ).toBe("Keep me");
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it("says why the details could not be shown and lets you try again", async () => {
+    mocks.request.mockRejectedValueOnce(new Error("Agent Hub is not running."));
+    shown();
+    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+    await settle();
+    expect(screen.getByRole("alert").textContent).toBe("Agent Hub is not running.");
+    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+    await settle();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("15:02 GET /api/grok/inspector 500")).toBeTruthy();
+  });
+
+  it("starts fresh each time it opens", async () => {
+    mocks.request.mockRejectedValueOnce(new Error("Could not open the browser."));
+    const { rerender } = render(<ReportBug open onClose={vi.fn()} agents={["Dot", "Grok"]} />);
+    fireEvent.change(screen.getByRole("combobox", { name: "Which agent?" }), {
+      target: { value: "Grok" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "What happened?" }), {
+      target: { value: "Draft" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Open on GitHub" }));
+    });
+    rerender(<ReportBug open={false} onClose={vi.fn()} agents={["Dot"]} />);
+    rerender(<ReportBug open onClose={vi.fn()} agents={["Dot"]} />);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(
+      (screen.getByRole("combobox", { name: "Which agent?" }) as HTMLSelectElement).value,
+    ).toBe("");
+  });
 });

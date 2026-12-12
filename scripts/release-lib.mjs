@@ -9,19 +9,50 @@ export function checkVersion(version) {
   }
 }
 
+/** True when version a is higher than version b (both X.Y.Z). */
+export function isNewer(a, b) {
+  const [x, y] = [a, b].map((v) => v.split(".").map(Number));
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i];
+  return false;
+}
+
+/** True when a git remote URL points at REPO. */
+export function originIsRepo(url) {
+  const path = url
+    .trim()
+    .replace(/^(https:\/\/github\.com\/|git@github\.com:)/, "")
+    .replace(/\.git$/, "");
+  return path.toLowerCase() === REPO.toLowerCase();
+}
+
 /** Everything that stops a release, as messages. Empty means go. */
-export function preflight({ branch, dirty, behind, tagExists, uploadOnly }) {
+export function preflight(facts) {
+  const { branch, dirty, behind, ahead, tagExists, tagAtHead, uploadOnly } = facts;
+  const { originOk, ghReady, version, current } = facts;
+  const tag = `v${version}`;
   const problems = [];
   if (branch !== "main")
     problems.push(`Switch to main first (you are on ${branch || "no branch"}).`);
   if (dirty) problems.push("Commit or stash your changes first, so the release matches a commit.");
   if (behind > 0) problems.push(`Pull first: main is ${behind} commit(s) behind origin/main.`);
-  if (uploadOnly && !tagExists)
-    problems.push("There is no tag v<version> yet; run without --upload-only.");
-  if (!uploadOnly && tagExists) {
-    problems.push(
-      "That tag already exists. Use a new version, or --upload-only to finish its upload.",
-    );
+  if (!originOk) problems.push(`The origin remote must be github.com/${REPO}.`);
+  if (!ghReady) problems.push(`Run gh auth login with an account that can see ${REPO}.`);
+  if (uploadOnly) {
+    if (!tagExists) problems.push(`There is no tag ${tag} yet; run without --upload-only.`);
+    else if (!tagAtHead)
+      problems.push(`Check out ${tag} first: --upload-only publishes the tagged commit.`);
+  } else {
+    if (tagExists) {
+      problems.push(
+        "That tag already exists. Use a new version, or --upload-only to finish its upload.",
+      );
+    } else if (!isNewer(version, current)) {
+      problems.push(`Use a version higher than ${current}.`);
+    }
+    if (ahead > 0)
+      problems.push(
+        `Push first: ${ahead} local commit(s) are not on GitHub and would ship unreviewed.`,
+      );
   }
   return problems;
 }
@@ -58,10 +89,12 @@ export function setVersion({ tauriConf, cargoToml, cargoLock }, version) {
   };
 }
 
-export function installerPaths(root, version) {
+/** The five installers; macArch is the build Mac's chip (process.arch). */
+export function installerPaths(root, version, macArch = "arm64") {
   const release = join(root, ".mossline", "release");
+  const dmgArch = macArch === "arm64" ? "aarch64" : macArch;
   return [
-    join(release, "dmg", `Clovy_${version}_aarch64.dmg`),
+    join(release, "dmg", `Clovy_${version}_${dmgArch}.dmg`),
     join(release, "linux-arm64", `Clovy_${version}_arm64.deb`),
     join(release, "linux-arm64", `Clovy_${version}_aarch64.AppImage`),
     join(release, "linux-amd64", `Clovy_${version}_amd64.deb`),

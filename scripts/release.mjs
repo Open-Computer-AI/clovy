@@ -6,12 +6,21 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkVersion, installerPaths, preflight, REPO, setVersion } from "./release-lib.mjs";
+import {
+  checkVersion,
+  installerPaths,
+  originIsRepo,
+  preflight,
+  REPO,
+  setVersion,
+} from "./release-lib.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
 const uploadOnly = args.includes("--upload-only");
 const version = args.find((arg) => !arg.startsWith("--"));
+
+const UNDO = "The version commit is local only. Undo it with: git reset --hard HEAD~1";
 
 const git = (...gitArgs) => execFileSync("git", gitArgs, { cwd: root, encoding: "utf8" }).trim();
 
@@ -26,15 +35,26 @@ function main() {
   checkVersion(version);
   const tag = `v${version}`;
   git("fetch", "origin", "--tags", "--quiet");
+  const tagged = git("tag", "-l", tag) !== "";
+  const current = JSON.parse(
+    readFileSync(join(root, "desktop", "tauri.conf.json"), "utf8"),
+  ).version;
   const problems = preflight({
     branch: git("branch", "--show-current"),
     dirty: git("status", "--porcelain") !== "",
     behind: Number(git("rev-list", "--count", "HEAD..origin/main")),
-    tagExists: git("tag", "-l", tag) !== "",
+    ahead: Number(git("rev-list", "--count", "origin/main..HEAD")),
+    tagExists: tagged,
+    tagAtHead: tagged && git("rev-list", "-n", "1", tag) === git("rev-parse", "HEAD"),
     uploadOnly,
+    originOk: originIsRepo(git("remote", "get-url", "origin")),
+    ghReady:
+      spawnSync("gh", ["repo", "view", REPO, "--json", "name"], { stdio: "ignore" }).status === 0,
+    version,
+    current,
   });
   if (problems.length) {
-    for (const problem of problems) console.error(`✗ ${problem.replace("v<version>", tag)}`);
+    for (const problem of problems) console.error(`✗ ${problem}`);
     process.exit(1);
   }
 
@@ -65,23 +85,30 @@ function main() {
       step(process.execPath, ["scripts/package-linux-docker.mjs", "amd64"]);
     } catch (error) {
       console.error(`\n✗ ${error.message}`);
-      console.error(
-        "Build failed; the version commit is local only. Undo it with: git reset --hard HEAD~1",
-      );
+      console.error(UNDO);
       process.exit(1);
     }
   }
 
-  const installers = installerPaths(root, version);
+  const installers = installerPaths(root, version, process.arch);
   const missing = installers.filter((file) => !existsSync(file) || statSync(file).size === 0);
   if (missing.length) {
     console.error(`✗ Missing installers:\n  ${missing.join("\n  ")}`);
+    if (!uploadOnly) console.error(UNDO);
     process.exit(1);
   }
 
-  if (!uploadOnly) {
-    git("tag", tag);
-    step("git", ["push", "origin", "main", tag]);
+  if (!uploadOnly) git("tag", tag);
+  // main and the tag reach GitHub together or not at all. --upload-only runs
+  // this too, so it can finish a release whose push failed.
+  try {
+    step("git", ["push", "--atomic", "origin", "main", tag]);
+  } catch (error) {
+    console.error(`\n✗ ${error.message}`);
+    console.error(
+      `Nothing was pushed. Fix the push, then run: pnpm release ${version} --upload-only`,
+    );
+    process.exit(1);
   }
   const exists =
     spawnSync("gh", ["release", "view", tag, "--repo", REPO], { stdio: "ignore" }).status === 0;

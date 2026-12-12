@@ -1,7 +1,27 @@
 import { describe, expect, it } from "vitest";
-import { checkVersion, installerPaths, preflight, setVersion } from "../../scripts/release-lib.mjs";
+import { readFileSync } from "node:fs";
+import {
+  checkVersion,
+  installerPaths,
+  isNewer,
+  originIsRepo,
+  preflight,
+  setVersion,
+} from "../../scripts/release-lib.mjs";
 
-const clean = { branch: "main", dirty: false, behind: 0, tagExists: false, uploadOnly: false };
+const clean = {
+  branch: "main",
+  dirty: false,
+  behind: 0,
+  ahead: 0,
+  tagExists: false,
+  tagAtHead: false,
+  uploadOnly: false,
+  originOk: true,
+  ghReady: true,
+  version: "0.2.0",
+  current: "0.1.0",
+};
 
 describe("pnpm release", () => {
   it("accepts only X.Y.Z versions", () => {
@@ -19,8 +39,53 @@ describe("pnpm release", () => {
     expect(preflight({ ...clean, branch: "dev", dirty: true })).toHaveLength(2);
   });
 
+  it("refuses a version that is not higher, unpushed commits, another origin or no gh", () => {
+    expect(preflight({ ...clean, version: "0.1.0" })).toEqual([
+      expect.stringMatching(/higher than 0\.1\.0/),
+    ]);
+    expect(preflight({ ...clean, version: "0.0.9" })).toHaveLength(1);
+    expect(preflight({ ...clean, ahead: 1 })).toEqual([expect.stringMatching(/not on GitHub/)]);
+    expect(preflight({ ...clean, originOk: false })).toEqual([
+      expect.stringMatching(/Open-Computer-AI\/clovy/),
+    ]);
+    expect(preflight({ ...clean, ghReady: false })).toEqual([
+      expect.stringMatching(/gh auth login/),
+    ]);
+  });
+
+  it("compares versions by number", () => {
+    expect(isNewer("0.10.0", "0.9.9")).toBe(true);
+    expect(isNewer("1.0.0", "1.0.0")).toBe(false);
+    expect(isNewer("0.1.9", "0.2.0")).toBe(false);
+  });
+
+  it("knows the Clovy origin in its usual spellings", () => {
+    for (const url of [
+      "https://github.com/Open-Computer-AI/clovy.git",
+      "https://github.com/Open-Computer-AI/clovy",
+      "git@github.com:Open-Computer-AI/clovy.git",
+    ]) {
+      expect(originIsRepo(url)).toBe(true);
+    }
+    expect(originIsRepo("https://github.com/open-software-network/os-clovy.git")).toBe(false);
+  });
+
+  it("lets --upload-only resume only from the tagged commit", () => {
+    const resume = {
+      ...clean,
+      uploadOnly: true,
+      tagExists: true,
+      tagAtHead: true,
+      version: "0.1.0",
+    };
+    expect(preflight({ ...resume, ahead: 1 })).toEqual([]);
+    expect(preflight({ ...resume, tagAtHead: false })).toEqual([
+      expect.stringMatching(/check out v0\.1\.0/i),
+    ]);
+  });
+
   it("lets --upload-only finish a release whose tag already exists", () => {
-    expect(preflight({ ...clean, tagExists: true, uploadOnly: true })).toEqual([]);
+    expect(preflight({ ...clean, tagExists: true, tagAtHead: true, uploadOnly: true })).toEqual([]);
     expect(preflight({ ...clean, uploadOnly: true })).toEqual([expect.stringMatching(/no tag v/i)]);
   });
 
@@ -41,6 +106,18 @@ describe("pnpm release", () => {
       ),
     );
     expect(setVersion({ tauriConf, cargoToml }, "0.2.0").cargoLock).toBeUndefined();
+  });
+
+  it("names the Mac installer after the Mac's chip", () => {
+    expect(installerPaths("/r", "0.2.0", "x64")[0]).toBe(
+      "/r/.mossline/release/dmg/Clovy_0.2.0_x64.dmg",
+    );
+  });
+
+  it("never hard-codes a version in the packaging scripts", () => {
+    for (const file of ["scripts/package-linux-docker.mjs", "scripts/package-desktop.mjs"]) {
+      expect(readFileSync(file, "utf8")).not.toMatch(/Clovy_\d+\.\d+\.\d+_/);
+    }
   });
 
   it("names the five installers", () => {

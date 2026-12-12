@@ -205,7 +205,7 @@ WORKDIR /work
     "if ! tauri build --config /work/tauri.conf.json --bundles appimage; then",
     "  TOOLS=/tmp/target/release/bundle/appimage/tools",
     '  for f in "$TOOLS"/*.AppImage; do dd if=/dev/zero of="$f" bs=1 count=3 seek=8 conv=notrunc 2>/dev/null || true; done',
-    `  LDAI_OUTPUT="/out/Clovy_0.1.0_${appImageArch}.AppImage" "$TOOLS"/linuxdeploy-[0-9a-f]*-*.AppImage --appimage-extract-and-run --verbosity 1 --appdir /tmp/target/release/bundle/appimage/Clovy.AppDir --plugin gtk --output appimage`,
+    `  LDAI_OUTPUT="/out/Clovy_${baseConfig.version}_${appImageArch}.AppImage" "$TOOLS"/linuxdeploy-[0-9a-f]*-*.AppImage --appimage-extract-and-run --verbosity 1 --appdir /tmp/target/release/bundle/appimage/Clovy.AppDir --plugin gtk --output appimage`,
     "else",
     "  cp -a /tmp/target/release/bundle/appimage/*.AppImage /out/",
     "fi",

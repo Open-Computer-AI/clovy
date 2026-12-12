@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import desktopConfig from "../../desktop/tauri.conf.json";
 import { APP_COMMIT_HASH } from "../app/build-info";
 import { Dialog, DialogField } from "../components/ui/Dialog";
@@ -40,16 +40,28 @@ export function ReportBug({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
 
+  // Each opening starts fresh; only an unsent description is kept.
+  useEffect(() => {
+    if (!open) return;
+    setAgent("");
+    setDetails(true);
+    setPreview(null);
+    setShowing(false);
+    setError("");
+  }, [open]);
+
   async function show() {
     if (showing) {
       setShowing(false);
       return;
     }
     setShowing(true);
+    setError("");
     try {
       const query = new URLSearchParams({ version: CLOVY_VERSION, commit: APP_COMMIT_HASH });
       setPreview(await inboxRequest<Preview>(`/api/report-bug/details?${query}`));
     } catch (reason) {
+      setShowing(false);
       setError(reason instanceof Error ? reason.message : "Could not read the app details.");
     }
   }
