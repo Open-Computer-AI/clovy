@@ -4381,3 +4381,33 @@ hr.context-menu-separator {
   font-size: 12.5px;
   color: var(--foreground);
 }
+
+/* Report a bug: what "Include app details" will add, shown on request. */
+.mossline-report-show {
+  align-self: flex-start;
+}
+
+.mossline-report-preview {
+  display: grid;
+  gap: var(--sp-1);
+  padding: var(--sp-2);
+  border-radius: var(--r-sm);
+  background: var(--surface-subtle);
+  color: var(--muted-foreground);
+  font-size: var(--fs-sm);
+}
+
+.mossline-report-preview p {
+  margin: 0;
+}
+
+.mossline-report-preview pre {
+  display: grid;
+  max-height: 160px;
+  margin: 0;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

@@ -15,6 +15,7 @@ import { IconPencil } from "central-icons/IconPencil";
 import { IconPlusSmall } from "central-icons/IconPlusSmall";
 import { IconPin } from "central-icons/IconPin";
 import { IconDotGrid1x3Horizontal } from "central-icons/IconDotGrid1x3Horizontal";
+import { IconBug } from "central-icons/IconBug";
 import { IconSettingsGear4 } from "central-icons/IconSettingsGear4";
 import { IconStudioDisplay } from "central-icons/IconStudioDisplay";
 import { IconTrashCan } from "central-icons/IconTrashCan";
@@ -148,6 +149,7 @@ import {
   usingFoAccount,
 } from "./model";
 import { FoHistory } from "./FoHistory";
+import { ReportBug } from "./ReportBug";
 import { Settings } from "./Settings";
 import { SlackInbox } from "./SlackInbox";
 import { linkify } from "./slackFormat";
@@ -1513,6 +1515,23 @@ export function Mossline() {
     setNarrowChat(true);
   }
 
+  const [reporting, setReporting] = useState(false);
+  // Agent kinds the reporter can pick in "Report a bug", connected ones only.
+  const reportAgents = useMemo(() => {
+    const kinds: [string, string][] = [
+      ["dot", "Dot"],
+      ["grok", "Grok"],
+      ["fo", "Fo"],
+      ["instinct", "Instinct"],
+      ["boardy", "Boardy"],
+      ["slack", "Slack"],
+    ];
+    const ready = Object.entries(inbox.connections)
+      .filter(([, state]) => state?.ready)
+      .map(([id]) => id.split("-")[0]);
+    return kinds.filter(([kind]) => ready.includes(kind)).map(([, label]) => label);
+  }, [inbox.connections]);
+
   function settings() {
     setAgentPanel(null);
     setProvider(null);
@@ -2709,9 +2728,14 @@ export function Mossline() {
             <IconSettingsGear4 size={16} />
             Settings
           </button>
+          <button className="mossline-nav" type="button" onClick={() => setReporting(true)}>
+            <IconBug size={16} />
+            Report a bug
+          </button>
           {inbox.mode === "sample" && <p>Sample inbox</p>}
         </div>
       </aside>
+      <ReportBug open={reporting} onClose={() => setReporting(false)} agents={reportAgents} />
       {/* biome-ignore lint/a11y/useSemanticElements: This focusable splitter adjusts sidebar width. */}
       <div
         className="sidebar-resize-handle"
@@ -2828,6 +2852,7 @@ export function Mossline() {
               <Settings
                 groups={groups}
                 setGroups={updateGroups}
+                reportBug={() => setReporting(true)}
                 appearance={appearance}
                 setAppearance={(value) => {
                   setAppearance(value);

@@ -51,6 +51,8 @@ type Props = {
   replayOnboarding?: () => void;
   groups: AgentGroup[];
   setGroups: (next: AgentGroup[]) => void;
+  /** Opens "Report a bug". */
+  reportBug?: () => void;
 };
 
 const preferences = [
@@ -471,6 +473,26 @@ export function Settings(props: Props) {
             </div>
           </div>
           <GroupSettings groups={props.groups} setGroups={props.setGroups} />
+          {props.reportBug && (
+            <>
+              <h2 className="settings-group-heading">Help</h2>
+              <div className="settings-card settings-rows">
+                <div className="settings-row">
+                  <div className="settings-row-info">
+                    <h3 className="settings-row-title">Report a bug</h3>
+                    <p className="settings-row-description">
+                      Opens a pre-filled GitHub issue for the Clovy team.
+                    </p>
+                  </div>
+                  <div className="settings-row-control">
+                    <button type="button" className="primary-action" onClick={props.reportBug}>
+                      Report a bug
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
         </section>
       )}
     </div>

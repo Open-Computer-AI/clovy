@@ -2,6 +2,7 @@
   "extends": "./tsconfig.json",
   "include": [
     "src/main.tsx",
+    "src/vite-env.d.ts",
     "src/mossline/**/*.ts",
     "src/mossline/**/*.tsx",
     "src/test/mossline.test.ts"

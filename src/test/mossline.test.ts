@@ -1683,3 +1683,22 @@ describe("Clovy stability and UX upgrades", () => {
     expect(screen.getByText("2026-12-10.md")).toBeVisible();
   });
 });
+
+describe("Report a bug", () => {
+  it("opens from the sidebar and from Settings", async () => {
+    render(createElement(Mossline));
+    const sidebar = screen
+      .getByRole("navigation", { name: "Inbox" })
+      .closest("aside") as HTMLElement;
+    fireEvent.click(within(sidebar).getByRole("button", { name: "Report a bug" }));
+    expect(await screen.findByRole("dialog", { name: "Report a bug" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
+    const help = screen.getByRole("heading", { name: "Help" }).nextElementSibling as HTMLElement;
+    fireEvent.click(within(help).getByRole("button", { name: "Report a bug" }));
+    expect(await screen.findByRole("dialog", { name: "Report a bug" })).toBeVisible();
+  });
+});
