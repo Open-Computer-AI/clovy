@@ -12,6 +12,7 @@ use tauri::{
 };
 use tauri_plugin_updater::UpdaterExt;
 
+mod alerts;
 mod tray;
 
 struct HubConfig {
@@ -1105,7 +1106,9 @@ fn main() {
             close_slack_composer,
             request_microphone_access,
             prepare_update,
-            restart_to_update
+            restart_to_update,
+            alerts::set_unread_count,
+            alerts::notify_reply
         ])
         .build(tauri::generate_context!())
         .expect("Clovy desktop window should build");

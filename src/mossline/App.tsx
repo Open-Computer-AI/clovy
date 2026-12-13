@@ -134,6 +134,7 @@ import {
   isDot,
   isFoChat,
   isGrok,
+  isReply,
   localValue,
   matchesAgent,
   type Pending,
@@ -150,6 +151,13 @@ import {
   usingFoAccount,
 } from "./model";
 import { FoHistory } from "./FoHistory";
+import {
+  freshReplies,
+  notifyReply,
+  onOpenAgent,
+  replyPreview,
+  showUnreadTotal,
+} from "./replyAlerts";
 import { ReportBug } from "./ReportBug";
 import { UpdateRow } from "./UpdateRow";
 import { Dialog } from "../components/ui/Dialog";
@@ -2140,6 +2148,30 @@ export function Mossline() {
     const marker = inbox.readMarkers[id];
     return marker?.unread ? Math.max(1, unreadCount(inbox.messages(id), marker.read)) : 0;
   };
+
+  // The menu bar item and the Dock icon show the same total as the sidebar.
+  const unreadTotal = allIds.reduce((sum, id) => sum + unreadCountFor(id), 0) + slack.unreadTotal;
+  useEffect(() => showUnreadTotal(unreadTotal), [unreadTotal]);
+
+  // A Mac notification for each new reply, unless Clovy is the app in front:
+  // then the sidebar count already says it.
+  const alertedMarkers = useRef(inbox.readMarkers);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs once per marker change, reading the names and messages of that moment.
+  useEffect(() => {
+    const before = alertedMarkers.current;
+    alertedMarkers.current = inbox.readMarkers;
+    if (!usingLive || document.hasFocus()) return;
+    for (const id of freshReplies(before, inbox.readMarkers) as AgentId[]) {
+      const replies = inbox.messages(id).filter((entry) => "text" in entry && isReply(entry));
+      const reply = replies.at(-1);
+      const text = reply && "text" in reply ? reply.text : "";
+      notifyReply(id, aliases[id] || identity(id).name, replyPreview(text));
+    }
+  }, [inbox.readMarkers]);
+
+  const openFromNotification = useRef(open);
+  openFromNotification.current = open;
+  useEffect(() => onOpenAgent((id) => openFromNotification.current(id as AgentId)), []);
 
   // Global keyboard shortcuts (Cmd+K, Cmd+F, Cmd+1..9, Alt+Up/Down, Cmd+Shift+U, Cmd+B, Cmd+Shift+B, Cmd+,, Cmd+/).
   useEffect(() => {

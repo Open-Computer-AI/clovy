@@ -12,6 +12,7 @@ const ICON: &[u8] = include_bytes!("../icons/tray-icon-template.rgba");
 const ICON_SIZE: u32 = 44;
 const OPEN_ITEM: &str = "clovy-tray-open";
 pub const QUIT_ITEM: &str = "clovy-tray-quit";
+pub const ID: &str = "clovy";
 
 pub fn install(app: &AppHandle) -> tauri::Result<()> {
     let name = app.package_info().name.clone();
@@ -23,7 +24,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
             &MenuItem::with_id(app, QUIT_ITEM, format!("Quit {name}"), true, None::<&str>)?,
         ],
     )?;
-    let mut tray = TrayIconBuilder::with_id("clovy")
+    let mut tray = TrayIconBuilder::with_id(ID)
         .tooltip(&name)
         .menu(&menu)
         .show_menu_on_left_click(true)
