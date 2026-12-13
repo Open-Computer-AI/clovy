@@ -1,9 +1,7 @@
 import { IconChevronLeftSmall } from "central-icons/IconChevronLeftSmall";
-import { IconSidebarSimpleLeftWide } from "central-icons/IconSidebarSimpleLeftWide";
 import { IconSlack } from "central-icons/IconSlack";
-import { Fragment, type ReactNode, useEffect, useRef, useState } from "react";
+import { Fragment, type ReactNode, useRef, useState } from "react";
 import { useScrollFade } from "../lib/use-scroll-fade";
-import { localValue, saveValue } from "./model";
 import { ScrollLoader } from "./ScrollLoader";
 import { slackDayLabel, slackPlain } from "./slackFormat";
 import { UnreadCount, unreadLabel } from "./UnreadCount";
@@ -116,7 +114,7 @@ function SlackConnect({ slack }: { slack: Inbox }) {
 }
 
 /** Slack's name for the thread, else its first message. */
-function threadTitle(thread: Pick<SlackThread, "text" | "title">) {
+export function slackThreadTitle(thread: Pick<SlackThread, "text" | "title">) {
   return slackPlain(thread.title || thread.text) || "Slack thread";
 }
 
@@ -131,7 +129,7 @@ function ThreadRow({
   unread?: number;
   onSelect: () => void;
 }) {
-  const title = threadTitle(thread);
+  const title = slackThreadTitle(thread);
   return (
     <button
       type="button"
@@ -164,154 +162,130 @@ export function SlackInbox({
   slack,
   back,
   conversation,
+  title,
+  openThread,
+  showList,
 }: {
   slack: Inbox;
   back: () => void;
   conversation: ReactNode;
+  /** The open tab's name for its thread, while the list has not loaded it yet. */
+  title?: string;
+  /** Picking a thread opens it in the current tab. */
+  openThread: (thread: SlackThread) => void;
+  /** Back to the list, as a new tab would show it. */
+  showList: () => void;
 }) {
   const list = useRef<HTMLDivElement>(null);
   const fade = useScrollFade(list);
   const [includeStandalone, setIncludeStandalone] = useState(false);
-  // The list can fold away so a long thread gets the room; it comes back with
-  // no thread open, since then there is nothing else to show.
-  const [listShown, setListShown] = useState(() => localValue("slackThreadsShown", true));
-  const showList = (shown: boolean) => {
-    setListShown(shown);
-    saveValue("slackThreadsShown", shown);
-  };
-  const listOpen = listShown || !slack.thread;
-  // Folded, the list stays laid out so it can slide; inert keeps it out of
-  // reach of the keyboard and screen readers until it comes back.
-  const nav = useRef<HTMLElement>(null);
-  useEffect(() => {
-    nav.current?.toggleAttribute("inert", !listOpen);
-  }, [listOpen]);
   const connected = slack.sample || slack.status?.ready;
   const threadUnread = (id: string) => Math.max(1, slack.unread[id]?.count ?? 1);
   const threads = includeStandalone
     ? slack.threads
     : slack.threads.filter((thread) => thread.replies > 0);
+  // A tab shows one thread, or the list on a new tab; never both side by side.
+  const open = Boolean(slack.selected);
   return (
     <div className="agent-workspace mossline-agent-layout mossline-slack" data-home="true">
       {connected ? (
-        <div
-          className="mossline-slack-body"
-          data-thread-open={Boolean(slack.thread) || undefined}
-          data-list-hidden={!listOpen || undefined}
-        >
-          <nav
-            ref={nav}
-            className="mossline-slack-threads"
-            aria-label="Slack threads"
-            aria-hidden={!listOpen || undefined}
-          >
-            <div className="mossline-slack-list-header">
-              <button
-                type="button"
-                className="icon-button mossline-back"
-                aria-label="Back to inbox"
-                onClick={back}
-              >
-                <IconChevronLeftSmall size={16} />
-              </button>
-              <h2>Threads</h2>
-              {(slack.sample || !slack.status?.live) && (
-                <span className="mossline-slack-state" role="status">
-                  {slack.sample ? "Preview" : "Connecting to Slack…"}
-                </span>
-              )}
-              <button
-                type="button"
-                className="mossline-slack-filter"
-                aria-pressed={includeStandalone}
-                onClick={() => {
-                  if (includeStandalone && slack.thread?.replies === 0) slack.select(undefined);
-                  setIncludeStandalone(!includeStandalone);
-                }}
-              >
-                All messages
-              </button>
-            </div>
-            <div className="scroll-fade-mask mossline-slack-list" ref={list} {...fade.props}>
-              {byDay(threads).map((day) => (
-                <Fragment key={day.label}>
-                  <h3 className="mossline-slack-day">{day.label}</h3>
-                  {day.threads.map((thread) => (
-                    <ThreadRow
-                      key={thread.id}
-                      thread={thread}
-                      active={thread.id === slack.selected}
-                      unread={slack.unread[thread.id]?.unread ? threadUnread(thread.id) : undefined}
-                      onSelect={() => slack.select(thread.id)}
-                    />
-                  ))}
-                </Fragment>
-              ))}
-              {!threads.length && (
-                <p className="mossline-slack-state mossline-slack-list-empty">
-                  {slack.error ||
-                    (includeStandalone
-                      ? "No messages loaded yet."
-                      : "No replied threads loaded yet.")}
-                </p>
-              )}
-              {(slack.moreThreads || slack.loadingMoreThreads) && (
-                <ScrollLoader
-                  onLoad={slack.moreThreads}
-                  loading={slack.loadingMoreThreads}
-                  label="Loading more threads"
-                />
-              )}
-            </div>
-          </nav>
-          <div className="mossline-conversation mossline-slack-chat">
-            {slack.thread ? (
-              <>
-                <header className="mossline-slack-thread-title">
+        <div className="mossline-slack-body" data-thread-open={open || undefined}>
+          {!open && (
+            <nav className="mossline-slack-threads" aria-label="Slack threads">
+              <div className="mossline-slack-list-header">
+                <button
+                  type="button"
+                  className="icon-button mossline-back"
+                  aria-label="Back to inbox"
+                  onClick={back}
+                >
+                  <IconChevronLeftSmall size={16} />
+                </button>
+                <h2>Threads</h2>
+                {(slack.sample || !slack.status?.live) && (
+                  <span className="mossline-slack-state" role="status">
+                    {slack.sample ? "Preview" : "Connecting to Slack…"}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="mossline-slack-filter"
+                  aria-pressed={includeStandalone}
+                  onClick={() => setIncludeStandalone(!includeStandalone)}
+                >
+                  All messages
+                </button>
+              </div>
+              <div className="scroll-fade-mask mossline-slack-list" ref={list} {...fade.props}>
+                {byDay(threads).map((day) => (
+                  <Fragment key={day.label}>
+                    <h3 className="mossline-slack-day">{day.label}</h3>
+                    {day.threads.map((thread) => (
+                      <ThreadRow
+                        key={thread.id}
+                        thread={thread}
+                        active={false}
+                        unread={
+                          slack.unread[thread.id]?.unread ? threadUnread(thread.id) : undefined
+                        }
+                        onSelect={() => openThread(thread)}
+                      />
+                    ))}
+                  </Fragment>
+                ))}
+                {!threads.length && (
+                  <p className="mossline-slack-state mossline-slack-list-empty">
+                    {slack.error ||
+                      (includeStandalone
+                        ? "No messages loaded yet."
+                        : "No replied threads loaded yet.")}
+                  </p>
+                )}
+                {(slack.moreThreads || slack.loadingMoreThreads) && (
+                  <ScrollLoader
+                    onLoad={slack.moreThreads}
+                    loading={slack.loadingMoreThreads}
+                    label="Loading more threads"
+                  />
+                )}
+              </div>
+            </nav>
+          )}
+          {open && (
+            <div className="mossline-conversation mossline-slack-chat">
+              <header className="mossline-slack-thread-title">
+                <button
+                  type="button"
+                  className="icon-button mossline-slack-back"
+                  aria-label="Back to threads"
+                  onClick={showList}
+                >
+                  <IconChevronLeftSmall size={16} />
+                </button>
+                <strong className="mossline-slack-thread-name">
+                  {slack.thread ? slackThreadTitle(slack.thread) : title || "Slack thread"}
+                </strong>
+                {slack.cancelSending && (
+                  <button type="button" className="mossline-subtle" onClick={slack.cancelSending}>
+                    Cancel waiting
+                  </button>
+                )}
+                {slack.openInSlack && (
                   <button
                     type="button"
-                    className="icon-button mossline-slack-back"
-                    aria-label="Back to threads"
-                    onClick={() => slack.select(undefined)}
+                    className="icon-button mossline-slack-open"
+                    aria-label="Open in Slack"
+                    title="Open in Slack"
+                    disabled={slack.sending}
+                    onClick={slack.openInSlack}
                   >
-                    <IconChevronLeftSmall size={16} />
+                    <IconSlack size={16} />
                   </button>
-                  <button
-                    type="button"
-                    className="icon-button mossline-slack-fold"
-                    aria-label={listShown ? "Hide threads" : "Show threads"}
-                    title={listShown ? "Hide threads" : "Show threads"}
-                    onClick={() => showList(!listShown)}
-                  >
-                    <IconSidebarSimpleLeftWide size={16} />
-                  </button>
-                  <strong className="mossline-slack-thread-name">
-                    {threadTitle(slack.thread)}
-                  </strong>
-                  {slack.cancelSending && (
-                    <button type="button" className="mossline-subtle" onClick={slack.cancelSending}>
-                      Cancel waiting
-                    </button>
-                  )}
-                  {slack.openInSlack && (
-                    <button
-                      type="button"
-                      className="icon-button mossline-slack-open"
-                      aria-label="Open in Slack"
-                      title="Open in Slack"
-                      disabled={slack.sending}
-                      onClick={slack.openInSlack}
-                    >
-                      <IconSlack size={16} />
-                    </button>
-                  )}
-                </header>
-                {conversation}
-              </>
-            ) : (
-              <p className="mossline-slack-empty">Select a thread</p>
-            )}
-          </div>
+                )}
+              </header>
+              {conversation}
+            </div>
+          )}
         </div>
       ) : (
         <SlackConnect slack={slack} />

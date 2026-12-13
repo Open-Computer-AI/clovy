@@ -14,6 +14,7 @@ import { IconMicrophone } from "central-icons/IconMicrophone";
 import { IconPencil } from "central-icons/IconPencil";
 import { IconPlusSmall } from "central-icons/IconPlusSmall";
 import { IconPin } from "central-icons/IconPin";
+import { IconBubble3 } from "central-icons/IconBubble3";
 import { IconDotGrid1x3Horizontal } from "central-icons/IconDotGrid1x3Horizontal";
 import { IconBug } from "central-icons/IconBug";
 import { IconSettingsGear4 } from "central-icons/IconSettingsGear4";
@@ -128,7 +129,6 @@ import {
   type FoChat,
   type FoChatId,
   foldFrom,
-  foSidebarChats,
   type GrokPresentation,
   isBuiltinAgent,
   isDot,
@@ -152,9 +152,22 @@ import {
 import { FoHistory } from "./FoHistory";
 import { ReportBug } from "./ReportBug";
 import { UpdateRow } from "./UpdateRow";
+import { Dialog } from "../components/ui/Dialog";
 import { Settings } from "./Settings";
 import { ScrollLoader } from "./ScrollLoader";
-import { SlackInbox } from "./SlackInbox";
+import { SlackInbox, slackThreadTitle } from "./SlackInbox";
+import { ThreadTabStrip } from "./ThreadTabStrip";
+import {
+  activeTab,
+  closeOtherTabs,
+  closeTab,
+  cycleTabs,
+  newTab,
+  openTarget,
+  reorderTabs,
+  type ThreadTabs,
+  useThreadTabs,
+} from "./threadTabs";
 import { linkify, slackTimeBreak } from "./slackFormat";
 import {
   AutomationRun,
@@ -172,8 +185,8 @@ import { UnreadCount, unreadLabel } from "./UnreadCount";
 import { useSlackInbox } from "./useSlackInbox";
 
 /** A page in the main panel, or the agent whose conversation is open. */
-type View = "settings" | "instinctSlack" | "foHistory" | AgentId;
-const pages: readonly View[] = ["settings", "instinctSlack", "foHistory"];
+type View = "instinctSlack" | "foHistory" | AgentId;
+const pages: readonly View[] = ["instinctSlack", "foHistory"];
 
 const grokActivityLabels = { idle: "Idle", working: "Working", waiting: "Waiting for input" };
 
@@ -1307,6 +1320,8 @@ function Thread({
 export function Mossline() {
   const nativeTitlebar = isTauri() && isMacLikePlatform();
   const [view, setView] = useState<View>("instinct");
+  // Settings opens as a dialog over whatever you were looking at.
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [agentPanel, setAgentPanel] = useState<"editor" | "computer" | null>(null);
   const [lastAgent, setLastAgent] = useState<AgentId>("instinct");
   const [narrowChat, setNarrowChat] = useState(false);
@@ -1401,6 +1416,20 @@ export function Mossline() {
     inbox.mode,
     view === "instinctSlack" && (!narrowLayout || narrowChat),
   );
+  // Slack's threads and Fo's chats each keep their own tabs, as browser tabs.
+  const slackTabs = useThreadTabs("slack");
+  const foTabs = useThreadTabs("fo");
+  // The open Slack thread is always the current tab's.
+  const slackTarget = slackTabs.current.target ?? undefined;
+  useEffect(() => {
+    if (view === "instinctSlack" && slack.selected !== slackTarget) slack.select(slackTarget);
+  }, [view, slackTarget, slack.selected, slack.select]);
+  // Tabs carry each thread's latest name.
+  const { retitle: retitleSlack } = slackTabs;
+  useEffect(() => {
+    const titles = new Map(slack.threads.map((thread) => [thread.id, slackThreadTitle(thread)]));
+    retitleSlack((target) => titles.get(target));
+  }, [slack.threads, retitleSlack]);
   const draftKey = `${inbox.mode}:${active}`;
   const voice = useGrokVoice();
   // A call belongs to one bot: switching agents or leaving live mode hangs up.
@@ -1452,6 +1481,12 @@ export function Mossline() {
   }
 
   function open(id: AgentId, focusDraft = false) {
+    // With your Fo account, Fo is one row whose chats live in its tabs.
+    if (id === "fo" && foAccount) {
+      const tab = activeTab(foTabs.state);
+      showFo(tab.target, tab.title);
+      return;
+    }
     // Capture the first unread reply before markRead clears the marker.
     const marker = inbox.mode === "live" ? inbox.readMarkers[id] : undefined;
     if (marker?.unread && marker.read) {
@@ -1467,6 +1502,7 @@ export function Mossline() {
       setUnreadDivider(null);
     }
     setFindOpen(false);
+    setSettingsOpen(false);
     setAgentPanel(null);
     setLastAgent(id);
     setView(id);
@@ -1486,6 +1522,7 @@ export function Mossline() {
     try {
       const chat = await inboxRequest<FoChat>("/api/fo/chats", {});
       inbox.openFoChat(chat);
+      foTabs.set((tabs) => openTarget(tabs, chat.id, chat.name));
       open(chat.id, true);
       inbox.recheck();
     } catch (error) {
@@ -1510,6 +1547,32 @@ export function Mossline() {
     setNarrowChat(true);
   }
 
+  /** A Fo tab's chat, or Fo's list of chats for a new tab. */
+  function showFo(target: string | null, title?: string) {
+    if (!target) {
+      foHistory();
+      return;
+    }
+    const id = target as FoChatId;
+    inbox.openFoChat(
+      foChats.find((chat) => chat.id === id) ?? { id, name: title || "Fo chat", pinned: false },
+    );
+    open(id);
+  }
+
+  /** Change a place's tabs and show whatever tab ends up current. */
+  function changeTabs(place: "slack" | "fo", change: (tabs: ThreadTabs) => ThreadTabs) {
+    const tabs = place === "slack" ? slackTabs : foTabs;
+    const next = change(tabs.state);
+    if (next === tabs.state) return;
+    tabs.set(next);
+    const shown = activeTab(next);
+    if (place === "slack") slack.select(shown.target ?? undefined);
+    else showFo(shown.target, shown.title);
+  }
+  const changeTabsRef = useRef(changeTabs);
+  changeTabsRef.current = changeTabs;
+
   const [reporting, setReporting] = useState(false);
   // Agent kinds the reporter can pick in "Report a bug", connected ones only.
   const reportAgents = useMemo(() => {
@@ -1530,8 +1593,7 @@ export function Mossline() {
   function settings() {
     setAgentPanel(null);
     setProvider(null);
-    setView("settings");
-    setNarrowChat(true);
+    setSettingsOpen(true);
   }
 
   function connect(id: AgentId) {
@@ -1615,8 +1677,7 @@ export function Mossline() {
   const canWatchGrok =
     usingLive && view === active && isGrok(active) && Boolean(connection?.ready && connection.feed);
   const allIds: AgentId[] = [
-    ...agentIds.filter((id) => !isDot(id) && !isGrok(id) && !(foAccount && id === "fo")),
-    ...foSidebarChats(foChats, active).map((chat) => chat.id),
+    ...agentIds.filter((id) => !isDot(id) && !isGrok(id)),
     ...(usingLive ? dotIds(inbox.connections) : ["dot" as const]),
     ...(bots.length ? bots.map((bot) => bot.id) : ["grok" as const]),
   ];
@@ -1631,16 +1692,57 @@ export function Mossline() {
     setView((current) => (isDot(current as AgentId) ? goneDot : current));
   }, [goneDot]);
   // Switching Fo's route, or signing out, takes its chats away; land on Fo.
-  const foShown = allIds.filter((id) => id === "fo" || isFoChat(id));
-  const goneFo =
-    (lastAgent === "fo" || isFoChat(lastAgent)) && !foShown.includes(lastAgent)
-      ? foShown[0]
-      : undefined;
+  const goneFo = !foAccount && isFoChat(lastAgent) ? ("fo" as const) : undefined;
   useEffect(() => {
     if (!goneFo) return;
     setLastAgent(goneFo);
     setView((current) => (current === "fo" || isFoChat(current as AgentId) ? goneFo : current));
   }, [goneFo]);
+  /** Which place's tabs the strip shows, if the open view has them. */
+  const tabPlace: "slack" | "fo" | null =
+    view === "instinctSlack"
+      ? "slack"
+      : foAccount && (view === "foHistory" || isFoChat(view as AgentId))
+        ? "fo"
+        : null;
+  // A Fo chat opened any other way (search, a notification) gets its tab, and
+  // Fo's list shows on a list tab; the Fo row itself goes to Fo's tabs.
+  const syncFoTabs = useRef(() => {});
+  syncFoTabs.current = () => {
+    if (!foAccount) return;
+    if (view === "fo") open("fo");
+    else if (isFoChat(view as AgentId)) {
+      const name = foChats.find((chat) => chat.id === view)?.name;
+      foTabs.set((tabs) =>
+        activeTab(tabs).target === view ? tabs : openTarget(tabs, view as string, name),
+      );
+    } else if (view === "foHistory") {
+      foTabs.set((tabs) => (activeTab(tabs).target === null ? tabs : newTab(tabs)));
+    }
+  };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the view or Fo's route changes; the ref holds the latest state.
+  useEffect(() => syncFoTabs.current(), [view, foAccount]);
+  // Tab shortcuts while a place with tabs is open: ⌘T, ⌘] and ⌘[. (⌘W stays the
+  // window's own Close, from the app menu.)
+  useEffect(() => {
+    if (!tabPlace) return;
+    const handle = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || !isPrimaryShortcut(event) || event.altKey) return;
+      const change =
+        event.key.toLowerCase() === "t" && !event.shiftKey
+          ? newTab
+          : event.key === "]" || event.key === "}"
+            ? (tabs: ThreadTabs) => cycleTabs(tabs, 1)
+            : event.key === "[" || event.key === "{"
+              ? (tabs: ThreadTabs) => cycleTabs(tabs, -1)
+              : null;
+      if (!change) return;
+      event.preventDefault();
+      changeTabsRef.current(tabPlace, change);
+    };
+    window.addEventListener("keydown", handle);
+    return () => window.removeEventListener("keydown", handle);
+  }, [tabPlace]);
 
   // Groups, folds and agents arriving change the list's height without a
   // scroll, so the edge fades are measured again.
@@ -1860,7 +1962,7 @@ export function Mossline() {
           icon: <Avatar id="instinct" />,
           action: () => {
             openInstinctSlack();
-            slack.select(thread.id);
+            changeTabs("slack", (tabs) => openTarget(tabs, thread.id, slackThreadTitle(thread)));
           },
         }));
       if (slackMatches.length) groupsOut.push({ title: "Slack threads", items: slackMatches });
@@ -2027,7 +2129,13 @@ export function Mossline() {
     Boolean(currentPending && (inbox.mode === "sample" || currentPending.state === "sending"));
 
   /** Replies waiting in a chat you haven't opened since they came in. */
-  const unreadCountFor = (id: AgentId) => {
+  const unreadCountFor = (id: AgentId): number => {
+    if (id === "fo" && foAccount) {
+      return foChats.reduce(
+        (sum, chat) => sum + (chat.id === view ? 0 : unreadCountFor(chat.id)),
+        0,
+      );
+    }
     if (!usingLive) return sampleUnread.includes(id) ? (sampleUnreadCounts[id] ?? 1) : 0;
     const marker = inbox.readMarkers[id];
     return marker?.unread ? Math.max(1, unreadCount(inbox.messages(id), marker.read)) : 0;
@@ -2150,16 +2258,17 @@ export function Mossline() {
       inFamily && isDot(id) && !aliases[id] ? profile?.accountLabel || "Account 1" : "";
     const label = aliases[id] || (account ? profile?.name || "Dot" : identity(id).name);
     const foChat = isFoChat(id) ? foChats.find((chat) => chat.id === id) : undefined;
+    const here = view === id || (id === "fo" && tabPlace === "fo");
     return (
       <button
         className="sidebar-nav-item"
-        data-active={view === id || undefined}
+        data-active={here || undefined}
         data-agent-row={id}
         // Rows in a group glide with their wrapper, which the fold clips.
         data-flip={inFamily ? undefined : `row:${id}`}
         data-drag-source={dragging === id || undefined}
         type="button"
-        aria-current={view === id ? "page" : undefined}
+        aria-current={here ? "page" : undefined}
         aria-label={
           account
             ? aliases[id] || identity(id).name
@@ -2356,7 +2465,7 @@ export function Mossline() {
           }}
           {...agentFade.props}
         >
-          {sidebarLayout(allIds, foAccount ? ["fo"] : [], groups).map((item) => {
+          {sidebarLayout(allIds, [], groups).map((item) => {
             if (item.kind === "agent")
               return (
                 <Fragment key={item.id}>
@@ -2531,32 +2640,6 @@ export function Mossline() {
                   />
                 )}
                 <div id={`mossline-family-${key}`} className="mossline-family-members">
-                  {family === "fo" && (
-                    <div
-                      className="mossline-family-row"
-                      data-hidden={isFolded ? "" : undefined}
-                      {...({ inert: isFolded ? "" : undefined } as Record<
-                        string,
-                        string | undefined
-                      >)}
-                    >
-                      <div>
-                        <button
-                          type="button"
-                          className="sidebar-nav-item mossline-new-chat"
-                          onClick={() => void newFoChat()}
-                        >
-                          <IconPlusSmall size={16} aria-hidden />
-                          <span className="sidebar-nav-label">New chat</span>
-                        </button>
-                        {foNotice && (
-                          <p className="mossline-new-chat-note" role="status">
-                            {foNotice}
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                  )}
                   {custom && ids.length === 0 && (
                     <div
                       className="mossline-group-empty"
@@ -2589,30 +2672,6 @@ export function Mossline() {
                       </div>
                     </div>
                   ))}
-                  {family === "fo" && (
-                    <div
-                      className="mossline-family-row"
-                      data-hidden={isFolded ? "" : undefined}
-                      {...({ inert: isFolded ? "" : undefined } as Record<
-                        string,
-                        string | undefined
-                      >)}
-                    >
-                      <div>
-                        <button
-                          type="button"
-                          className="sidebar-nav-item mossline-new-chat mossline-fo-all"
-                          aria-label="View all Fo chats"
-                          aria-current={view === "foHistory" ? "page" : undefined}
-                          data-active={view === "foHistory" || undefined}
-                          onClick={foHistory}
-                        >
-                          <IconDotGrid1x3Horizontal size={16} aria-hidden />
-                          <span className="sidebar-nav-label">View all</span>
-                        </button>
-                      </div>
-                    </div>
-                  )}
                 </div>
               </section>
             );
@@ -2718,7 +2777,8 @@ export function Mossline() {
           <button
             className="mossline-nav"
             type="button"
-            aria-current={view === "settings" ? "page" : undefined}
+            aria-haspopup="dialog"
+            data-active={settingsOpen || undefined}
             onClick={settings}
           >
             <IconSettingsGear4 size={16} />
@@ -2731,6 +2791,58 @@ export function Mossline() {
           {inbox.mode === "sample" && <p>Sample inbox</p>}
         </div>
       </aside>
+      <Dialog
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        title="Settings"
+        className="mossline-settings-dialog"
+      >
+        <ErrorBoundary compact fallbackTitle="Settings hit an error">
+          <Settings
+            groups={groups}
+            setGroups={updateGroups}
+            reportBug={() => {
+              setSettingsOpen(false);
+              setReporting(true);
+            }}
+            appearance={appearance}
+            setAppearance={(value) => {
+              setAppearance(value);
+              saveValue("appearance", value);
+            }}
+            showOrb={showOrb}
+            setShowOrb={(value) => {
+              setShowOrb(value);
+              saveValue("showOrb", value);
+            }}
+            mode={inbox.mode}
+            setMode={(next) => {
+              clearEditorProfileCache();
+              if (next === "sample" && !isBuiltinAgent(lastAgent)) setLastAgent("grok");
+              return inbox.changeMode(next);
+            }}
+            connections={inbox.connections}
+            sync={inbox.sync}
+            beeper={inbox.beeper}
+            linked={linked}
+            confirm={(ids) => {
+              const next = [...new Set([...linked, ...ids])];
+              setLinked(next);
+              saveValue("sampleLinked", next);
+            }}
+            open={open}
+            recheck={inbox.recheck}
+            serviceNotice={inbox.serviceNotice}
+            checking={inbox.checking}
+            provider={provider}
+            selectProvider={setProvider}
+            fo={inbox.fo}
+            grokAccounts={inbox.grokAccounts}
+            avatar={(id) => <Avatar id={id} grok={grok[id]} />}
+            replayOnboarding={inbox.mode === "live" ? onboarding.replay : undefined}
+          />
+        </ErrorBoundary>
+      </Dialog>
       <ReportBug open={reporting} onClose={() => setReporting(false)} agents={reportAgents} />
       {/* biome-ignore lint/a11y/useSemanticElements: This focusable splitter adjusts sidebar width. */}
       <div
@@ -2754,8 +2866,33 @@ export function Mossline() {
           );
         }}
       />
+      {tabPlace && !narrowLayout && (
+        <ThreadTabStrip
+          tabs={tabPlace === "slack" ? slackTabs.state : foTabs.state}
+          listTitle={tabPlace === "slack" ? "Threads" : "Chats"}
+          iconFor={(tab) =>
+            tab.target ? <IconBubble3 size={14} /> : <IconDotGrid1x3Horizontal size={14} />
+          }
+          unreadFor={(target) =>
+            tabPlace === "slack"
+              ? slack.unread[target]?.unread
+                ? Math.max(1, slack.unread[target]?.count ?? 1)
+                : 0
+              : unreadCountFor(target as AgentId)
+          }
+          onActivate={(id) =>
+            changeTabs(tabPlace, (tabs) => (tabs.active === id ? tabs : { ...tabs, active: id }))
+          }
+          onClose={(id) => changeTabs(tabPlace, (tabs) => closeTab(tabs, id))}
+          onCloseOthers={(id) => changeTabs(tabPlace, (tabs) => closeOtherTabs(tabs, id))}
+          onNew={() => changeTabs(tabPlace, newTab)}
+          onReorder={(ids) => changeTabs(tabPlace, (tabs) => reorderTabs(tabs, ids))}
+          layoutFrozen={sidebarResizing}
+          onDragRegionPointerDown={handleTitlebarPointerDown}
+        />
+      )}
       <main className="mossline-panel">
-        {usingLive && inbox.serviceNotice && view !== "settings" && (
+        {usingLive && inbox.serviceNotice && (
           <div className="mossline-health-banner" role="status">
             <span>{inbox.serviceNotice}</span>
             <button
@@ -2775,6 +2912,11 @@ export function Mossline() {
             <SlackInbox
               slack={slack}
               back={() => setNarrowChat(false)}
+              title={slackTabs.current.title}
+              openThread={(thread) =>
+                changeTabs("slack", (tabs) => openTarget(tabs, thread.id, slackThreadTitle(thread)))
+              }
+              showList={() => changeTabs("slack", newTab)}
               conversation={
                 <>
                   <Thread
@@ -2832,63 +2974,13 @@ export function Mossline() {
               <FoHistory
                 open={(chat) => {
                   inbox.openFoChat(chat);
+                  if (foAccount) foTabs.set((tabs) => openTarget(tabs, chat.id, chat.name));
                   open(chat.id, true);
                 }}
+                newChat={foAccount ? () => void newFoChat() : undefined}
+                notice={foNotice}
                 changed={inbox.recheck}
                 aliases={aliases}
-              />
-            </ErrorBoundary>
-          </>
-        ) : view === "settings" ? (
-          <>
-            <button
-              type="button"
-              className="icon-button mossline-back mossline-settings-back"
-              aria-label="Back to inbox"
-              onClick={() => setNarrowChat(false)}
-            >
-              <IconChevronLeftSmall size={16} />
-            </button>
-            <ErrorBoundary compact fallbackTitle="Settings hit an error">
-              <Settings
-                groups={groups}
-                setGroups={updateGroups}
-                reportBug={() => setReporting(true)}
-                appearance={appearance}
-                setAppearance={(value) => {
-                  setAppearance(value);
-                  saveValue("appearance", value);
-                }}
-                showOrb={showOrb}
-                setShowOrb={(value) => {
-                  setShowOrb(value);
-                  saveValue("showOrb", value);
-                }}
-                mode={inbox.mode}
-                setMode={(next) => {
-                  clearEditorProfileCache();
-                  if (next === "sample" && !isBuiltinAgent(lastAgent)) setLastAgent("grok");
-                  return inbox.changeMode(next);
-                }}
-                connections={inbox.connections}
-                sync={inbox.sync}
-                beeper={inbox.beeper}
-                linked={linked}
-                confirm={(ids) => {
-                  const next = [...new Set([...linked, ...ids])];
-                  setLinked(next);
-                  saveValue("sampleLinked", next);
-                }}
-                open={open}
-                recheck={inbox.recheck}
-                serviceNotice={inbox.serviceNotice}
-                checking={inbox.checking}
-                provider={provider}
-                selectProvider={setProvider}
-                fo={inbox.fo}
-                grokAccounts={inbox.grokAccounts}
-                avatar={(id) => <Avatar id={id} grok={grok[id]} />}
-                replayOnboarding={inbox.mode === "live" ? onboarding.replay : undefined}
               />
             </ErrorBoundary>
           </>

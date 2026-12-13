@@ -22,11 +22,17 @@ export function FoHistory({
   open,
   changed,
   aliases,
+  newChat,
+  notice,
 }: {
   open: (chat: FoChat) => void;
   /** A pin changed: the sidebar should look again. */
   changed: () => void;
   aliases?: Partial<Record<AgentId, string>>;
+  /** Start a Fo chat; offered first on this page, which is Fo's new tab. */
+  newChat?: () => void;
+  /** Why the last new chat did not start. */
+  notice?: string;
 }) {
   const [chats, setChats] = useState<FoChat[] | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -97,15 +103,27 @@ export function FoHistory({
         <div className="folders-heading">
           <h1>Chat history</h1>
         </div>
-        <button
-          type="button"
-          className="mossline-subtle"
-          disabled={refreshing}
-          onClick={() => void load(true)}
-        >
-          {refreshing ? "Refreshing…" : "Refresh"}
-        </button>
+        <div className="mossline-fo-history-actions">
+          <button
+            type="button"
+            className="mossline-subtle"
+            disabled={refreshing}
+            onClick={() => void load(true)}
+          >
+            {refreshing ? "Refreshing…" : "Refresh"}
+          </button>
+          {newChat && (
+            <button type="button" className="primary-action" onClick={newChat}>
+              New chat
+            </button>
+          )}
+        </div>
       </header>
+      {notice && (
+        <p className="mossline-new-chat-note" role="status">
+          {notice}
+        </p>
+      )}
       <div className="folders-controls">
         <label className="folders-search">
           <IconMagnifyingGlass size={14} />

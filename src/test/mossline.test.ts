@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createElement } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { Mossline } from "../mossline/App";
 import { ErrorBoundary } from "../mossline/ErrorBoundary";
 import { GrokAvatar } from "../mossline/GrokAvatar";
@@ -27,6 +27,21 @@ import {
   foReplying,
   usingFoAccount,
 } from "../mossline/model";
+
+/** jsdom lays nothing out, so the tab strip reads 0px wide and folds tabs away; give it room. */
+function roomForTabs() {
+  const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+    configurable: true,
+    get() {
+      return this.classList?.contains("tab-strip") ? 900 : 0;
+    },
+  });
+  onTestFinished(() => {
+    if (original) Object.defineProperty(HTMLElement.prototype, "clientWidth", original);
+    else delete (HTMLElement.prototype as unknown as { clientWidth?: number }).clientWidth;
+  });
+}
 
 beforeEach(() => {
   localStorage.clear();
@@ -129,29 +144,37 @@ describe("Mossline", () => {
     expect(screen.getByPlaceholderText("Reply in thread…")).toBeVisible();
   });
 
-  it("folds the Slack thread list away and remembers it", () => {
+  it("keeps opened Slack threads in tabs, with + bringing the list back", () => {
+    roomForTabs();
     const { unmount } = render(createElement(Mossline));
     fireEvent.click(screen.getByRole("button", { name: "Instinct · Slack" }));
+    const strip = () => within(screen.getByRole("tablist", { name: "Open tabs" }));
+    expect(strip().getAllByRole("tab")).toHaveLength(1);
+    expect(strip().getByRole("tab", { name: /Threads/ })).toBeVisible();
     fireEvent.click(
       within(screen.getByRole("navigation", { name: "Slack threads" })).getByRole("button", {
-        name: /voice AI meetup/,
+        name: /competitor notes/,
       }),
     );
-    expect(screen.queryByText(/\d+ repl(y|ies)/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Hide threads" }));
+    // Picking a thread turns the list tab into that thread, full width.
+    expect(screen.queryByRole("navigation", { name: "Slack threads" })).toBeNull();
+    expect(strip().getAllByRole("tab")).toHaveLength(1);
+    expect(strip().getByRole("tab", { name: /competitor notes/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+    expect(screen.getByRole("navigation", { name: "Slack threads" })).toBeVisible();
+    expect(strip().getAllByRole("tab")).toHaveLength(2);
+    // A thread waiting in a tab you are not on shows its count there.
+    const waiting = strip().getByRole("tab", { name: /competitor notes/ });
+    expect(waiting.querySelector(".tab-badge")).toHaveTextContent("2");
+    fireEvent.click(waiting);
     expect(screen.queryByRole("navigation", { name: "Slack threads" })).toBeNull();
     unmount();
     render(createElement(Mossline));
     fireEvent.click(screen.getByRole("button", { name: "Instinct · Slack" }));
-    // With no thread open there is nothing else to show, so the list is there.
-    fireEvent.click(
-      within(screen.getByRole("navigation", { name: "Slack threads" })).getByRole("button", {
-        name: /voice AI meetup/,
-      }),
-    );
-    expect(screen.queryByRole("navigation", { name: "Slack threads" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Show threads" }));
-    expect(screen.getByRole("navigation", { name: "Slack threads" })).toBeVisible();
+    expect(strip().getAllByRole("tab")).toHaveLength(2);
   });
 
   it("groups Slack threads under the day they last moved, by title alone", () => {
@@ -816,6 +839,17 @@ describe("Mossline", () => {
     expect(screen.getByRole("textbox", { name: "Message Instinct" })).toBeVisible();
   });
 
+  it("opens Settings as a dialog over the chat you were in", async () => {
+    render(createElement(Mossline));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    const dialog = screen.getByRole("dialog", { name: "Settings" });
+    expect(within(dialog).getByRole("region", { name: "Connections" })).toBeVisible();
+    expect(screen.getByRole("textbox", { name: "Message Instinct" })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull());
+    expect(screen.getByRole("textbox", { name: "Message Instinct" })).toBeVisible();
+  });
+
   it("keeps only inbox preferences in Settings and saves the theme", () => {
     render(createElement(Mossline));
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
@@ -1418,7 +1452,7 @@ describe("Slack text", () => {
   });
 });
 
-describe("Fo account chats in the sidebar", () => {
+describe("Fo account chats in tabs", () => {
   function liveFo() {
     localStorage.removeItem("mossline:mode");
     const chat = (id: string, name: string, pinned = false) => ({
@@ -1451,35 +1485,28 @@ describe("Fo account chats in the sidebar", () => {
     return fetch;
   }
 
-  it("lists pinned chats and the three newest, then View all", async () => {
+  it("shows Fo as one sidebar row that opens its chats in tabs", async () => {
+    roomForTabs();
     liveFo();
     render(createElement(Mossline));
     const inbox = screen.getByRole("navigation", { name: "Inbox" });
-    expect(await within(inbox).findByRole("button", { name: /Pinned plan/ })).toBeVisible();
-    for (const name of ["Groceries", "Flights", "Dentist"]) {
-      expect(within(inbox).getByRole("button", { name: new RegExp(name) })).toBeVisible();
+    const fo = await within(inbox).findByRole("button", { name: /^Fo\b/ });
+    for (const name of ["Pinned plan", "Groceries", "Flights"]) {
+      expect(within(inbox).queryByRole("button", { name: new RegExp(name) })).toBeNull();
     }
-    expect(within(inbox).queryByRole("button", { name: /Old taxes/ })).toBeNull();
-    expect(within(inbox).getByRole("button", { name: "Pinned plan, pinned" })).toBeVisible();
-    fireEvent.click(within(inbox).getByRole("button", { name: "View all Fo chats" }));
+    fireEvent.click(fo);
     expect(await screen.findByRole("heading", { name: "Chat history" })).toBeVisible();
-    expect(await screen.findByRole("button", { name: /^Old taxes/ })).toBeVisible();
-  });
-
-  it("pins a chat from its right-click menu", async () => {
-    const fetch = liveFo();
-    render(createElement(Mossline));
-    const inbox = screen.getByRole("navigation", { name: "Inbox" });
-    fireEvent.contextMenu(await within(inbox).findByRole("button", { name: /Flights/ }));
-    await act(async () => {
-      fireEvent.click(screen.getByRole("menuitem", { name: "Pin" }));
-    });
-    expect(fetch).toHaveBeenCalledWith(
-      "/api/fo/chats/fo-b/pin",
-      expect.objectContaining({ method: "POST", body: JSON.stringify({ pinned: true }) }),
-    );
-    fireEvent.contextMenu(within(inbox).getByRole("button", { name: /Pinned plan/ }));
-    expect(screen.getByRole("menuitem", { name: "Unpin" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "New chat" })).toBeVisible();
+    const strip = within(screen.getByRole("tablist", { name: "Open tabs" }));
+    expect(strip.getByRole("tab", { name: /Chats/ })).toBeVisible();
+    fireEvent.click(await screen.findByRole("button", { name: /^Flights/ }));
+    expect(strip.getAllByRole("tab")).toHaveLength(1);
+    expect(strip.getByRole("tab", { name: /Flights/ })).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByRole("heading", { name: "Chat history" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+    expect(await screen.findByRole("heading", { name: "Chat history" })).toBeVisible();
+    fireEvent.click(strip.getByRole("tab", { name: /Flights/ }));
+    expect(screen.queryByRole("heading", { name: "Chat history" })).toBeNull();
   });
 
   it("opens an older Fo chat from Chat history without hijacking it away", async () => {
@@ -1540,7 +1567,7 @@ describe("Fo account chats in the sidebar", () => {
     );
     render(createElement(Mossline));
     const inbox = screen.getByRole("navigation", { name: "Inbox" });
-    fireEvent.click(await within(inbox).findByRole("button", { name: "View all Fo chats" }));
+    fireEvent.click(await within(inbox).findByRole("button", { name: /^Fo\b/ }));
     fireEvent.click(await screen.findByRole("button", { name: /^Archived taxes/ }));
     expect(await screen.findByText("Found your archived tax return")).toBeVisible();
     expect(screen.getByRole("button", { name: "Edit Archived taxes" })).toBeVisible();

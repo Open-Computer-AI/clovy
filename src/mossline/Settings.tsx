@@ -300,7 +300,6 @@ export function Settings(props: Props) {
   }
   return (
     <div className="mossline-settings">
-      <h1>Settings</h1>
       <SegmentedControl
         value={tab}
         onValueChange={setTab}

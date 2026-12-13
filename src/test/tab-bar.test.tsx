@@ -95,6 +95,19 @@ function mockStripWidth(width: number) {
 }
 
 describe("TabBar", () => {
+  it("shows a tab's badge, which steps aside for the close button on hover", () => {
+    const restore = mockStripWidth(800);
+    renderTabBar({
+      tabs: [tabs[0], { ...tabs[1], badge: <span data-testid="unread">3</span> }],
+    });
+    const tab = screen.getByRole("tab", { name: /Notes/ });
+    expect(tab).toHaveAttribute("data-badge");
+    expect(tab.querySelector(".tab-badge")).toContainElement(screen.getByTestId("unread"));
+    expect(screen.getByRole("tab", { name: /New session/ })).not.toHaveAttribute("data-badge");
+    expect(cssRuleFor(".tab:hover .tab-badge")).toContain("opacity: 0");
+    restore();
+  });
+
   it("does not reserve icon space for a text-only tab", () => {
     const { container } = renderTabBar({
       tabs: [{ id: "home", title: "Home", icon: null }],

@@ -10,6 +10,8 @@ export type TabItem = {
   id: string;
   title: string;
   icon: ReactNode;
+  /** Shown at the tab's right edge (an unread count); it steps aside on hover for the close button. */
+  badge?: ReactNode;
 };
 
 type TabBarProps = {
@@ -476,6 +478,7 @@ export function TabBar({
         aria-selected={active}
         data-active={active || undefined}
         data-has-icon={tab.icon ? true : undefined}
+        data-badge={tab.badge ? true : undefined}
         data-drag-source={tab.id === dragSourceId || undefined}
         title={tab.title}
         onClick={() => {
@@ -497,6 +500,7 @@ export function TabBar({
           </span>
         ) : null}
         <span className="tab-label">{tab.title}</span>
+        {tab.badge ? <span className="tab-badge">{tab.badge}</span> : null}
         <button
           type="button"
           className="tab-close"

@@ -10580,6 +10580,32 @@ button.agent-user-attachment:hover {
     color var(--t-fast) var(--ease-out);
 }
 
+/* A badge (an unread count) rests where the close button appears, and hands
+ * that spot over on hover, so the title never has to make room for both. */
+.tab-badge {
+  position: absolute;
+  right: var(--sp-1);
+  inset-block: 0;
+  margin-block: auto;
+  display: inline-flex;
+  align-items: center;
+  height: fit-content;
+  transition: opacity var(--t-fast) var(--ease-out);
+}
+
+.tab[data-badge] .tab-label {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    #000 calc(100% - 44px),
+    transparent calc(100% - 26px)
+  );
+  mask-image: linear-gradient(to right, #000 calc(100% - 44px), transparent calc(100% - 26px));
+}
+
+.tab:hover .tab-badge {
+  opacity: 0;
+}
+
 /* Close stays hidden until the tab is being directly interacted with, so the
  * active tab keeps the same clean resting state as every other tab. */
 .tab:hover .tab-close {

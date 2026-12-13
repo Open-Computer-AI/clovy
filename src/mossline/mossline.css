@@ -294,6 +294,23 @@ body {
   font-size: var(--fs-xs);
 }
 
+/* Clovy's original tab strip, in the band between the window top and the card
+   that it always lived in: it starts at the sidebar's edge and ends with the
+   card, so the original .tab-bar rules (and their clearance of the traffic
+   lights and sidebar button) place every tab exactly as before. */
+.mossline-tab-bar {
+  --card-top: calc(var(--sp-2) + var(--mossline-titlebar-inset));
+  /* The original strip's type, not Clovy's larger reading scale. */
+  --fs-sm: calc(12px * var(--font-scale));
+  position: fixed;
+  z-index: 101;
+  top: 0;
+  left: var(--sidebar-w-current);
+  right: var(--sp-2);
+  display: flex;
+  flex-direction: column;
+  height: var(--card-top);
+}
 .mossline-panel {
   container: mossline-workspace / inline-size;
   grid-column: 2;
@@ -833,20 +850,21 @@ body {
   color: var(--muted-foreground);
   font-size: var(--fs-sm);
 }
+/* Each tab shows one pane, full width: the list on a new tab, or a thread. */
 .mossline-slack-body {
   display: grid;
-  grid-template-columns: max(15rem, 34%) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   min-height: 0;
-  container-type: inline-size;
 }
+/* The list reads as a page of its own, at the same measure as Fo's chats. */
 .mossline-slack-threads {
   display: flex;
   flex-direction: column;
+  width: min(100%, var(--content-max));
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
-  padding: var(--sp-3);
-  border-inline-end: 1px solid var(--border-subtle);
+  margin-inline: auto;
+  padding: var(--sp-6) var(--sp-6) 0;
 }
 .mossline-slack-list-header {
   display: flex;
@@ -920,35 +938,10 @@ body {
 .mossline-slack-row[data-unread] .mossline-slack-row-title {
   font-weight: var(--fw-medium);
 }
-/* Folding the list: its column eases shut while the list keeps its width, so
-   it slides under the edge instead of re-wrapping, and fades as it goes. */
-.mossline-slack-body[data-list-hidden] {
-  grid-template-columns: 0px minmax(0, 1fr);
-}
-.mossline-slack-threads > * {
-  flex-shrink: 0;
-  width: calc(max(15rem, 34cqw) - 2 * var(--sp-3) - 1px);
-}
-.mossline-slack-body[data-list-hidden] .mossline-slack-threads {
-  opacity: 0;
-  visibility: hidden;
-  border-inline-end-color: transparent;
-}
 @media (prefers-reduced-motion: no-preference) {
-  .mossline-slack-body {
-    transition: grid-template-columns 340ms var(--ease-spring);
-  }
-  .mossline-slack-threads {
-    transition:
-      opacity 220ms var(--ease-out) 60ms,
-      border-color 220ms var(--ease-out),
-      visibility 0s;
-  }
-  .mossline-slack-body[data-list-hidden] .mossline-slack-threads {
-    transition:
-      opacity 140ms var(--ease-out),
-      border-color 140ms var(--ease-out),
-      visibility 0s linear 340ms;
+  .mossline-slack-threads,
+  .mossline-slack-chat {
+    animation: mossline-thread-in 240ms var(--ease-out);
   }
   /* Rows and day headings settle in as they arrive, a page at a time. */
   .sidebar-nav-item.mossline-slack-row,
@@ -976,11 +969,6 @@ body {
 .icon-button.mossline-slack-back {
   display: none;
 }
-.mossline-slack-empty {
-  align-self: center;
-  margin: auto;
-  color: var(--muted-foreground);
-}
 .mossline-slack-setup {
   width: min(100%, 37rem);
   margin-inline: auto;
@@ -1006,23 +994,12 @@ body {
   font-size: var(--fs-sm);
 }
 @media (max-width: 850px) {
-  .mossline-slack-body,
-  .mossline-slack-body[data-list-hidden] {
-    grid-template-columns: minmax(0, 1fr);
+  .mossline-slack-threads {
+    padding: var(--sp-3) var(--sp-3) 0;
   }
-  .mossline-slack-threads > * {
-    width: auto;
-  }
-  .mossline-slack-body[data-thread-open] .mossline-slack-threads,
-  .mossline-slack-body:not([data-thread-open]) .mossline-slack-chat {
-    display: none;
-  }
+  /* No tab strip here, so a thread has its own way back to the list. */
   .icon-button.mossline-slack-back {
     display: inline-flex;
-  }
-  /* Here the list and the thread take turns, so there is nothing to fold. */
-  .icon-button.mossline-slack-fold {
-    display: none;
   }
 }
 /* Two messages from an agent sit further apart than two paragraphs of one;
@@ -1103,7 +1080,17 @@ body {
   text-align: center;
   color: var(--muted-foreground);
   max-width: 42ch;
-  margin: var(--sp-10) auto 0;
+  /* Chats stack from the bottom, which would pin this note to the composer.
+     Auto margins centre it in the empty panel instead. */
+  margin: auto;
+  padding-block: var(--sp-10);
+}
+/* The avatar is a block image, so text-align alone leaves it on the left. */
+.mossline-empty > .mossline-avatar {
+  width: var(--control-xl);
+  height: var(--control-xl);
+  margin-inline: auto;
+  border-radius: var(--r-pill);
 }
 .mossline-empty h2 {
   margin: var(--sp-3) 0 var(--sp-2);
@@ -1223,6 +1210,22 @@ body {
   overflow-y: auto;
   margin: 0 auto;
   padding: var(--sp-8) var(--sp-6);
+}
+/* Settings is a dialog: the chat-width card, with a fixed height so switching
+   tabs does not make it jump. The sections scroll inside. */
+.dialog-card.mossline-settings-dialog {
+  width: var(--chat-max);
+  height: min(680px, calc(100vh - var(--sp-12)));
+}
+.mossline-settings-dialog .mossline-settings,
+.mossline-settings-dialog .mossline-setup {
+  flex: 1;
+  width: auto;
+  margin: 0 calc(-1 * var(--sp-6)) calc(-1 * var(--sp-6));
+  padding: 0 var(--sp-6) var(--sp-6);
+}
+.mossline-settings-dialog .mossline-settings > .segmented {
+  margin-top: 0;
 }
 .mossline-settings h1 {
   margin: 0 0 var(--sp-4);
@@ -2060,6 +2063,11 @@ span.mossline-transcript-file {
 }
 
 /* Fo's chat history fills the panel like Settings and scrolls on its own. */
+.mossline-fo-history-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
 .mossline-fo-history {
   min-height: 0;
   overflow-y: auto;
