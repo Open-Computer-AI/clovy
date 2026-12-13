@@ -205,6 +205,50 @@ hiding, with status every ~10 s and every chat synced. The core also watches
 `chat.db` and publishes `imessage` the moment Messages writes, so iMessage
 chats refresh at once.
 
+## Goal and validation gates (set 2026-12-14)
+
+**Goal:** Clovy ships as one Rust process. No Node, Synapse, Go bridge,
+Python or Agent Hub in the app bundle; every agent works as it does today.
+Work runs stage by stage without a check-in per stage; each stage passes its
+gate before the next one starts.
+
+**Order** (biggest runtime cuts first, chosen 2026-12-14): Dot (stage 5),
+then Grok (stage 4), Fo (1), Slack (2), iMessage (3), and the rest with
+Python and Agent Hub last (6). Stage 0 slices 4 and 5 are folded into the
+agent stages: each ported agent syncs inside the core and publishes on
+`/api/core/events`. A SQLite store is added only if a vetted crate allows it.
+
+**Gate for every stage** (all must pass, with output seen, before moving on):
+
+1. **Contract:** the core answers the agent's routes with the same JSON shapes
+   the window reads today. The agent's existing Python route tests are ported
+   to Rust tests against the new code, and a live read-only comparison of old
+   and new responses matches in shape.
+2. **Unit tests:** new Rust code has tests, including failure cases (signed
+   out, network down, expired token, upstream error).
+3. **Full gate:** vitest (only the 3 known failures), typecheck, Biome,
+   `cargo test` / `clippy --all-targets` / `fmt --check`, Python tests while
+   Python remains.
+4. **Live in the dev app:** the agent's chats load, history scrolls, unread
+   counts and notifications work, a reply arrives with the window closed, and
+   the sign-in carries over with no new sign-in. Sending is checked with a
+   short test message to the agent (AI agents only, never people).
+5. **Packaged build:** `pnpm package:desktop` launches; the agent works there;
+   Quit leaves no processes.
+6. **Delete the old adapter**, re-run 3 to 5, measure the bundle size, commit,
+   push.
+7. **Release** after each removed runtime (Node, Synapse and Go, Python), and
+   check the published assets, `latest.json` and signatures.
+
+**Stops only for:** an irreversible step outside the repo, a sign-in or
+password only the user can give, messaging a real person, or a product
+decision that changes what the user sees (such as dropping a feature).
+
+**Progress log** (one line per finished stage, with the commit):
+
+- Stage 0 slices 1 to 3: done (`0186e3da`, `55c660a5`, `193b52a5`,
+  `cac42d95`, `3a3a7847`, `0d251833`).
+
 ## 6. Risks and open questions
 
 - **Dot with no bridge and no web session: tested 2026-12-13.** The Go
