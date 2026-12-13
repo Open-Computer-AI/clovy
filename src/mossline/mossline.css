@@ -835,19 +835,16 @@ body {
 }
 .mossline-slack-body {
   display: grid;
-  grid-template-columns: minmax(15rem, 34%) minmax(0, 1fr);
+  grid-template-columns: max(15rem, 34%) minmax(0, 1fr);
   min-height: 0;
-}
-.mossline-slack-body[data-list-hidden] {
-  grid-template-columns: minmax(0, 1fr);
-}
-.mossline-slack-threads[hidden] {
-  display: none;
+  container-type: inline-size;
 }
 .mossline-slack-threads {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
   padding: var(--sp-3);
   border-inline-end: 1px solid var(--border-subtle);
 }
@@ -889,31 +886,30 @@ body {
 .mossline-slack-list-empty {
   margin: var(--sp-2);
 }
-/* A thread reads like a chat in an inbox: its name and when it last moved,
-   then the latest line. */
+/* Threads read like Slack's own history: grouped under the day they last
+   moved, one title each, with room between them. */
+.mossline-slack-day {
+  margin: var(--sp-5) var(--sp-3) var(--sp-2);
+  color: var(--muted-foreground);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+}
+.mossline-slack-day:first-child {
+  margin-top: var(--sp-1);
+}
 .sidebar-nav-item.mossline-slack-row {
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--sp-1);
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--sp-2);
   height: auto;
-  padding: var(--sp-2) var(--sp-3);
+  padding: var(--sp-3);
   text-align: start;
 }
-.mossline-slack-row-top,
-.mossline-slack-row-bottom {
-  display: flex;
-  gap: var(--sp-2);
-  min-width: 0;
+.mossline-slack-row + .mossline-slack-row {
+  margin-top: var(--sp-1);
 }
-.mossline-slack-row-top {
-  align-items: baseline;
-}
-.mossline-slack-row-bottom {
-  align-items: center;
-}
-/* Long titles and lines run out under a soft fade at the right edge instead
-   of ending in dots, the way a long name trails off in a chat list. */
+/* Long titles run out under a soft fade at the right edge instead of ending
+   in dots, the way a long name trails off in a chat list. */
 .mossline-slack-row-title,
-.mossline-slack-row-preview,
 .mossline-slack-thread-name {
   flex: 1;
   min-width: 0;
@@ -924,14 +920,50 @@ body {
 .mossline-slack-row[data-unread] .mossline-slack-row-title {
   font-weight: var(--fw-medium);
 }
-.mossline-slack-row-time {
-  flex: none;
-  color: var(--muted-foreground);
-  font-size: var(--fs-xs);
+/* Folding the list: its column eases shut while the list keeps its width, so
+   it slides under the edge instead of re-wrapping, and fades as it goes. */
+.mossline-slack-body[data-list-hidden] {
+  grid-template-columns: 0px minmax(0, 1fr);
 }
-.mossline-slack-row-preview {
-  color: var(--muted-foreground);
-  font-size: var(--fs-sm);
+.mossline-slack-threads > * {
+  flex-shrink: 0;
+  width: calc(max(15rem, 34cqw) - 2 * var(--sp-3) - 1px);
+}
+.mossline-slack-body[data-list-hidden] .mossline-slack-threads {
+  opacity: 0;
+  visibility: hidden;
+  border-inline-end-color: transparent;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .mossline-slack-body {
+    transition: grid-template-columns 340ms var(--ease-spring);
+  }
+  .mossline-slack-threads {
+    transition:
+      opacity 220ms var(--ease-out) 60ms,
+      border-color 220ms var(--ease-out),
+      visibility 0s;
+  }
+  .mossline-slack-body[data-list-hidden] .mossline-slack-threads {
+    transition:
+      opacity 140ms var(--ease-out),
+      border-color 140ms var(--ease-out),
+      visibility 0s linear 340ms;
+  }
+  /* Rows and day headings settle in as they arrive, a page at a time. */
+  .sidebar-nav-item.mossline-slack-row,
+  .mossline-slack-threads .mossline-slack-day {
+    animation: mossline-slack-row-in var(--t-slow) var(--ease-out) both;
+  }
+  .mossline-scroll-loader .dot-spinner {
+    animation: mossline-slack-row-in var(--t-med) var(--ease-out) both;
+  }
+}
+@keyframes mossline-slack-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(var(--sp-1));
+  }
 }
 .mossline-slack-thread-title {
   padding: var(--sp-3) var(--sp-4);
@@ -974,8 +1006,12 @@ body {
   font-size: var(--fs-sm);
 }
 @media (max-width: 850px) {
-  .mossline-slack-body {
+  .mossline-slack-body,
+  .mossline-slack-body[data-list-hidden] {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .mossline-slack-threads > * {
+    width: auto;
   }
   .mossline-slack-body[data-thread-open] .mossline-slack-threads,
   .mossline-slack-body:not([data-thread-open]) .mossline-slack-chat {

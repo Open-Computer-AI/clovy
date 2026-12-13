@@ -9,9 +9,6 @@ export type SlackThread = Message & {
   lastReply: string;
   /** Slack's own name for an assistant thread, when it has one. */
   title?: string;
-  /** The thread's latest reply, and whether you sent it. */
-  preview?: string;
-  previewSelf?: boolean;
 };
 type Status = { ready: boolean; live: boolean; workspace?: string; manifest?: object };
 type List = { threads: SlackThread[]; next?: string };
@@ -60,8 +57,6 @@ const sampleThreads: SlackThread[] = [
     timestamp: "2026-11-30T10:00:00Z",
     replies: 3,
     lastReply: "1796040000.000004",
-    preview:
-      "Mention the question they asked at the meetup and offer a short demo on a call flow they already use.",
   },
   {
     id: "2",
@@ -70,8 +65,6 @@ const sampleThreads: SlackThread[] = [
     timestamp: "2026-11-29T10:00:00Z",
     replies: 1,
     lastReply: "1795950000.000005",
-    preview:
-      "I grouped the notes by setup time, pricing, and how each team measures successful calls.",
   },
   {
     id: "3",
@@ -80,8 +73,6 @@ const sampleThreads: SlackThread[] = [
     timestamp: "2026-11-28T10:00:00Z",
     replies: 2,
     lastReply: "1795860000.000006",
-    preview: "Good call. I'll own the handoff review.",
-    previewSelf: true,
   },
 ];
 const sampleReplies: Record<string, Message[]> = {

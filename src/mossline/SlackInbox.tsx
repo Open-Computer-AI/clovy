@@ -1,11 +1,11 @@
 import { IconChevronLeftSmall } from "central-icons/IconChevronLeftSmall";
 import { IconSidebarSimpleLeftWide } from "central-icons/IconSidebarSimpleLeftWide";
 import { IconSlack } from "central-icons/IconSlack";
-import { type ReactNode, useId, useRef, useState } from "react";
+import { Fragment, type ReactNode, useEffect, useRef, useState } from "react";
 import { useScrollFade } from "../lib/use-scroll-fade";
 import { localValue, saveValue } from "./model";
 import { ScrollLoader } from "./ScrollLoader";
-import { slackPlain, slackPreview, slackRowTime } from "./slackFormat";
+import { slackDayLabel, slackPlain } from "./slackFormat";
 import { UnreadCount, unreadLabel } from "./UnreadCount";
 import type { SlackThread, useSlackInbox } from "./useSlackInbox";
 
@@ -132,44 +132,32 @@ function ThreadRow({
   onSelect: () => void;
 }) {
   const title = threadTitle(thread);
-  const preview = thread.preview ? slackPreview(thread.preview) : "";
-  const time = slackRowTime(thread.lastReply);
-  const stamp = Number(thread.lastReply);
-  const details = useId();
   return (
     <button
       type="button"
       className="sidebar-nav-item mossline-slack-row"
       aria-current={active ? "page" : undefined}
       aria-label={unread ? `${title}, ${unreadLabel(unread)}` : title}
-      aria-describedby={
-        [preview && details, time && `${details}-time`].filter(Boolean).join(" ") || undefined
-      }
       data-active={active || undefined}
       data-unread={unread ? true : undefined}
       onClick={onSelect}
     >
-      <span className="mossline-slack-row-top">
-        <span className="mossline-slack-row-title">{title}</span>
-        {time && (
-          <time
-            id={`${details}-time`}
-            dateTime={new Date(stamp * 1000).toISOString()}
-            className="mossline-slack-row-time"
-          >
-            {time}
-          </time>
-        )}
-      </span>
-      {/* Always two lines, so every row in the list stands the same height. */}
-      <span className="mossline-slack-row-bottom">
-        <span id={details} className="mossline-slack-row-preview">
-          {preview ? (thread.previewSelf ? `You: ${preview}` : preview) : "\u00a0"}
-        </span>
-        {unread ? <UnreadCount count={unread} /> : null}
-      </span>
+      <span className="mossline-slack-row-title">{title}</span>
+      {unread ? <UnreadCount count={unread} /> : null}
     </button>
   );
+}
+
+/** Threads in list order, under the day each last moved. */
+function byDay(threads: SlackThread[]) {
+  const days: { label: string; threads: SlackThread[] }[] = [];
+  for (const thread of threads) {
+    const label = slackDayLabel(thread.lastReply);
+    const last = days[days.length - 1];
+    if (last?.label === label) last.threads.push(thread);
+    else days.push({ label, threads: [thread] });
+  }
+  return days;
 }
 
 export function SlackInbox({
@@ -192,6 +180,12 @@ export function SlackInbox({
     saveValue("slackThreadsShown", shown);
   };
   const listOpen = listShown || !slack.thread;
+  // Folded, the list stays laid out so it can slide; inert keeps it out of
+  // reach of the keyboard and screen readers until it comes back.
+  const nav = useRef<HTMLElement>(null);
+  useEffect(() => {
+    nav.current?.toggleAttribute("inert", !listOpen);
+  }, [listOpen]);
   const connected = slack.sample || slack.status?.ready;
   const threadUnread = (id: string) => Math.max(1, slack.unread[id]?.count ?? 1);
   const threads = includeStandalone
@@ -205,7 +199,12 @@ export function SlackInbox({
           data-thread-open={Boolean(slack.thread) || undefined}
           data-list-hidden={!listOpen || undefined}
         >
-          <nav className="mossline-slack-threads" aria-label="Slack threads" hidden={!listOpen}>
+          <nav
+            ref={nav}
+            className="mossline-slack-threads"
+            aria-label="Slack threads"
+            aria-hidden={!listOpen || undefined}
+          >
             <div className="mossline-slack-list-header">
               <button
                 type="button"
@@ -234,14 +233,19 @@ export function SlackInbox({
               </button>
             </div>
             <div className="scroll-fade-mask mossline-slack-list" ref={list} {...fade.props}>
-              {threads.map((thread) => (
-                <ThreadRow
-                  key={thread.id}
-                  thread={thread}
-                  active={thread.id === slack.selected}
-                  unread={slack.unread[thread.id]?.unread ? threadUnread(thread.id) : undefined}
-                  onSelect={() => slack.select(thread.id)}
-                />
+              {byDay(threads).map((day) => (
+                <Fragment key={day.label}>
+                  <h3 className="mossline-slack-day">{day.label}</h3>
+                  {day.threads.map((thread) => (
+                    <ThreadRow
+                      key={thread.id}
+                      thread={thread}
+                      active={thread.id === slack.selected}
+                      unread={slack.unread[thread.id]?.unread ? threadUnread(thread.id) : undefined}
+                      onSelect={() => slack.select(thread.id)}
+                    />
+                  ))}
+                </Fragment>
               ))}
               {!threads.length && (
                 <p className="mossline-slack-state mossline-slack-list-empty">

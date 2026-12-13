@@ -49,34 +49,32 @@ export function slackPlain(text: string) {
     .trim();
 }
 
-/** A thread's latest line for the list: plain words, emphasis marks dropped. */
-export function slackPreview(text: string) {
-  return slackPlain(
-    text.replace(/(^|[^\w*_~])([*_~])(?=\S)([^*_~\n]*?\S)\2(?=[^\w*_~]|$)/g, "$1$3"),
-  );
-}
-
 function startOfDay(date: Date) {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 }
 
+function ordinal(day: number) {
+  const tens = day % 100;
+  if (tens >= 11 && tens <= 13) return `${day}th`;
+  return `${day}${["th", "st", "nd", "rd"][day % 10] ?? "th"}`;
+}
+
 /**
- * When a thread last moved, from its Slack timestamp (seconds): the time today,
- * "Yesterday", the weekday within the week, then the date.
+ * The heading a thread sits under in the list, from its Slack timestamp
+ * (seconds): "Today", "Yesterday", then "Friday, December 11th", as Slack's
+ * own history reads.
  */
-export function slackRowTime(ts: string, now = new Date()) {
+export function slackDayLabel(ts: string, now = new Date()) {
   const seconds = Number(ts);
-  if (!/^\d+(?:\.\d+)?$/.test(ts) || !Number.isFinite(seconds)) return "";
+  if (!/^\d+(?:\.\d+)?$/.test(ts) || !Number.isFinite(seconds)) return "Earlier";
   const date = new Date(seconds * 1000);
   const days = Math.round((startOfDay(now) - startOfDay(date)) / 86_400_000);
-  if (days <= 0) return date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  if (days <= 0) return "Today";
   if (days === 1) return "Yesterday";
-  if (days < 7) return date.toLocaleDateString("en-US", { weekday: "short" });
-  return date.toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-    ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
-  });
+  const weekday = date.toLocaleDateString("en-US", { weekday: "long" });
+  const month = date.toLocaleDateString("en-US", { month: "long" });
+  const year = date.getFullYear() === now.getFullYear() ? "" : `, ${date.getFullYear()}`;
+  return `${weekday}, ${month} ${ordinal(date.getDate())}${year}`;
 }
 
 /**

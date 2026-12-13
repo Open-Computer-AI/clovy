@@ -9,8 +9,7 @@ import {
   linkify,
   slackMarkdown,
   slackPlain,
-  slackPreview,
-  slackRowTime,
+  slackDayLabel,
   slackTimeBreak,
 } from "../mossline/slackFormat";
 import {
@@ -155,15 +154,13 @@ describe("Mossline", () => {
     expect(screen.getByRole("navigation", { name: "Slack threads" })).toBeVisible();
   });
 
-  it("lists each Slack thread by its title, latest line and time", () => {
+  it("groups Slack threads under the day they last moved, by title alone", () => {
     render(createElement(Mossline));
     fireEvent.click(screen.getByRole("button", { name: "Instinct · Slack" }));
     const threads = within(screen.getByRole("navigation", { name: "Slack threads" }));
+    expect(threads.getByRole("heading", { name: /November 30th/ })).toBeVisible();
     const row = threads.getByRole("button", { name: /voice AI meetup/ });
-    expect(within(row).getByText(/offer a short demo on a call flow/)).toBeVisible();
-    expect(within(row).queryByText(/replies/)).toBeNull();
-    expect(row.querySelector("time")).not.toBeNull();
-    expect(threads.getByText(/You: Good call/)).toBeVisible();
+    expect(row).toHaveTextContent(/^Who should we reach out to after the voice AI meetup\?$/);
   });
 
   it("sends from the signed-in Slack composer and shows its confirmed reply live", async () => {
@@ -1370,27 +1367,22 @@ describe("older messages", () => {
 });
 
 describe("Slack text", () => {
-  it("reads a thread's latest line as one plain line", () => {
-    expect(slackPreview("*Done*, see <https://x.co/a|the doc>\n\n• _two_ things")).toBe(
-      "Done, see the doc • two things",
-    );
-  });
-
   it("marks a pause of over an hour inside a long thread", () => {
     expect(slackTimeBreak("2026-12-13T09:00:00Z", "2026-12-13T10:01:00Z")).toBe(true);
     expect(slackTimeBreak("2026-12-13T09:00:00Z", "2026-12-13T09:59:00Z")).toBe(false);
     expect(slackTimeBreak("", "2026-12-13T09:59:00Z")).toBe(false);
   });
 
-  it("dates a thread row the way a chat inbox does", () => {
+  it("names the day a thread moved the way Slack's history does", () => {
     const now = new Date(2026, 11, 13, 15, 0);
     const at = (d: Date) => String(d.getTime() / 1000);
-    expect(slackRowTime(at(new Date(2026, 11, 13, 9, 5)), now)).toMatch(/^9:05\sAM$/);
-    expect(slackRowTime(at(new Date(2026, 11, 12, 22, 0)), now)).toBe("Yesterday");
-    expect(slackRowTime(at(new Date(2026, 11, 9, 8, 0)), now)).toBe("Wed");
-    expect(slackRowTime(at(new Date(2026, 10, 2, 8, 0)), now)).toBe("Nov 2");
-    expect(slackRowTime(at(new Date(2025, 10, 2, 8, 0)), now)).toBe("Nov 2, 2025");
-    expect(slackRowTime("not a time", now)).toBe("");
+    expect(slackDayLabel(at(new Date(2026, 11, 13, 9, 5)), now)).toBe("Today");
+    expect(slackDayLabel(at(new Date(2026, 11, 12, 22, 0)), now)).toBe("Yesterday");
+    expect(slackDayLabel(at(new Date(2026, 11, 11, 8, 0)), now)).toBe("Friday, December 11th");
+    expect(slackDayLabel(at(new Date(2026, 11, 2, 8, 0)), now)).toBe("Wednesday, December 2nd");
+    expect(slackDayLabel(at(new Date(2026, 10, 23, 8, 0)), now)).toBe("Monday, November 23rd");
+    expect(slackDayLabel(at(new Date(2025, 10, 2, 8, 0)), now)).toBe("Sunday, November 2nd, 2025");
+    expect(slackDayLabel("not a time", now)).toBe("Earlier");
   });
 
   it("restores the lists and paragraphs Slack flattened into spaces", () => {
