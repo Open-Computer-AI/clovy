@@ -12,6 +12,8 @@ use tauri::{
 };
 use tauri_plugin_updater::UpdaterExt;
 
+mod tray;
+
 struct HubConfig {
     port: u16,
     key: String,
@@ -1046,7 +1048,9 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .on_menu_event(|app, event| {
-            if event.id() == QUIT_ITEM && !quit_and_install(app) {
+            // Menu bar and app menu Quit both land here (tray menu events are global).
+            let quit = event.id() == QUIT_ITEM || event.id() == tray::QUIT_ITEM;
+            if quit && !quit_and_install(app) {
                 app.exit(0);
             }
         })
@@ -1068,14 +1072,17 @@ fn main() {
             let window = WebviewWindowBuilder::from_config(app.handle(), &config)?
                 .on_new_window(|url, _| open_outside(url))
                 .build()?;
-            let quitting = app.handle().clone();
+            // Closing the window hides it: Clovy keeps running in the menu bar
+            // and keeps your agents in sync. Quit (menu bar, app menu or Cmd+Q)
+            // ends it, and installs a downloaded update on the way out.
+            let hiding = window.clone();
             window.on_window_event(move |event| {
                 if let WindowEvent::CloseRequested { api, .. } = event {
-                    if quit_and_install(&quitting) {
-                        api.prevent_close();
-                    }
+                    api.prevent_close();
+                    let _ = hiding.hide();
                 }
             });
+            tray::install(app.handle())?;
             #[cfg(target_os = "macos")]
             use_own_quit_item(app.handle())?;
             #[cfg(target_os = "macos")]
@@ -1122,12 +1129,7 @@ fn main() {
             RunEvent::Reopen {
                 has_visible_windows: false,
                 ..
-            } => {
-                if let Some(main) = handle.get_webview_window("main") {
-                    let _ = main.show();
-                    let _ = main.set_focus();
-                }
-            }
+            } => tray::show_main(handle),
             _ => {
                 let _ = handle;
             }

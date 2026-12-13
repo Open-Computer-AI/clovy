@@ -166,6 +166,26 @@ move, and each stage can ship on its own.
 Each stage keeps the existing tests for its routes passing against the new
 code, then deletes the old adapter.
 
+### Stage 0 in slices
+
+1. **Keep running on close** (built 2026-12-14): closing the window hides it,
+   a menu bar item offers Open and Quit, the Dock icon reopens the window, and
+   Quit (menu bar, app menu, Cmd+Q) still installs a downloaded update. The
+   icon is the original app's template mark, stored as raw pixels so the
+   shell needs no image decoder. No new crates.
+2. **Unread badge and notifications:** the window reports the unread total;
+   the menu bar item and Dock show it, and a new reply posts a system
+   notification that opens its chat. Uses `tauri-plugin-notification`
+   (already in `src-tauri/Cargo.lock`).
+3. **The core in front of Agent Hub:** a Rust loopback server takes over
+   `/api/*` and forwards every route to Agent Hub, so later stages can claim
+   routes one by one. It owns the event stream the window listens to.
+4. **The local store:** SQLite for threads, messages, read markers and sync
+   cursors, which the core fills and the window reads.
+5. **Background sync without the window:** the core keeps the agents' live
+   connections and notifies from there, so sync no longer depends on the
+   window's polling loops.
+
 ## 6. Risks and open questions
 
 - **Dot with no bridge and no web session: tested 2026-12-13.** The Go
