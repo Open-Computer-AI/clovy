@@ -192,10 +192,18 @@ code, then deletes the old adapter.
    window's polling loops.
 
 **Measured 2026-12-14 with the core's trace:** visible, the window makes about
-34 requests a minute (Fo, Instinct and Boardy each every ~9 s). Hidden, it
-drops to roughly one poll a minute per chat; Slack's, Grok's and Dot's long
-polls keep running. So with the window closed, Fo and iMessage replies are
-noticed up to about a minute late until those agents move into the core.
+34 requests a minute (Fo, Instinct and Boardy each every ~9 s). Hidden, the
+window skipped sync on purpose (`refresh` returns while `document.hidden`),
+and after about five minutes WebKit suspended the page entirely, so a closed
+window stopped syncing. Two changes fix it: the main window uses
+`BackgroundThrottlingPolicy::Throttle` (WebKit's `inactiveSchedulingPolicy`,
+macOS 14+), which keeps the page alive with slowed timers, and the core
+publishes a `tick` on `/api/core/events` every 10 s, on which a hidden window
+runs a background sync (normal spacing, no forced upstream refresh). Measured
+again: about 36, 32 and 30 requests a minute at minutes 1, 7 and 11 after
+hiding, with status every ~10 s and every chat synced. The core also watches
+`chat.db` and publishes `imessage` the moment Messages writes, so iMessage
+chats refresh at once.
 
 ## 6. Risks and open questions
 

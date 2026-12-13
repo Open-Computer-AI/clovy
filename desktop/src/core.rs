@@ -75,6 +75,19 @@ pub fn watch(paths: Vec<PathBuf>, topic: &'static str, events: Events, every: Du
     });
 }
 
+/// Publishes `tick` every `every`. A hidden window's own timers slow to about
+/// a minute, but it hears network events at once, so it runs its usual sync
+/// on each tick while hidden. This keeps every agent current with the window
+/// closed until that agent's sync moves into the core.
+pub fn heartbeat(events: Events, every: Duration) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(every).await;
+            events.publish("tick");
+        }
+    });
+}
+
 /// Tells the window when Messages writes to its database, so Instinct, Fo
 /// and Boardy refresh at once instead of on the window's next poll.
 pub fn watch_messages() {
@@ -412,6 +425,23 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn it_ticks_on_a_steady_beat() {
+        let events = super::Events::new();
+        let mut updates = events.subscribe();
+        super::heartbeat(events, Duration::from_millis(50));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut ticks = 0;
+        while ticks < 2 {
+            if let Ok(update) = updates.try_recv() {
+                assert!(update.contains("tick"), "{update}");
+                ticks += 1;
+            }
+            assert!(Instant::now() < deadline, "only {ticks} ticks");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

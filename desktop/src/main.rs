@@ -1092,6 +1092,7 @@ fn main() {
             }
             #[cfg(target_os = "macos")]
             core::watch_messages();
+            core::heartbeat(core::events().clone(), Duration::from_secs(10));
             // The main window is built here rather than from the config alone,
             // so it can hand outside links to the browser.
             let mut config = app
@@ -1105,7 +1106,11 @@ fn main() {
             if let Some(url) = packaged_url {
                 config.url = WebviewUrl::External(url);
             }
+            // WebKit suspends a hidden window's page after about five minutes,
+            // which would stop sync while Clovy sits in the menu bar. Throttle
+            // keeps it running with slowed timers; the core's tick drives sync.
             let window = WebviewWindowBuilder::from_config(app.handle(), &config)?
+                .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Throttle)
                 .on_new_window(|url, _| open_outside(url))
                 .build()?;
             // Closing the window hides it: Clovy keeps running in the menu bar

@@ -227,7 +227,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
   const visibleChatRef = useRef(visibleChat);
   const windowFocused = useRef(true);
   const refreshThread = useRef<(id: AgentId, changedDuringSync?: boolean) => void>(() => {});
-  const refreshConnections = useRef<(force?: boolean) => void>(() => {});
+  const refreshConnections = useRef<(force?: boolean, background?: boolean) => void>(() => {});
   const registerLiveTarget = useRef<(id: AgentId) => void>(() => {});
   const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
   const pendingRef = useRef<Partial<Record<AgentId, Pending>>>({});
@@ -460,10 +460,12 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       }
     }
 
-    async function refresh(force = false) {
+    /** `background` is the core's tick: a hidden window syncs on it, keeping the
+     * usual spacing, so replies still arrive while Clovy sits in the menu bar. */
+    async function refresh(force = false, background = false) {
       forceStatus ||= force;
       if (
-        (document.hidden && initialized && !forceStatus) ||
+        (document.hidden && initialized && !forceStatus && !background) ||
         checkingStatus ||
         controller.signal.aborted
       )
@@ -545,7 +547,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
             foreground ||
             now - target.started >= backgroundSyncMs
           ) {
-            void syncThread(id, id === activeRef.current);
+            void syncThread(id, id === activeRef.current || background);
           }
         }
       } catch (error) {
@@ -854,9 +856,10 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
     };
   }, [mode]);
 
-  // Clovy's core pushes an `imessage` event the moment Messages writes to its
-  // database. Network events reach a hidden window at once while its timers
-  // slow to about a minute, so this keeps iMessage chats current when hidden.
+  // Clovy's core pushes events over the network, which reach a hidden window at
+  // once while its timers slow to about a minute. `imessage` comes the moment
+  // Messages writes to its database; `tick` comes every 10 s, and a hidden
+  // window runs its usual sync on it, so every agent stays current when hidden.
   useEffect(() => {
     if (mode !== "live" || !isTauri() || typeof EventSource === "undefined") return;
     const source = new EventSource("/api/core/events");
@@ -864,8 +867,11 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       if (!(raw instanceof MessageEvent)) return;
       try {
         const parsed = JSON.parse(raw.data) as { events?: { topic?: string }[] };
-        if (!parsed.events?.some((event) => event.topic === "imessage")) return;
-        for (const id of providers.imessage.agents) refreshThread.current(id, true);
+        const topics = new Set(parsed.events?.map((event) => event.topic));
+        if (topics.has("tick") && document.hidden) refreshConnections.current(false, true);
+        if (topics.has("imessage")) {
+          for (const id of providers.imessage.agents) refreshThread.current(id, true);
+        }
       } catch {
         // Ignore malformed frames.
       }
