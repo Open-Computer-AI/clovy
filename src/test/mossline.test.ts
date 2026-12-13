@@ -5,7 +5,14 @@ import { Mossline } from "../mossline/App";
 import { ErrorBoundary } from "../mossline/ErrorBoundary";
 import { GrokAvatar } from "../mossline/GrokAvatar";
 import { downsampleToPcm16, encodeWavFromPcm16 } from "../mossline/useDictation";
-import { linkify, slackMarkdown, slackPlain } from "../mossline/slackFormat";
+import {
+  linkify,
+  slackMarkdown,
+  slackPlain,
+  slackPreview,
+  slackRowTime,
+  slackTimeBreak,
+} from "../mossline/slackFormat";
 import {
   matchesAgent,
   responses,
@@ -14,6 +21,7 @@ import {
   unreadCount,
   waitMotion,
   quotedReplies,
+  olderInserted,
   dotIds,
   linkingDot,
   agentInfo,
@@ -115,9 +123,47 @@ describe("Mossline", () => {
     const threads = screen.getByRole("navigation", { name: "Slack threads" });
     expect(threads).toBeVisible();
     fireEvent.click(within(threads).getByRole("button", { name: /voice AI meetup/ }));
-    expect(screen.getByRole("region", { name: "Instinct · Slack conversation" })).toBeVisible();
-    expect(screen.getByText(/offer a short demo on a call flow/)).toBeVisible();
+    expect(document.querySelector(".mossline-slack-header")).toBeNull();
+    const chat = screen.getByRole("region", { name: "Instinct · Slack conversation" });
+    expect(chat).toBeVisible();
+    expect(within(chat).getByText(/offer a short demo on a call flow/)).toBeVisible();
     expect(screen.getByPlaceholderText("Reply in thread…")).toBeVisible();
+  });
+
+  it("folds the Slack thread list away and remembers it", () => {
+    const { unmount } = render(createElement(Mossline));
+    fireEvent.click(screen.getByRole("button", { name: "Instinct · Slack" }));
+    fireEvent.click(
+      within(screen.getByRole("navigation", { name: "Slack threads" })).getByRole("button", {
+        name: /voice AI meetup/,
+      }),
+    );
+    expect(screen.queryByText(/\d+ repl(y|ies)/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Hide threads" }));
+    expect(screen.queryByRole("navigation", { name: "Slack threads" })).toBeNull();
+    unmount();
+    render(createElement(Mossline));
+    fireEvent.click(screen.getByRole("button", { name: "Instinct · Slack" }));
+    // With no thread open there is nothing else to show, so the list is there.
+    fireEvent.click(
+      within(screen.getByRole("navigation", { name: "Slack threads" })).getByRole("button", {
+        name: /voice AI meetup/,
+      }),
+    );
+    expect(screen.queryByRole("navigation", { name: "Slack threads" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show threads" }));
+    expect(screen.getByRole("navigation", { name: "Slack threads" })).toBeVisible();
+  });
+
+  it("lists each Slack thread by its title, latest line and time", () => {
+    render(createElement(Mossline));
+    fireEvent.click(screen.getByRole("button", { name: "Instinct · Slack" }));
+    const threads = within(screen.getByRole("navigation", { name: "Slack threads" }));
+    const row = threads.getByRole("button", { name: /voice AI meetup/ });
+    expect(within(row).getByText(/offer a short demo on a call flow/)).toBeVisible();
+    expect(within(row).queryByText(/replies/)).toBeNull();
+    expect(row.querySelector("time")).not.toBeNull();
+    expect(threads.getByText(/You: Good call/)).toBeVisible();
   });
 
   it("sends from the signed-in Slack composer and shows its confirmed reply live", async () => {
@@ -173,6 +219,10 @@ describe("Mossline", () => {
     fireEvent.click(filter);
     expect(threads.queryByRole("button", { name: "Standalone update" })).toBeNull();
     await act(async () => fireEvent.click(threads.getByRole("button", { name: /Plan the pilot/ })));
+    const open = screen.getByRole("button", { name: "Open in Slack" });
+    expect(open).toHaveAttribute("title", "Open in Slack");
+    expect(open).toHaveTextContent("");
+    expect(open.querySelector("svg")).not.toBeNull();
     fireEvent.change(screen.getByPlaceholderText("Reply in thread…"), {
       target: { value: confirmation.text },
     });
@@ -1158,11 +1208,26 @@ describe("Mossline", () => {
         return Response.json([live]);
       }),
     );
-    await act(async () => render(createElement(Mossline)));
-    fireEvent.click(screen.getAllByRole("button", { name: "Dot" })[0]);
-    await act(async () =>
-      fireEvent.click(screen.getByRole("button", { name: "Load older messages" })),
+    // The chat is short, so the loader at its top is already in view.
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(private callback: IntersectionObserverCallback) {}
+        observe(target: Element) {
+          queueMicrotask(() =>
+            this.callback([{ target, isIntersecting: true }] as never, this as never),
+          );
+        }
+        disconnect() {}
+        unobserve() {}
+        takeRecords() {
+          return [];
+        }
+      },
     );
+    await act(async () => render(createElement(Mossline)));
+    await act(async () => fireEvent.click(screen.getAllByRole("button", { name: "Dot" })[0]));
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
     await act(async () => vi.advanceTimersByTimeAsync(5000));
     expect(
       Array.from(
@@ -1172,8 +1237,8 @@ describe("Mossline", () => {
         (message) => message.textContent,
       ),
     ).toEqual(["Oldest Dot message", "Older Dot message", "Live Dot message"]);
-    expect(screen.queryByRole("button", { name: "Load older messages" })).not.toBeInTheDocument();
-    expect(screen.getByText("2 older messages loaded")).toBeVisible();
+    // Both older pages arrived without a click, and the loader is gone once there are no more.
+    expect(document.querySelector(".mossline-scroll-loader")).toBeNull();
   });
 
   it("prepares a selected Dot chat even if the desktop starts covered", async () => {
@@ -1194,7 +1259,7 @@ describe("Mossline", () => {
       );
       await act(async () => render(createElement(Mossline)));
       await act(async () => fireEvent.click(screen.getAllByRole("button", { name: "Dot" })[0]));
-      expect(screen.getByRole("button", { name: "Load older messages" })).toBeVisible();
+      expect(document.querySelector(".mossline-scroll-loader")).not.toBeNull();
       expect(screen.queryByText("Up to date")).not.toBeInTheDocument();
     } finally {
       hidden.mockRestore();
@@ -1290,7 +1355,44 @@ describe("iMessage text", () => {
   });
 });
 
+describe("older messages", () => {
+  const before = { first: "root", last: "c", count: 3 };
+  it("holds your place when older messages go in above, wherever they land", () => {
+    expect(olderInserted(before, ["x", "y", "root", "b", "c"])).toBe(true);
+    // A Slack thread keeps its first message first, so older replies land under it.
+    expect(olderInserted(before, ["root", "x", "y", "b", "c"])).toBe(true);
+  });
+  it("leaves new replies at the bottom and unchanged chats alone", () => {
+    expect(olderInserted(before, ["root", "b", "c", "d"])).toBe(false);
+    expect(olderInserted(before, ["root", "b", "c"])).toBe(false);
+    expect(olderInserted(undefined, ["root"])).toBe(false);
+  });
+});
+
 describe("Slack text", () => {
+  it("reads a thread's latest line as one plain line", () => {
+    expect(slackPreview("*Done*, see <https://x.co/a|the doc>\n\n• _two_ things")).toBe(
+      "Done, see the doc • two things",
+    );
+  });
+
+  it("marks a pause of over an hour inside a long thread", () => {
+    expect(slackTimeBreak("2026-12-13T09:00:00Z", "2026-12-13T10:01:00Z")).toBe(true);
+    expect(slackTimeBreak("2026-12-13T09:00:00Z", "2026-12-13T09:59:00Z")).toBe(false);
+    expect(slackTimeBreak("", "2026-12-13T09:59:00Z")).toBe(false);
+  });
+
+  it("dates a thread row the way a chat inbox does", () => {
+    const now = new Date(2026, 11, 13, 15, 0);
+    const at = (d: Date) => String(d.getTime() / 1000);
+    expect(slackRowTime(at(new Date(2026, 11, 13, 9, 5)), now)).toMatch(/^9:05\sAM$/);
+    expect(slackRowTime(at(new Date(2026, 11, 12, 22, 0)), now)).toBe("Yesterday");
+    expect(slackRowTime(at(new Date(2026, 11, 9, 8, 0)), now)).toBe("Wed");
+    expect(slackRowTime(at(new Date(2026, 10, 2, 8, 0)), now)).toBe("Nov 2");
+    expect(slackRowTime(at(new Date(2025, 10, 2, 8, 0)), now)).toBe("Nov 2, 2025");
+    expect(slackRowTime("not a time", now)).toBe("");
+  });
+
   it("restores the lists and paragraphs Slack flattened into spaces", () => {
     expect(
       slackMarkdown(

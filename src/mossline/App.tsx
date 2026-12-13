@@ -144,6 +144,7 @@ import {
   type SidebarFamily,
   sidebarLayout,
   syncLabels,
+  olderInserted,
   type SyncPhase,
   unreadCount,
   usingFoAccount,
@@ -152,8 +153,9 @@ import { FoHistory } from "./FoHistory";
 import { ReportBug } from "./ReportBug";
 import { UpdateRow } from "./UpdateRow";
 import { Settings } from "./Settings";
+import { ScrollLoader } from "./ScrollLoader";
 import { SlackInbox } from "./SlackInbox";
-import { linkify } from "./slackFormat";
+import { linkify, slackTimeBreak } from "./slackFormat";
 import {
   AutomationRun,
   BotExchange,
@@ -773,10 +775,13 @@ function Thread({
   onDismissFailed,
   findOpen,
   onCloseFind,
+  markPauses,
 }: {
   id: AgentId;
   name: string;
   entries: Entry[];
+  /** Put a time line where the chat paused for over an hour, not just between days. */
+  markPauses?: boolean;
   /** A Dot that is replying right now, and what it says it is doing, if anything. */
   working?: { status: string };
   bots?: Partial<Record<AgentId, GrokPresentation>>;
@@ -788,12 +793,12 @@ function Thread({
   grok?: GrokPresentation;
   connect: () => void;
   phase: SyncPhase;
+  /** Older messages above the first one shown, loaded as you scroll up to them. */
   olderDot?: {
     loading: boolean;
     exhausted: boolean;
-    count: number;
     error?: string;
-    load: () => void;
+    load?: () => void;
   };
   syncError?: string;
   retry: () => void;
@@ -951,11 +956,11 @@ function Thread({
       viewport.scrollTop = viewport.scrollHeight;
       return;
     }
-    const prepended =
-      previous?.first !== undefined &&
-      previous.first !== entryItems[0]?.id &&
-      entryItems.some((entry) => entry.id === previous.first);
-    if (prepended) {
+    const prepended = olderInserted(
+      previous && { ...previous, count: previous.keys.size },
+      entryItems.map((entry) => entry.id),
+    );
+    if (prepended && previous) {
       // Older messages went in above: hold what you were reading in place.
       viewport.scrollTop += viewport.scrollHeight - previous.height;
       return;
@@ -1052,27 +1057,13 @@ function Thread({
       <div className="mossline-thread scroll-fade-mask" {...fade.props} ref={scroll}>
         <section className="agent-main" aria-label={`${name} conversation`}>
           <div className="agent-timeline" data-home="true">
-            {olderDot && (
-              <div className="mossline-older-history">
-                {olderDot.exhausted || olderDot.loading ? (
-                  <p role="status">
-                    {olderDot.loading
-                      ? `Loading older messages… ${olderDot.count} loaded`
-                      : olderDot.count
-                        ? `${olderDot.count} older messages loaded`
-                        : "No older messages"}
-                  </p>
-                ) : (
-                  <button className="mossline-subtle" type="button" onClick={olderDot.load}>
-                    {olderDot.error ? "Retry loading older messages" : "Load older messages"}
-                  </button>
-                )}
-                {olderDot.error && (
-                  <p role="status" className="settings-row-error">
-                    {olderDot.error}
-                  </p>
-                )}
-              </div>
+            {olderDot && !olderDot.exhausted && (
+              <ScrollLoader
+                onLoad={olderDot.load}
+                loading={olderDot.loading}
+                error={olderDot.error}
+                label="Loading older messages"
+              />
             )}
             {!entries.length && (
               <div
@@ -1127,9 +1118,12 @@ function Thread({
               const previous = index ? itemMessages(items[index - 1]).at(-1) : undefined;
               const previousDate = previous && "timestamp" in previous ? previous.timestamp : "";
               const day = clovyHomeDayKey(createdAt);
-              const separator = day && previousDate && day !== clovyHomeDayKey(previousDate) && (
-                <div className="agent-home-day">{clovyHomeDayLabel(createdAt)}</div>
-              );
+              const separator = day &&
+                previousDate &&
+                (day !== clovyHomeDayKey(previousDate) ||
+                  (markPauses && slackTimeBreak(previousDate, createdAt))) && (
+                  <div className="agent-home-day">{clovyHomeDayLabel(createdAt)}</div>
+                );
               const row = (() => {
                 if (item.kind === "bots")
                   return <BotExchange messages={item.messages} avatar={botAvatar} />;
@@ -2780,7 +2774,6 @@ export function Mossline() {
           <ErrorBoundary compact fallbackTitle="Slack view hit an error">
             <SlackInbox
               slack={slack}
-              avatar={<Avatar id="instinct" />}
               back={() => setNarrowChat(false)}
               conversation={
                 <>
@@ -2795,6 +2788,12 @@ export function Mossline() {
                     retry={() => {}}
                     scrollPositions={scrollPositions}
                     scrollKey={`slack:${slack.selected ?? ""}`}
+                    markPauses
+                    olderDot={{
+                      loading: slack.loadingMoreReplies,
+                      exhausted: !slack.moreReplies && !slack.loadingMoreReplies,
+                      load: slack.moreReplies,
+                    }}
                     findOpen={findOpen}
                     onCloseFind={() => setFindOpen(false)}
                   />

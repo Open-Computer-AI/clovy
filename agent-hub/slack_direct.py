@@ -1,6 +1,7 @@
 """Link a single Instinct DM using Slack's user API and Socket Mode."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, wait
 from collections import deque
 from datetime import datetime, timezone
 import json
@@ -137,17 +138,25 @@ def row(message, actor):
     text = message.get('text', '')
     if not isinstance(text, str):
         text = ''
-    names = [file.get('title') or file.get('name') for file in (message.get('files') or [])
-             if isinstance(file, dict)]
-    if names:
-        text += '\n\n' + '\n'.join(name for name in names if isinstance(name, str))
+    names = [name for file in (message.get('files') or []) if isinstance(file, dict)
+             for name in [file.get('title') or file.get('name')] if isinstance(name, str) and name]
     try:
         stamp = datetime.fromtimestamp(float(ts), timezone.utc).isoformat()
     except (ValueError, OverflowError, OSError):
         return None
-    return {'id': ts, 'text': text.strip(), 'self': message.get('user') == actor,
+    item = {'id': ts, 'text': text.strip(), 'self': message.get('user') == actor,
             'timestamp': stamp,
             'appSent': bool(message.get('app_id') or message.get('bot_id'))}
+    if names:
+        item['attachmentNames'] = names
+    return item
+
+
+def assistant_title(message):
+    """The name Slack's own History list gives an assistant thread."""
+    meta = message.get('assistant_app_thread')
+    title = meta.get('title') if isinstance(meta, dict) else None
+    return title.strip() if isinstance(title, str) else ''
 
 
 class SlackDirect:
@@ -164,6 +173,8 @@ class SlackDirect:
         self.stopped = False
         self.retry_min = 2.0
         self.retry_max = 30.0
+        # Each thread's latest line, keyed by root and kept until a newer reply.
+        self.latest_lines = {}
         if self.worker is not None:
             self.worker.on_stream('slack', self._on_worker_event)
 
@@ -389,10 +400,55 @@ class SlackDirect:
                 continue
             item = row(message, config['actor'])
             if item and message.get('thread_ts') in (None, '', item['id']):
-                threads.append({**item, 'replies': message.get('reply_count', 0),
-                                'lastReply': message.get('latest_reply') or item['id']})
+                latest = message.get('latest_reply')
+                thread = {**item, 'replies': message.get('reply_count', 0),
+                          'lastReply': latest if isinstance(latest, str) and TIMESTAMP.fullmatch(latest)
+                          else item['id']}
+                if title := assistant_title(message):
+                    thread['title'] = title
+                threads.append(thread)
+        self._add_latest_lines(config, threads)
         next_cursor = (result.get('response_metadata') or {}).get('next_cursor') or ''
         return {'threads': threads, 'next': next_cursor}
+
+    def _latest_line(self, config, root, latest):
+        result = slack_api(config['user'], 'conversations.replies', channel=config['channel'],
+                           ts=root, oldest=latest, inclusive='true', limit=2)
+        for message in result.get('messages') or []:
+            if isinstance(message, dict) and message.get('ts') == latest:
+                return row(message, config['actor'])
+        return None
+
+    def _add_latest_lines(self, config, threads, budget=4.0):
+        """Give each thread its latest reply, so the list can show where it stands.
+
+        Slack's history only carries the thread's first message, so this asks for
+        the newest reply of each thread that changed. Answers are kept by root and
+        reply, so a refresh only asks about threads with something new. A thread
+        Slack does not answer for in time simply has no latest line yet."""
+        wanted = [t for t in threads if t['lastReply'] != t['id']
+                  and self.latest_lines.get(t['id'], (None,))[0] != t['lastReply']]
+        if wanted:
+            pool = ThreadPoolExecutor(max_workers=4)
+            jobs = {pool.submit(self._latest_line, config, t['id'], t['lastReply']): t
+                    for t in wanted}
+            done, _ = wait(jobs, timeout=budget)
+            pool.shutdown(wait=False, cancel_futures=True)
+            for job in done:
+                thread = jobs[job]
+                try:
+                    line = job.result()
+                except SlackError:
+                    continue
+                if line is not None:
+                    self.latest_lines[thread['id']] = (thread['lastReply'], line)
+        for thread in threads:
+            cached = self.latest_lines.get(thread['id'])
+            if cached and cached[0] == thread['lastReply']:
+                line = cached[1]
+                names = line.get('attachmentNames') or []
+                thread['preview'] = line['text'] or ', '.join(names)
+                thread['previewSelf'] = line['self']
 
     def thread(self, root, cursor='', after=''):
         config = self.selected()

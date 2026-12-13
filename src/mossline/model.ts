@@ -599,3 +599,19 @@ export function waitMotion(id: string, elapsed: number) {
   const seed = Array.from(id).reduce((value, char) => (value * 31 + char.charCodeAt(0)) >>> 0, 0);
   return variants[((seed % variants.length) + (elapsed >= 12000 ? 1 : 0)) % variants.length];
 }
+
+/**
+ * Whether older messages went in above what was on screen, so the chat should
+ * hold your place. Usually they land before the first message; in a Slack
+ * thread the first message stays first and older replies land just under it,
+ * so a longer chat with the same newest message counts too.
+ */
+export function olderInserted(
+  previous: { first?: string; last?: string; count: number } | undefined,
+  ids: readonly string[],
+) {
+  if (!previous || !ids.length) return false;
+  if (previous.first !== undefined && previous.first !== ids[0] && ids.includes(previous.first))
+    return true;
+  return previous.last !== undefined && ids.at(-1) === previous.last && ids.length > previous.count;
+}

@@ -813,42 +813,36 @@ body {
 }
 .agent-workspace.mossline-slack {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   --mossline-agent-header-height: var(--sp-5);
 }
-.mossline-slack-header,
-.mossline-slack-thread-title,
-.mossline-slack-title {
+/* Each Slack column fades its own scroll edges, so the chat's top fade would
+   only wash out the column headings. */
+.agent-workspace.mossline-slack[data-home="true"]::after {
+  content: none;
+}
+.mossline-slack-thread-title {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
 }
-.mossline-slack-header {
-  justify-content: space-between;
-  min-height: var(--control-xl);
-  padding: var(--sp-2) var(--sp-4);
-  border-bottom: 1px solid var(--border-subtle);
-}
-.mossline-slack-header .mossline-back {
+.mossline-slack-list-header .mossline-back {
   display: none;
 }
-.mossline-slack-title {
-  flex: 1;
-  min-width: 0;
-  font-weight: var(--fw-medium);
-}
-.mossline-slack-state,
-.mossline-slack-row small {
+.mossline-slack-state {
   color: var(--muted-foreground);
   font-size: var(--fs-sm);
 }
-.mossline-slack-header .mossline-slack-state {
-  flex: none;
-}
 .mossline-slack-body {
   display: grid;
-  grid-template-columns: minmax(11rem, 30%) minmax(0, 1fr);
+  grid-template-columns: minmax(15rem, 34%) minmax(0, 1fr);
   min-height: 0;
+}
+.mossline-slack-body[data-list-hidden] {
+  grid-template-columns: minmax(0, 1fr);
+}
+.mossline-slack-threads[hidden] {
+  display: none;
 }
 .mossline-slack-threads {
   display: flex;
@@ -871,6 +865,7 @@ body {
 }
 .mossline-slack-filter {
   display: inline-flex;
+  margin-inline-start: auto;
   align-items: center;
   min-height: var(--control-sm);
   padding-inline: var(--sp-2);
@@ -894,35 +889,55 @@ body {
 .mossline-slack-list-empty {
   margin: var(--sp-2);
 }
+/* A thread reads like a chat in an inbox: its name and when it last moved,
+   then the latest line. */
 .sidebar-nav-item.mossline-slack-row {
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-1);
   height: auto;
   padding: var(--sp-2) var(--sp-3);
   text-align: start;
 }
-.mossline-slack-row-label {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
+.mossline-slack-row-top,
+.mossline-slack-row-bottom {
+  display: flex;
+  gap: var(--sp-2);
   min-width: 0;
-  gap: var(--sp-1);
 }
-.mossline-slack-row-label > span {
-  display: -webkit-box;
+.mossline-slack-row-top {
+  align-items: baseline;
+}
+.mossline-slack-row-bottom {
+  align-items: center;
+}
+/* Long titles and lines run out under a soft fade at the right edge instead
+   of ending in dots, the way a long name trails off in a chat list. */
+.mossline-slack-row-title,
+.mossline-slack-row-preview,
+.mossline-slack-thread-name {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  white-space: normal;
+  white-space: nowrap;
+  mask-image: linear-gradient(to right, #000 calc(100% - var(--sp-8)), transparent);
+}
+.mossline-slack-row[data-unread] .mossline-slack-row-title {
+  font-weight: var(--fw-medium);
+}
+.mossline-slack-row-time {
+  flex: none;
+  color: var(--muted-foreground);
+  font-size: var(--fs-xs);
+}
+.mossline-slack-row-preview {
+  color: var(--muted-foreground);
+  font-size: var(--fs-sm);
 }
 .mossline-slack-thread-title {
   padding: var(--sp-3) var(--sp-4);
   border-bottom: 1px solid var(--border-subtle);
 }
-.mossline-slack-thread-title strong {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.mossline-slack-thread-name {
   font-size: var(--fs-md);
   font-weight: var(--fw-medium);
 }
@@ -968,6 +983,10 @@ body {
   }
   .icon-button.mossline-slack-back {
     display: inline-flex;
+  }
+  /* Here the list and the thread take turns, so there is nothing to fold. */
+  .icon-button.mossline-slack-fold {
+    display: none;
   }
 }
 /* Two messages from an agent sit further apart than two paragraphs of one;
@@ -1021,12 +1040,21 @@ body {
   flex: 1 0 auto;
   margin: 0 0 calc(var(--mossline-composer-overlap) + var(--sp-2));
 }
-.mossline-older-history {
-  align-self: center;
-  margin-block: var(--sp-3);
-  text-align: center;
+/* Loads the next page as you scroll to the edge of a chat or list. Idle, it
+   is a hairline the browser can watch; loading, it shows the dot spinner. */
+.mossline-scroll-loader {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  padding-block: var(--sp-3);
   color: var(--muted-foreground);
   font-size: var(--fs-xs);
+  text-align: center;
+}
+.mossline-scroll-loader:empty {
+  height: 1px;
+  padding: 0;
 }
 .mossline-approval p {
   margin: var(--sp-2) var(--sp-3) var(--sp-3);
@@ -1442,7 +1470,7 @@ body {
     display: inline-flex;
     pointer-events: auto;
   }
-  .mossline-slack-header .mossline-back {
+  .mossline-slack-list-header .mossline-back {
     display: inline-flex;
   }
   .mossline-agent-header .mossline-back {

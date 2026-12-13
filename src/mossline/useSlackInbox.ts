@@ -4,7 +4,15 @@ import { localValue, type Message, type Mode, saveValue } from "./model";
 import { slackMarkdown, slackPlain } from "./slackFormat";
 import { inboxRequest } from "./useInbox";
 
-export type SlackThread = Message & { replies: number; lastReply: string };
+export type SlackThread = Message & {
+  replies: number;
+  lastReply: string;
+  /** Slack's own name for an assistant thread, when it has one. */
+  title?: string;
+  /** The thread's latest reply, and whether you sent it. */
+  preview?: string;
+  previewSelf?: boolean;
+};
 type Status = { ready: boolean; live: boolean; workspace?: string; manifest?: object };
 type List = { threads: SlackThread[]; next?: string };
 type SlackMessage = Message & { appSent?: boolean };
@@ -51,23 +59,29 @@ const sampleThreads: SlackThread[] = [
     self: true,
     timestamp: "2026-11-30T10:00:00Z",
     replies: 3,
-    lastReply: "4",
+    lastReply: "1796040000.000004",
+    preview:
+      "Mention the question they asked at the meetup and offer a short demo on a call flow they already use.",
   },
   {
     id: "2",
     text: "Can you pull together the competitor notes before tomorrow?",
     self: true,
     timestamp: "2026-11-29T10:00:00Z",
-    replies: 2,
-    lastReply: "5",
+    replies: 1,
+    lastReply: "1795950000.000005",
+    preview:
+      "I grouped the notes by setup time, pricing, and how each team measures successful calls.",
   },
   {
     id: "3",
     text: "What changed in the pilot checklist?",
     self: true,
     timestamp: "2026-11-28T10:00:00Z",
-    replies: 1,
-    lastReply: "6",
+    replies: 2,
+    lastReply: "1795860000.000006",
+    preview: "Good call. I'll own the handoff review.",
+    previewSelf: true,
   },
 ];
 const sampleReplies: Record<string, Message[]> = {
@@ -97,6 +111,7 @@ const sampleReplies: Record<string, Message[]> = {
       text: "We added a five-call dry run and set an owner for reviewing handoffs.",
       self: false,
     },
+    { id: "3b", text: "Good call. I'll own the handoff review.", self: true },
   ],
 };
 

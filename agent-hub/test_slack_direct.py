@@ -23,13 +23,14 @@ class SlackDirectTests(unittest.TestCase):
         reply = {'ts': REPLY, 'text': 'A threaded reply', 'user': 'U123'}
         with patch('slack_direct.slack_api', side_effect=[
             {'messages': [{**parent, 'reply_count': 2, 'latest_reply': REPLY}]},
+            {'messages': [parent, reply]},
             {'messages': [parent]},
             {'message': reply},
         ]) as api:
             self.assertEqual(self.slack.threads()['threads'][0]['id'], ROOT)
             self.assertEqual(self.slack.thread(ROOT)['messages'][0]['text'], 'Thread root')
             self.assertEqual(self.slack.send(ROOT, 'A threaded reply')['id'], REPLY)
-        history, send = api.call_args_list[1:]
+        history, send = api.call_args_list[2:]
         self.assertEqual(history.kwargs['channel'], DM)
         self.assertEqual(history.kwargs['ts'], ROOT)
         self.assertEqual(send.args[1], 'chat.postMessage')
@@ -38,6 +39,51 @@ class SlackDirectTests(unittest.TestCase):
         self.assertEqual(self.slack.updates(0)['events'], [
             {'thread': ROOT, 'incoming': False, 'ts': REPLY},
         ])
+
+    def test_thread_list_carries_slack_title_and_latest_line(self):
+        parent = {'ts': ROOT, 'text': 'New Assistant Thread', 'user': 'U999', 'thread_ts': ROOT,
+                  'reply_count': 3, 'latest_reply': REPLY,
+                  'assistant_app_thread': {'title': 'Plan the launch'}}
+        latest = {'ts': REPLY, 'text': 'Ship it *today*', 'user': 'U123'}
+
+        def api(token, method, **fields):
+            if method == 'conversations.history':
+                return {'messages': [parent]}
+            self.assertEqual(method, 'conversations.replies')
+            self.assertEqual(fields['oldest'], REPLY)
+            self.assertEqual(fields['inclusive'], 'true')
+            return {'messages': [parent, latest]}
+
+        with patch('slack_direct.slack_api', side_effect=api) as calls:
+            item = self.slack.threads()['threads'][0]
+            self.slack.threads()
+        self.assertEqual(item['title'], 'Plan the launch')
+        self.assertEqual(item['preview'], 'Ship it *today*')
+        self.assertTrue(item['previewSelf'])
+        # The latest line is fetched once per new reply, not on every refresh.
+        self.assertEqual([c.args[1] for c in calls.call_args_list].count('conversations.replies'), 1)
+
+    def test_thread_list_survives_a_failed_latest_line(self):
+        parent = {'ts': ROOT, 'text': 'Root', 'user': 'U999', 'thread_ts': ROOT,
+                  'reply_count': 1, 'latest_reply': REPLY}
+
+        def api(token, method, **fields):
+            if method == 'conversations.history':
+                return {'messages': [parent]}
+            raise SlackError('Slack is limiting history requests. Try again shortly.', 429)
+
+        with patch('slack_direct.slack_api', side_effect=api):
+            item = self.slack.threads()['threads'][0]
+        self.assertEqual(item['id'], ROOT)
+        self.assertNotIn('preview', item)
+
+    def test_files_arrive_as_attachments_not_text(self):
+        parent = {'ts': ROOT, 'text': 'See these', 'user': 'U999',
+                  'files': [{'name': 'tv-desktop.png'}, {'title': 'Receptionist page'}]}
+        with patch('slack_direct.slack_api', return_value={'messages': [parent]}):
+            message = self.slack.thread(ROOT)['messages'][0]
+        self.assertEqual(message['text'], 'See these')
+        self.assertEqual(message['attachmentNames'], ['tv-desktop.png', 'Receptionist page'])
 
     def test_only_authenticated_inbox_origin_can_post_to_a_thread(self):
         inbox = Inbox('http://127.0.0.1:4391', None, None, 'http://127.0.0.1:1421',

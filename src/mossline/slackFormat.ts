@@ -49,6 +49,45 @@ export function slackPlain(text: string) {
     .trim();
 }
 
+/** A thread's latest line for the list: plain words, emphasis marks dropped. */
+export function slackPreview(text: string) {
+  return slackPlain(
+    text.replace(/(^|[^\w*_~])([*_~])(?=\S)([^*_~\n]*?\S)\2(?=[^\w*_~]|$)/g, "$1$3"),
+  );
+}
+
+function startOfDay(date: Date) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+}
+
+/**
+ * When a thread last moved, from its Slack timestamp (seconds): the time today,
+ * "Yesterday", the weekday within the week, then the date.
+ */
+export function slackRowTime(ts: string, now = new Date()) {
+  const seconds = Number(ts);
+  if (!/^\d+(?:\.\d+)?$/.test(ts) || !Number.isFinite(seconds)) return "";
+  const date = new Date(seconds * 1000);
+  const days = Math.round((startOfDay(now) - startOfDay(date)) / 86_400_000);
+  if (days <= 0) return date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  if (days === 1) return "Yesterday";
+  if (days < 7) return date.toLocaleDateString("en-US", { weekday: "short" });
+  return date.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+  });
+}
+
+/**
+ * Whether a thread paused for over an hour between two messages, so a long
+ * Slack thread can show where one stretch of updates ends and the next begins.
+ */
+export function slackTimeBreak(previous: string, current: string) {
+  const gap = Date.parse(current) - Date.parse(previous);
+  return Number.isFinite(gap) && gap > 60 * 60 * 1000;
+}
+
 export function slackMarkdown(text: string) {
   const formatSegment = (segment: string) => {
     let out = tokens(
