@@ -1,0 +1,218 @@
+# One core for every agent: how Clovy connects today, and how to unify it
+
+Status: proposal, not decided. Written 2026-12-13.
+
+## Why
+
+Clovy only needs to do four things for each agent: sign the user in, read
+messages, send messages, and hear about new ones. Today it ships five runtimes
+and runs six processes to do that. The download is 198 MB and the installed
+app is about 368 MB, of which 365 MB is bundled runtimes. The goal is one
+small, unified layer that does those four things for every agent, keeps
+syncing when the window is closed, and is cheap to extend.
+
+## 1. How it works today
+
+```
+ React UI (WebKit webview, src/mossline)
+   │  fetch /api/*, long-polls, SSE /api/events          Tauri invoke (sign-in windows,
+   ▼                                                      Slack composer, mic, updates)
+ Agent Hub  (Python 3.13 stdlib, agent-hub/inbox_server.py, 127.0.0.1:4391)   ◄── Rust shell
+   ├─ iMessage ──── reads ~/Library/Messages/chat.db, sends with AppleScript
+   ├─ Fo ────────── HTTPS JSON to agent.api.wajo.ai (NDJSON reply stream)
+   ├─ Slack ─────── HTTPS to slack.com/api  +  Socket Mode WebSocket (in Node)
+   │                 send = a hidden Slack webview typing into the composer
+   ├─ Grok ──────── Node worker (bridge_worker.mjs) using the grokbot-core SDK
+   │                 Connect-JSON over HTTPS to api2.cursor.sh + streams, VNC proxy
+   └─ Dot ───────── local Matrix homeserver (Synapse, Python venv, :8396)
+                     └─ Beeper's chatgpt-dots Go bridge (:8397)
+                          └─ chatgpt.com/backend-api/messaging + /celsius/ws/user
+                     plus direct chatgpt.com/backend-api calls for history,
+                     profile, voice, computer, transcription
+```
+
+### What each piece costs
+
+| Piece | Why it exists | Shipped size | Running memory |
+|---|---|---|---|
+| Rust shell (Tauri) | window, sign-in webviews, mic, updates | ~10 MB | 17 MB |
+| Python 3.13 runtime + Agent Hub | the local API and every adapter | 92 MB | 87 MB |
+| Node binary + grokbot SDK | Grok SDK; WebSocket client for Slack and transcription | 115 MB + 4 MB | 23 MB |
+| Synapse (Matrix server, ~115 Python packages) | only so the Dot bridge has a Matrix server to talk to | 116 MB | 47 MB |
+| chatgpt-dots-clovy (Go) | sends and receives Dot messages | 37 MB | 24 MB |
+| **Total** | | **~368 MB** | **~200 MB + webview** |
+
+So 268 MB, and 94 MB of memory, exist only to move Dot and Grok messages. Dot
+goes through three hops (Python → Matrix server → Go bridge → ChatGPT) to make
+an HTTPS call and hold one WebSocket.
+
+### Per agent
+
+| Agent | Sign-in | Reads | Sends | Live updates | Could be plain HTTP? |
+|---|---|---|---|---|---|
+| iMessage | none (Full Disk Access) | SQLite chat.db | AppleScript | none, UI re-polls every 5 s | no, but it's local: SQLite + osascript |
+| Fo | PKCE in a webview, Keychain | HTTPS JSON | HTTPS, NDJSON stream | none, 20 to 60 s caches | yes, already is |
+| Slack | pasted tokens, Keychain | HTTPS | webview typing into Slack (a `chat.postMessage` path exists but is unused) | Socket Mode WebSocket | yes + one WebSocket |
+| Grok | browser login via SDK, Keychain | Connect-JSON over HTTPS | same | server stream, per account | yes (Connect-JSON is HTTPS + chunked JSON); the SDK is MIT |
+| Dot | webview cookies, device code, or Codex import | Matrix ← bridge ← chatgpt.com | same path | Matrix /sync ← bridge ← chatgpt.com WebSocket | yes: the bridge itself only calls `backend-api/messaging` and `/celsius/ws/user` |
+
+### What happens when you close the window
+
+Clovy quits. There is no menu bar item, so Agent Hub, Synapse, the bridge and
+the Node worker all stop. Nothing syncs and nothing notifies you until you open
+it again. Even with the window open but hidden, the UI stops its Dot and Grok
+polls. There is no shared message store either: each agent keeps its own JSON
+cache, so the UI always asks the network.
+
+### Already in the right direction
+
+`bridge_core.py` has a provider registry, one shared HTTP pool and one event
+stream, and `bridge_worker.mjs` folded seven Node scripts into one warm
+worker. That shape is right. The weight comes from the runtimes underneath it.
+
+## 2. What the unified layer has to do
+
+One **agent core** with the same small contract per agent:
+
+```
+sign_in / sign_out / status
+list_threads(cursor)      read_messages(thread, cursor)
+send(thread, text, files) → stream of reply events
+watch() → pushes new messages, typing, read state into one event stream
+```
+
+Around it, shared once instead of per agent:
+
+- **One local store** (SQLite): threads, messages, read markers, sync cursors.
+  The UI reads from the store, so it opens instantly and works offline, and
+  "unread" means the same thing everywhere.
+- **One event stream** to the UI (the SSE stream that exists today).
+- **One secrets layer** (Keychain), one HTTP client with a WebSocket, one log.
+- **One scheduler**: sockets for agents that push, polling with backoff for the
+  ones that don't, and file watching for iMessage instead of a 5 s poll.
+
+## 3. Where should that core live? Three options
+
+### A. In the app itself, written in Rust (recommended)
+
+The core is a module of the Tauri binary: `reqwest` + `tokio-tungstenite` for
+HTTPS and WebSockets, `rusqlite` for chat.db and the store,
+`security-framework` for Keychain, `osascript` for iMessage sends.
+
+- Shipped size: about 368 MB → **25 to 40 MB**. Memory: ~200 MB → ~40 to 60 MB.
+  Six processes → one.
+- One language for the whole back half. No interpreter to bundle or sign, no
+  child processes to start, babysit and kill.
+- Cost: the biggest rewrite. Agent Hub is about 10,000 lines of Python plus
+  1,500 of Node. Grok's protocol has to be ported from the SDK (MIT, readable
+  JS). Dot's has to be ported from what the Go bridge does against
+  `backend-api/messaging` and `/celsius/ws/user`.
+
+### B. Keep Python, drop Synapse, the Go bridge and Node
+
+Agent Hub talks to ChatGPT and Grok directly, with a small hand-written
+WebSocket client (Python's standard library has none).
+
+- Size: 368 MB → about **95 MB** (Python stays). Processes: six → two.
+- Less to rewrite: the adapters, routes and tests stay.
+- Keeps the second language and the bundled interpreter, and Python is the
+  weakest of the three at many long-lived sockets.
+
+### C. Move everything into one Node/TypeScript worker
+
+Use grokbot-core as is, and Node's built-in WebSocket.
+
+- Size: about **125 MB** (Node is the biggest single runtime). Processes: two.
+- Grok gets easiest. Everything else (iMessage, Fo, Slack, Dot) is ported anyway.
+
+Recommendation: **A**, done in stages (section 5), so the app keeps working the
+whole way and each stage removes one runtime. B is a sensible first half if
+you want the size win sooner: stages 1 to 3 below are the same either way.
+
+## 4. Running in the background
+
+Recommended behaviour, using macOS's normal patterns:
+
+- **Closing the window keeps Clovy running**, with a small menu bar icon
+  (unread count, Open Clovy, Quit). Quit stops everything.
+- **Notifications** for new replies, through the system notification center.
+  Clicking one opens that chat.
+- **Optional "Open at login"**, starting hidden in the menu bar.
+- In the background the core keeps its sockets open (Slack, Grok, Dot), polls
+  Fo with backoff, and watches chat.db for iMessage. Everything lands in the
+  local store, so the window opens with it all there.
+
+This belongs inside the app process, not in a separate daemon. A separate
+login daemon would survive a quit, but it adds a second process to sign,
+update and talk to, and the menu bar pattern covers the real need: "I closed
+the window, tell me when someone replies."
+
+## 5. Staged migration
+
+The Rust core takes over the same `/api/*` routes the UI calls today and passes
+any route it doesn't own yet to Agent Hub. The UI doesn't change during the
+move, and each stage can ship on its own.
+
+| Stage | What moves | What gets deleted | Win |
+|---|---|---|---|
+| 0 | Rust core skeleton: loopback API, local SQLite store, event stream, Keychain, forwarding to Agent Hub. Menu bar icon, close-keeps-running, notifications. | nothing | background sync and notifications |
+| 1 | Fo (pure HTTPS) | `wajo_fo.py` | proves the pattern |
+| 2 | Slack: HTTPS + Socket Mode in Rust; send with `chat.postMessage` | `slack_direct.py`, `slack_socket.mjs`, the Slack composer webview | one Node use gone |
+| 3 | iMessage: chat.db + AppleScript, file watching | `messages_mac.py` | no more 5 s polls |
+| 4 | Grok: port the Connect-JSON calls and streams from grokbot-core | `grok_*.py/.mjs`, `bridge_worker.mjs`, **Node (119 MB)** | |
+| 5 | Dot: call `backend-api/messaging` and `/celsius/ws/user` directly; keep the sign-in flows | `dot_matrix.py`, **Synapse (116 MB), Go bridge (37 MB)** | the biggest cut |
+| 6 | Move Clovy's extra Dot features (history, profile, voice, computer, transcription), sign-in, bug report | **Python (92 MB)**, Agent Hub | one process, ~30 MB app |
+
+Each stage keeps the existing tests for its routes passing against the new
+code, then deletes the old adapter.
+
+## 6. Risks and open questions
+
+- **Dot with no bridge and no web session: tested 2026-12-13.** The Go
+  bridge's source is public (github.com/beeper/chatgpt-dots, AGPL-3.0; the
+  ChatGPT client is `pkg/chatgpt`, about 2,000 lines). With the Codex
+  device-code OAuth token alone (no link-session, no session token),
+  chatgpt.com answered 200 to `GET /backend-api/tbo/primary`,
+  `GET /messaging/rooms/<room>`, `GET /messaging/rooms/<room>/messages` and
+  `GET /celsius/ws/user`, and `POST /messaging/rooms/<room>/messages` stored a
+  message with a matching `request_id`. Messages list oldest first.
+  **Rust spike, 2026-12-14** (`clovy-spikes/dot-direct`, outside this repo,
+  4.8 MB release binary, only crates already in `src-tauri/Cargo.lock`): a
+  fresh device-code sign-in with Clovy's own tokens, then one question to the
+  Dot. Live socket subscribed in 0.1 s (`wss://ws.chatgpt.com`, `connect` +
+  `subscribe` to `calpico-chatgpt-messaging`); the send POST took 8.2 s to
+  confirm; then `calpico-message-add`, read and read-receipt signals,
+  `calpico-is-responding-heartbeat` every ~1 s while Dot worked (this can
+  replace today's 2 s working-status polling), and Dot's reply as
+  `calpico-message-add` 6.3 s after the send. So the whole Dot message path
+  needs no bridge, no Matrix server and no web session: Dot sign-in can be
+  device code plus a standard refresh. Clovy must hold its own refresh token
+  rather than share `~/.codex/auth.json`, because OpenAI rotates refresh
+  tokens on use. Port from a written protocol description, not by
+  translating the AGPL code, since Clovy is MIT.
+- **Dot's protocol.** The Go bridge (mautrix-go based) is the only working
+  reference, and Clovy runs a patched build whose source isn't in this repo.
+  Stage 5 should start with a short spike: one account sends and receives
+  through `backend-api/messaging` + `/celsius/ws/user` with no bridge. If that
+  fails, keep the Go bridge for Dot, but talk to it directly and drop Synapse.
+  That alone saves 116 MB.
+- **Grok's protocol** is private to its SDK and may change with its versions.
+  Pin the tested SDK version, and port with a recorded set of request and
+  response fixtures.
+- **Slack sending as you.** Today's composer webview sends from your real Slack
+  session. `chat.postMessage` with your user token also sends as you; check it
+  looks the same in the thread before deleting the webview.
+- **Linux.** The deb/rpm builds use system Python today. The Rust core makes
+  Linux simpler, but iMessage stays macOS only.
+- **Rewrite risk.** Stage-by-stage with forwarding means there is never a
+  big-bang switch, and any stage can stop with Agent Hub still covering the rest.
+- This changes the app's shape for a long time, so record the decision as an
+  ADR once it's made.
+
+## 7. Decisions needed
+
+1. Which option: A (Rust in the app), B (slim Python), or C (Node).
+2. Background behaviour: menu bar + keep running on close + notifications, and
+   whether "Open at login" is on by default.
+3. Whether to start with stage 0 (background + store) or with the size win
+   (the Dot spike).
