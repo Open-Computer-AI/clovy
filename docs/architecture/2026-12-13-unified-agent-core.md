@@ -248,6 +248,16 @@ decision that changes what the user sees (such as dropping a feature).
 
 - Stage 0 slices 1 to 3: done (`0186e3da`, `55c660a5`, `193b52a5`,
   `cac42d95`, `3a3a7847`, `0d251833`).
+- Dot, findings (2026-12-14): live messages can be read from the same
+  `messaging/rooms/<room>/messages` endpoint the older pages use, so live and
+  older messages share one id scheme and one mapper (the Python
+  `project_history`). Sign-ins on this Mac: one device-code account (refresh
+  token in Keychain) and four window sign-ins whose only credential is the
+  bridge's web access token (about a day long) plus the session token. Checked
+  live: `GET chatgpt.com/api/auth/session` with the session token cookie
+  answers 200 with `accessToken` and a rotated `sessionToken`, no browser
+  challenge, so the core can renew those four itself and nobody signs in
+  again. The core imports them once from `bridge.db` and owns renewal after.
 
 ## 6. Risks and open questions
 
