@@ -6,7 +6,7 @@
 use std::convert::Infallible;
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use http_body_util::{channel::Channel, combinators::BoxBody, BodyExt, Full};
@@ -16,8 +16,10 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 
-type Body = BoxBody<Bytes, hyper::Error>;
+pub(crate) type Body = BoxBody<Bytes, hyper::Error>;
 type HubClient = Client<HttpConnector, Incoming>;
+
+use crate::dot::routes::{self, DotCore};
 
 /// How often the event stream says it is still there when nothing happens.
 const KEEPALIVE: Duration = Duration::from_secs(15);
@@ -104,8 +106,14 @@ pub fn watch_messages() {
 }
 
 /// Serves the window on `listener`, passing what Rust doesn't answer to
-/// Agent Hub on `hub_port`.
-pub fn start(listener: TcpListener, hub_port: u16) -> std::io::Result<()> {
+/// Agent Hub on `hub_port`. With `dot` (`CLOVY_DOT_CORE=1`) the core answers
+/// Dot's chat routes itself; without it every request is handled exactly as
+/// before the Dot port.
+pub fn start_with(
+    listener: TcpListener,
+    hub_port: u16,
+    dot: Option<Arc<DotCore>>,
+) -> std::io::Result<()> {
     let public = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
     tauri::async_runtime::spawn(async move {
@@ -118,9 +126,10 @@ pub fn start(listener: TcpListener, hub_port: u16) -> std::io::Result<()> {
                 continue;
             };
             let client = client.clone();
+            let dot = dot.clone();
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |request| {
-                    handle(request, client.clone(), public, hub_port)
+                    handle(request, client.clone(), public, hub_port, dot.clone())
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service)
@@ -136,6 +145,7 @@ async fn handle(
     client: HubClient,
     public: u16,
     hub_port: u16,
+    dot: Option<Arc<DotCore>>,
 ) -> Result<Response<Body>, Infallible> {
     if trace() {
         // The path only: queries can carry OAuth codes.
@@ -143,6 +153,19 @@ async fn handle(
     }
     if let Some(response) = answer(&request, public) {
         return Ok(response);
+    }
+    if let Some(dot) = dot {
+        match routes::claim(request.method(), request.uri().path()) {
+            None => {}
+            Some(routes::Claim::Status) => {
+                let response = forward(request, &client, hub_port).await;
+                return Ok(dot.with_statuses(response).await);
+            }
+            Some(claim) => {
+                let reply = dot.answer(request, claim, public, hub_port).await;
+                return Ok(routes::boxed(reply));
+            }
+        }
     }
     Ok(forward(request, &client, hub_port).await)
 }
@@ -303,7 +326,7 @@ mod tests {
     fn core(hub: u16) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        super::start(listener, hub).unwrap();
+        super::start_with(listener, hub, None).unwrap();
         port
     }
 

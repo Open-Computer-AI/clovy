@@ -860,6 +860,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
   // once while its timers slow to about a minute. `imessage` comes the moment
   // Messages writes to its database; `tick` comes every 10 s, and a hidden
   // window runs its usual sync on it, so every agent stays current when hidden.
+  // `status` comes when the core's Dot accounts change.
   useEffect(() => {
     if (mode !== "live" || !isTauri() || typeof EventSource === "undefined") return;
     const source = new EventSource("/api/core/events");
@@ -869,6 +870,8 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
         const parsed = JSON.parse(raw.data) as { events?: { topic?: string }[] };
         const topics = new Set(parsed.events?.map((event) => event.topic));
         if (topics.has("tick") && document.hidden) refreshConnections.current(false, true);
+        // A Dot account served by the core signed in, out or changed its label.
+        if (topics.has("status")) refreshConnections.current(false);
         if (topics.has("imessage")) {
           for (const id of providers.imessage.agents) refreshThread.current(id, true);
         }

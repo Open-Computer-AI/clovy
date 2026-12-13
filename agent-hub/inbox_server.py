@@ -53,6 +53,11 @@ NAMES = {
     'boardy': {'boardy', 'boardy boardman'},
 }
 AGENTS = (*NAMES, 'dot', 'grok')
+# What `--no-dot` turns away: every route that serves Dot's chats, accounts, sign-in or
+# features. Clovy's core answers the ported ones before they reach this service.
+NO_DOT_PATHS = re.compile(
+    r'/api/(?:messages/dot(?:-[a-f0-9]{24})?(?:/.*)?|dot/.*|dot(?:-[a-f0-9]{24})?/.*)'
+)
 # System Settings, Privacy and Security, Full Disk Access & Microphone.
 FULL_DISK_ACCESS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'
 MICROPHONE_ACCESS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'
@@ -279,8 +284,11 @@ STATIC_MIME = {
 class Inbox:
     def __init__(self, origin, grokbot, grok_agent, frontend_origin=None, mac_messages=None,
                  dot=None, nuncio=None, dot_native_key=None, slack=None, fo=None, dot_signin=None,
-                 grok_signin=None, open_url=None, static_dir=None, internal_host=None):
+                 grok_signin=None, open_url=None, static_dir=None, internal_host=None, no_dot=False):
         self.origin = origin
+        # Behind Clovy's core with CLOVY_DOT_CORE=1 the core serves Dot itself: this
+        # service then has no Dot at all, not even the legacy Beeper one.
+        self.no_dot = no_dot
         # Behind Clovy's core the window uses `origin`, and the core reaches this
         # service on its own private loopback address. Both are accepted.
         self.hosts = {urlsplit(origin).netloc, internal_host} - {None}
@@ -604,7 +612,9 @@ try {
                     if now - self.status_time < (4 if waiting else 12):
                         return self.status_cache
                 token = self.token
-            statuses = {agent: status('Connect Beeper', 'Open Connections to authorize Beeper Desktop.') for agent in (*NAMES, 'dot')}
+            legacy_dot = () if self.dot or self.no_dot else ('dot',)
+            statuses = {agent: status('Connect Beeper', 'Open Connections to authorize Beeper Desktop.')
+                        for agent in (*NAMES, *(() if self.no_dot else ('dot',)))}
             statuses['grok'] = status('Nuncio configured', ready=True) if self.grokbot else status('Set up Nuncio', 'Start the local service with a Nuncio CLI path to enable Grok Bot.')
             grok_bots = []
             if self.nuncio:
@@ -671,9 +681,9 @@ try {
                             statuses[agent] = status('Chat unresolved', detail)
                         else:
                             statuses[agent] = status('Connect iMessage', 'Add your iMessage account in Beeper Desktop.')
-                    if not self.dot:
+                    if legacy_dot:
                         statuses['dot'] = status('Connect Dot', 'Sign in under ChatGPT Dots in Beeper Desktop.')
-                    if not self.dot and len(dots) == 1:
+                    if legacy_dot and len(dots) == 1:
                         params = urlencode({'accountIDs': dots[0], 'limit': 10})
                         chats = beeper('/v1/chats?' + params, token=token)['items']
                         direct = [chat for chat in chats if chat.get('type') == 'single' and not chat.get('isReadOnly') and chat.get('accountID') == dots[0]]
@@ -686,12 +696,12 @@ try {
                     error.close()
                     new_chats.clear()
                     beeper_state = 'unavailable'
-                    for agent in (*NAMES, *(() if self.dot else ('dot',))):
+                    for agent in (*NAMES, *legacy_dot):
                         statuses[agent] = status('Beeper unavailable', 'Check that Beeper Desktop is running and reauthorize in Connections.')
                 except (URLError, TimeoutError, KeyError, ValueError, TypeError):
                     new_chats.clear()
                     beeper_state = 'unavailable'
-                    for agent in (*NAMES, *(() if self.dot else ('dot',))):
+                    for agent in (*NAMES, *legacy_dot):
                         statuses[agent] = status('Beeper unavailable', 'Check that Beeper Desktop is running and reauthorize in Connections.')
             if self.mac_messages:
                 try:
@@ -929,6 +939,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.headers.get('Host') not in self.inbox.hosts:
             self.json({'error': 'Open the inbox using its loopback URL.'}, 403)
+            return
+        if self.inbox.no_dot and NO_DOT_PATHS.fullmatch(url.path):
+            self.json({'error': 'This inbox route does not exist.'}, 404)
             return
         try:
             if self.command in ('GET', 'HEAD') and url.path == '/api/session':
@@ -1460,7 +1473,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.json(self.inbox.mac_messages.open_attachment(shared[1], shared[2]))
                     return
             found = re.fullmatch(r'/api/messages/([A-Za-z0-9_-]+)', url.path)
-            if found and (found[1] in AGENTS or (self.inbox.dot and DOT_ROUTE.fullmatch(found[1]))
+            if found and ((found[1] in AGENTS and not (self.inbox.no_dot and found[1] == 'dot')) or (self.inbox.dot and DOT_ROUTE.fullmatch(found[1]))
                           or (self.inbox.nuncio and GROK_ROUTE.fullmatch(found[1]))
                           or (self.inbox.fo and FO_CHAT.fullmatch(found[1]))):
                 if self.command == 'GET':
@@ -1613,6 +1626,8 @@ def main():
     parser.add_argument('--mac-messages', action='store_true', help='Use local Apple Messages for Instinct and Fo.')
     parser.add_argument('--static-dir', help='Serve a built frontend dist/ directory on the same origin.')
     parser.add_argument('--watch-stdin', action='store_true', help='Shut down when stdin reaches EOF (parent exited).')
+    parser.add_argument('--no-dot', action='store_true',
+                        help="Leave Dot to Clovy's core: no Synapse, bridge, re-link timer or Dot routes.")
     args = parser.parse_args()
     if args.frontend_origin and not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}', args.frontend_origin):
         parser.error('The frontend origin must be an exact http://127.0.0.1:PORT origin.')
@@ -1626,7 +1641,7 @@ def main():
         if native_key and node_bin and (ROOT / 'bridge_worker.mjs').is_file()
         else None
     )
-    dot = DotMatrix() if native_key else None
+    dot = DotMatrix() if native_key and not args.no_dot else None
     if native_key and not grokbot:
         grokbot = shutil.which(INSTALLED)
     nuncio = Nuncio(grokbot, args.grok_agent, worker=node_worker) if native_key and grokbot else None
@@ -1659,6 +1674,7 @@ def main():
             MacMessages() if args.mac_messages else None, dot, nuncio, native_key, slack, fo, signin,
             grok_signin, static_dir=args.static_dir,
             internal_host=f'127.0.0.1:{server.server_port}' if args.public_port else None,
+            no_dot=args.no_dot,
         )
         if node_worker is not None:
             inbox.hub.attach_worker(node_worker)

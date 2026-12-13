@@ -137,6 +137,24 @@ pub struct Sent {
     pub request_id: String,
 }
 
+/// A request body: JSON, or bytes with their own content type (a multipart upload).
+#[derive(Clone, Copy)]
+pub enum Body<'a> {
+    Json(&'a Value),
+    Raw {
+        content_type: &'a str,
+        bytes: &'a [u8],
+    },
+}
+
+/// A file ChatGPT keeps for a room: what `GET /messaging/rooms/<room>/files/<id>` says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomFile {
+    pub name: String,
+    pub mime_type: String,
+    pub download_url: String,
+}
+
 /// One account's backend-api.
 pub struct ChatGpt {
     http: reqwest::Client,
@@ -218,12 +236,26 @@ impl ChatGpt {
 
     /// `do`: one more try, after a second, for a read that met a 502 to 504.
     async fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, Error> {
-        match self.attempt(&method, path, body).await {
+        let raw = self
+            .call_raw(method, path, body.map(Body::Json), MAX_RESPONSE)
+            .await?;
+        serde_json::from_slice(&raw).map_err(|_| Error::Unexpected)
+    }
+
+    /// `call` for any body, answering the raw bytes (at most `limit`).
+    async fn call_raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Body<'_>>,
+        limit: usize,
+    ) -> Result<Vec<u8>, Error> {
+        match self.attempt(&method, path, body, limit).await {
             Err(Error::Upstream {
                 status: 502..=504, ..
             }) if method == Method::GET => {
                 tokio::time::sleep(self.retry_delay).await;
-                self.attempt(&method, path, body).await
+                self.attempt(&method, path, body, limit).await
             }
             other => other,
         }
@@ -234,21 +266,22 @@ impl ChatGpt {
         &self,
         method: &Method,
         path: &str,
-        body: Option<&Value>,
-    ) -> Result<Value, Error> {
+        body: Option<Body<'_>>,
+        limit: usize,
+    ) -> Result<Vec<u8>, Error> {
         let credentials = self
             .accounts
             .credentials(&self.login)
             .await
             .map_err(Error::SignIn)?;
-        match self.request(&credentials, method, path, body).await {
+        match self.request(&credentials, method, path, body, limit).await {
             Err(Error::Upstream { status: 401, .. }) => {
                 let renewed = self
                     .accounts
                     .renew_rejected(&self.login, &credentials.access_token)
                     .await
                     .map_err(Error::SignIn)?;
-                self.request(&renewed, method, path, body).await
+                self.request(&renewed, method, path, body, limit).await
             }
             other => other,
         }
@@ -259,8 +292,9 @@ impl ChatGpt {
         credentials: &Credentials,
         method: &Method,
         path: &str,
-        body: Option<&Value>,
-    ) -> Result<Value, Error> {
+        body: Option<Body<'_>>,
+        limit: usize,
+    ) -> Result<Vec<u8>, Error> {
         let mut request = self
             .http
             .request(method.clone(), format!("{}{path}", self.base))
@@ -272,10 +306,21 @@ impl ChatGpt {
             .header("X-OpenAI-Expected-Account-Id", &credentials.account)
             .header(ACCEPT, "application/json")
             .header(USER_AGENT, AGENT);
-        if let Some(body) = body {
-            request = request
-                .header(CONTENT_TYPE, "application/json")
-                .body(body.to_string());
+        match body {
+            Some(Body::Json(body)) => {
+                request = request
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(body.to_string());
+            }
+            Some(Body::Raw {
+                content_type,
+                bytes,
+            }) => {
+                request = request
+                    .header(CONTENT_TYPE, content_type)
+                    .body(bytes.to_vec());
+            }
+            None => {}
         }
         let response = request.send().await.map_err(|_| Error::Transport)?;
         let status = response.status().as_u16();
@@ -286,13 +331,12 @@ impl ChatGpt {
                 detail: detail(&raw, credentials),
             });
         }
-        let raw = read_limited(response, MAX_RESPONSE)
+        read_limited(response, limit)
             .await
             .map_err(|failure| match failure {
                 ReadFailure::TooLarge => Error::TooLarge,
                 ReadFailure::Transport => Error::Transport,
-            })?;
-        serde_json::from_slice(&raw).map_err(|_| Error::Unexpected)
+            })
     }
 
     /// `GET /tbo/primary`: the account's Dot.
@@ -400,12 +444,28 @@ impl ChatGpt {
         if length == 0 || length > TEXT_LIMIT {
             return Err(Error::BadText);
         }
+        self.post_message(room, json!({"content": {"text": text}}))
+            .await
+    }
+
+    /// Sends a message body (`content` and any of `reply_to`, `message_metadata`) with a new
+    /// request id, confirmed as [`ChatGpt::send`] confirms. Text may be empty only with files.
+    pub async fn post_message(&self, room: &str, mut body: Value) -> Result<Sent, Error> {
+        let text = body.pointer("/content/text").and_then(Value::as_str);
+        let files = body
+            .pointer("/content/attachments")
+            .and_then(Value::as_array)
+            .is_some_and(|files| !files.is_empty());
+        let length = text.map_or(0, |text| text.trim().chars().count());
+        if text.is_none() || length > TEXT_LIMIT || (length == 0 && !files) {
+            return Err(Error::BadText);
+        }
         let request_id = request_id();
-        let body = json!({
-            "content": {"text": text},
-            "request_id": request_id,
-            "idempotency_token": request_id,
-        });
+        let Some(fields) = body.as_object_mut() else {
+            return Err(Error::BadText);
+        };
+        fields.insert("request_id".into(), json!(request_id));
+        fields.insert("idempotency_token".into(), json!(request_id));
         let path = format!("/messaging/rooms/{}/messages", escape(room));
         match self.call(Method::POST, &path, Some(&body)).await {
             Ok(answer) => {
@@ -424,6 +484,132 @@ impl ChatGpt {
         }
     }
 
+    /// `POST /messaging/rooms/<room>/files`: uploads one file as multipart field `file` and
+    /// answers its file id.
+    pub async fn upload(
+        &self,
+        room: &str,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<String, Error> {
+        let boundary = format!("clovy-{}", super::accounts::random_hex(16));
+        let quoted: String = name
+            .chars()
+            .map(|c| match c {
+                '"' => "%22".to_string(),
+                '\\' => "%5C".to_string(),
+                c => c.to_string(),
+            })
+            .collect();
+        let mut form = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{quoted}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .into_bytes();
+        form.extend_from_slice(bytes);
+        form.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        let path = format!("/messaging/rooms/{}/files", escape(room));
+        let body = Body::Raw {
+            content_type: &content_type,
+            bytes: &form,
+        };
+        let raw = self
+            .call_raw(Method::POST, &path, Some(body), MAX_RESPONSE)
+            .await?;
+        let answer: Value = serde_json::from_slice(&raw).map_err(|_| Error::Unexpected)?;
+        let id = text(&answer, "id");
+        if id.is_empty() {
+            return Err(Error::Unexpected);
+        }
+        Ok(id.into())
+    }
+
+    /// `GET /messaging/rooms/<room>/files/<file id>`.
+    pub async fn file(&self, room: &str, file_id: &str) -> Result<RoomFile, Error> {
+        let path = format!(
+            "/messaging/rooms/{}/files/{}",
+            escape(room),
+            escape(file_id)
+        );
+        let answer = self.call(Method::GET, &path, None).await?;
+        let found = RoomFile {
+            name: text(&answer, "name").into(),
+            mime_type: text(&answer, "mime_type").into(),
+            download_url: text(&answer, "download_url").into(),
+        };
+        if found.download_url.is_empty() {
+            return Err(Error::Unexpected);
+        }
+        Ok(found)
+    }
+
+    /// The bytes behind a file's `download_url`, at most `limit`. ChatGPT's own storage path
+    /// (`/backend-api/estuary/...`) is read with this sign-in; any other address only when it
+    /// is ChatGPT's signed file storage (`https://*.oaiusercontent.com`), with no sign-in.
+    pub async fn download(&self, url: &str, limit: usize) -> Result<Vec<u8>, Error> {
+        let estuary = format!("{}/estuary/", self.base);
+        let path = if let Some(rest) = url.strip_prefix(&self.base) {
+            url.starts_with(&estuary).then(|| rest.to_string())
+        } else {
+            url.strip_prefix("/backend-api/estuary/")
+                .map(|rest| format!("/estuary/{rest}"))
+        };
+        if let Some(path) = path {
+            return self.call_raw(Method::GET, &path, None, limit).await;
+        }
+        if !signed_storage(url) {
+            return Err(Error::NotFound);
+        }
+        let response = self
+            .http
+            .get(url)
+            .header(USER_AGENT, AGENT)
+            .send()
+            .await
+            .map_err(|_| Error::Transport)?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(Error::Upstream {
+                status,
+                detail: String::new(),
+            });
+        }
+        read_limited(response, limit)
+            .await
+            .map_err(|failure| match failure {
+                ReadFailure::TooLarge => Error::TooLarge,
+                ReadFailure::Transport => Error::Transport,
+            })
+    }
+
+    /// `GET .../messages/<message>/elicitation?inspect=true`: the open request and the
+    /// `request_fingerprint` an answer must echo.
+    pub async fn elicitation(&self, room: &str, message: &str) -> Result<Value, Error> {
+        let path = format!(
+            "/messaging/rooms/{}/messages/{}/elicitation?inspect=true",
+            escape(room),
+            escape(message)
+        );
+        self.call(Method::GET, &path, None).await
+    }
+
+    /// `POST .../messages/<message>/elicitation/response`. Never repeated: an answer that
+    /// may have arrived is not sent twice.
+    pub async fn answer_elicitation(
+        &self,
+        room: &str,
+        message: &str,
+        body: &Value,
+    ) -> Result<Value, Error> {
+        let path = format!(
+            "/messaging/rooms/{}/messages/{}/elicitation/response",
+            escape(room),
+            escape(message)
+        );
+        self.call(Method::POST, &path, Some(body)).await
+    }
+
     /// `GET /celsius/ws/user`: the account's live socket, which must be ChatGPT's.
     pub async fn ws_url(&self) -> Result<String, Error> {
         let answer = self.call(Method::GET, "/celsius/ws/user", None).await?;
@@ -436,6 +622,18 @@ impl ChatGpt {
         }
         Ok(url.into())
     }
+}
+
+/// `https://<anything>.oaiusercontent.com/...` with no user, password or port.
+fn signed_storage(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.contains(['@', ':'])
+        && host.len() > ".oaiusercontent.com".len()
+        && host.to_ascii_lowercase().ends_with(".oaiusercontent.com")
+        && url.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// `verify` + `members`: the one Dot and the one human, who must be the signed-in user.

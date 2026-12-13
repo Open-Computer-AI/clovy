@@ -65,6 +65,68 @@ fn free_port() -> Result<u16, String> {
         .map_err(|e| format!("Could not find a local port for Agent Hub: {e}"))
 }
 
+/// `CLOVY_DOT_CORE=1`: the core serves Dot's chats itself and Agent Hub starts
+/// with `--no-dot`. Read once, when Clovy starts.
+static DOT_CORE: OnceLock<bool> = OnceLock::new();
+
+fn dot_core_on() -> bool {
+    *DOT_CORE.get_or_init(|| std::env::var("CLOVY_DOT_CORE").is_ok_and(|value| value == "1"))
+}
+
+/// Agent Hub's data folder for Dot, which the core takes over.
+fn dot_dir() -> Option<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    #[cfg(target_os = "macos")]
+    let support = home.join("Library/Application Support/Mossline");
+    #[cfg(not(target_os = "macos"))]
+    let support = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| home.join(".local/share"))
+        .join("mossline");
+    Some(support.join("dot"))
+}
+
+/// The core's Dot service, when the switch is on: it imports Agent Hub's Dot
+/// sign-ins once, then owns them.
+fn dot_core() -> Option<std::sync::Arc<dot::routes::DotCore>> {
+    use dot::accounts::{self, Accounts, Endpoints, Vault};
+    if !dot_core_on() {
+        return None;
+    }
+    let dir = dot_dir()?;
+    let mut folders = std::fs::DirBuilder::new();
+    folders.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut folders, 0o700);
+    let _ = folders.create(&dir);
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    let accounts = std::sync::Arc::new(Accounts::new(
+        Vault::new(accounts::system_secrets(&dir)),
+        accounts::http_client(),
+        Endpoints::live(home.join(".codex/auth.json")),
+        accounts::system_clock(),
+    ));
+    let service = dot::service::Service::new(
+        accounts,
+        accounts::http_client(),
+        dot::service::Config::live(dir),
+        Box::new(|| core::events().publish("status")),
+    );
+    // The dev frontend (Vite) is the one other origin Agent Hub takes writes from.
+    let origins = std::env::var("MOSS_FRONTEND_ORIGIN")
+        .ok()
+        .filter(|origin| {
+            origin
+                .strip_prefix("http://127.0.0.1:")
+                .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port > 0))
+        })
+        .into_iter()
+        .collect();
+    tauri::async_runtime::spawn(service.clone().boot());
+    Some(dot::routes::DotCore::new(service, origins))
+}
+
 /// In development the dev script runs Agent Hub on its own port and names
 /// both ports; the core then takes the window's port in front of it.
 fn start_dev_core() -> Result<(), String> {
@@ -79,7 +141,8 @@ fn start_dev_core() -> Result<(), String> {
     };
     let listener = TcpListener::bind(("127.0.0.1", window))
         .map_err(|e| format!("Could not open Clovy's port {window}: {e}"))?;
-    core::start(listener, hub).map_err(|e| format!("Could not start Clovy's core: {e}"))
+    core::start_with(listener, hub, dot_core())
+        .map_err(|e| format!("Could not start Clovy's core: {e}"))
 }
 
 fn hub_log_file() -> Option<std::fs::File> {
@@ -246,13 +309,17 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
     }
     #[cfg(target_os = "macos")]
     cmd.arg("--mac-messages");
+    if dot_core_on() {
+        cmd.arg("--no-dot");
+    }
     let child = cmd
         .spawn()
         .map_err(|e| format!("Could not start Clovy local service ({python}): {e}"))?;
     if let Ok(mut slot) = HUB_CHILD.lock() {
         *slot = Some(child);
     }
-    core::start(window, hub_port).map_err(|e| format!("Could not start Clovy's core: {e}"))?;
+    core::start_with(window, hub_port, dot_core())
+        .map_err(|e| format!("Could not start Clovy's core: {e}"))?;
     let _ = HUB_CONFIG.set(HubConfig { port, key });
     wait_for_hub(port)?;
     let url = format!("http://127.0.0.1:{port}/")
@@ -1077,6 +1144,7 @@ fn open_outside(url: Url) -> NewWindowResponse<tauri::Wry> {
 }
 
 fn main() {
+    dot_core_on();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .on_menu_event(|app, event| {

@@ -6,8 +6,10 @@
 //! for the rules here. The website-session renewal (`/api/auth/session` with the session
 //! cookie) is new: Python never renewed a window sign-in, the bridge did.
 //!
-//! Nothing here runs yet. The Python side still owns these sign-ins, and OpenAI rotates a
-//! refresh token on use, so a renewal from here now would sign Python out.
+//! These run only when Clovy starts with `CLOVY_DOT_CORE=1`: Agent Hub then starts with
+//! `--no-dot`, and the core imports Agent Hub's sign-ins once and owns them from then on.
+//! OpenAI rotates a refresh token on use, so once the core has renewed one, Agent Hub's copy
+//! no longer works; switching back means signing in again there.
 //!
 //! No token ever appears in an error, a log line or a `Debug` string.
 
@@ -998,15 +1000,161 @@ pub fn import_from_disk(
     links: &Path,
 ) -> Result<Import, AccountError> {
     let logins = bridge_logins(run.as_ref(), bridge_db)?;
+    // Without the Matrix room ids the old archive files only rebuild, so a failure here
+    // costs nothing more than that.
+    let portals = bridge_portals(run.as_ref(), bridge_db).unwrap_or_default();
     let old = Keychain::new(run, OLD_SERVICE);
-    Ok(import(&logins, &read_links(links), &old))
+    let mut found = import(&logins, &read_links(links), &old);
+    attach_matrix_rooms(&mut found.accounts, &portals);
+    Ok(found)
+}
+
+/// One row of the bridge's `portal` table: which Matrix room shows a ChatGPT room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Portal {
+    pub receiver: String,
+    pub id: String,
+    pub mxid: String,
+}
+
+/// Reads `portal` from `bridge.db` the way [`bridge_logins`] reads `user_login`.
+pub fn bridge_portals(run: &dyn Run, database: &Path) -> Result<Vec<Portal>, AccountError> {
+    let uri = format!("file:{}?immutable=1", uri_path(database));
+    let args = [
+        "-readonly",
+        "-json",
+        uri.as_str(),
+        "select receiver, id, mxid from portal",
+    ];
+    let output = match run.run(SQLITE, &args, None, Duration::from_secs(10)) {
+        Ok(Ran {
+            code: Some(0),
+            stdout,
+        }) => String::from_utf8_lossy(&stdout).into_owned(),
+        _ => return Err(AccountError::BridgeUnreadable),
+    };
+    if output.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Value = serde_json::from_str(&output).map_err(|_| AccountError::BridgeUnreadable)?;
+    let text = |row: &Value, key: &str| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    Ok(rows
+        .as_array()
+        .ok_or(AccountError::BridgeUnreadable)?
+        .iter()
+        .map(|row| Portal {
+            receiver: text(row, "receiver"),
+            id: text(row, "id"),
+            mxid: text(row, "mxid"),
+        })
+        .filter(|portal| !portal.id.is_empty() && portal.mxid.starts_with('!'))
+        .collect())
+}
+
+/// Adds `matrix_room` (the Matrix room the bridge showed a ChatGPT room in) to each room
+/// state: the portal of that ChatGPT room for this login, else the only portal of that room.
+/// Agent Hub keyed its on-disk archives by it, so the core keeps reading them.
+pub fn attach_matrix_rooms(accounts: &mut [Account], portals: &[Portal]) {
+    for account in accounts {
+        for (room, state) in account.rooms.iter_mut() {
+            let mine: Vec<&Portal> = portals
+                .iter()
+                .filter(|p| &p.id == room && p.receiver == account.login)
+                .collect();
+            let any: Vec<&Portal> = portals.iter().filter(|p| &p.id == room).collect();
+            let found = match (mine.as_slice(), any.as_slice()) {
+                ([one], _) | ([], [one]) => Some(one.mxid.clone()),
+                _ => None,
+            };
+            if let (Some(mxid), Some(fields)) = (found, state.as_object_mut()) {
+                fields.insert("matrix_room".into(), json!(mxid));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod matrix_rooms {
+    use super::*;
+
+    #[test]
+    fn each_room_gets_the_matrix_room_the_bridge_showed_it_in() {
+        let portal = |receiver: &str, id: &str, mxid: &str| Portal {
+            receiver: receiver.into(),
+            id: id.into(),
+            mxid: mxid.into(),
+        };
+        let account = |login: &str, rooms: &[&str]| Account {
+            login: login.into(),
+            kind: Kind::Web,
+            access_token: "t".into(),
+            expires: 0,
+            secret: None,
+            rooms: rooms
+                .iter()
+                .map(|r| (r.to_string(), json!({"profile": {}})))
+                .collect(),
+        };
+        let mut accounts = vec![account("L1", &["r1", "r2", "r3"]), account("L2", &["r1"])];
+        let portals = [
+            portal("L1", "r1", "!one:m"),
+            portal("L2", "r1", "!two:m"),
+            portal("", "r2", "!only:m"),
+            portal("L8", "r3", "!a:m"),
+            portal("L9", "r3", "!b:m"),
+        ];
+        attach_matrix_rooms(&mut accounts, &portals);
+        let room = |a: &Account, r: &str| a.rooms[r].get("matrix_room").cloned();
+        assert_eq!(room(&accounts[0], "r1"), Some(json!("!one:m")));
+        assert_eq!(room(&accounts[1], "r1"), Some(json!("!two:m")));
+        assert_eq!(room(&accounts[0], "r2"), Some(json!("!only:m")));
+        // Two other logins' portals: no guess.
+        assert_eq!(room(&accounts[0], "r3"), None);
+    }
+
+    #[test]
+    fn portals_are_read_read_only_and_keep_only_matrix_rooms() {
+        struct Rows;
+        impl Run for Rows {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                _: Option<&str>,
+                _: Duration,
+            ) -> std::io::Result<Ran> {
+                assert_eq!(program, SQLITE);
+                assert_eq!(args[0..2], ["-readonly", "-json"]);
+                assert!(args[2].starts_with("file:") && args[2].ends_with("?immutable=1"));
+                assert_eq!(args[3], "select receiver, id, mxid from portal");
+                let rows = json!([{"receiver": "L", "id": "r", "mxid": "!m:x"},
+                                  {"receiver": "L", "id": "r2", "mxid": null},
+                                  {"receiver": "L", "id": "", "mxid": "!n:x"}]);
+                Ok(Ran {
+                    code: Some(0),
+                    stdout: rows.to_string().into_bytes(),
+                })
+            }
+        }
+        let found = bridge_portals(&Rows, Path::new("/tmp/bridge.db")).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].receiver.as_str(), found[0].mxid.as_str()),
+            ("L", "!m:x")
+        );
+    }
 }
 
 // Renewal.
 
 /// rustls with ring, the provider the updater installs: reqwest is built without one.
 #[allow(deprecated)] // ring lacks post-quantum key exchange; the updater uses it all the same.
-fn install_provider() {
+pub(crate) fn install_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }

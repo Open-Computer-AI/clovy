@@ -287,6 +287,17 @@ pub fn older_cursor(page: &Page, before: &str) -> String {
 
 /// `project_history`: the messages these rows make, oldest first.
 pub fn project_history(state: &Value, rows: &[Value]) -> Result<Vec<Value>, Failure> {
+    project(state, rows, false)
+}
+
+/// The live window: the same mapping for the rows after `linked` (the ones older pages never
+/// show), where a question or confirmation still waiting for an answer is an `ask` card and
+/// each file carries the id `/api/<route>/file` opens it by.
+pub fn project_live(state: &Value, rows: &[Value]) -> Result<Vec<Value>, Failure> {
+    project(state, rows, true)
+}
+
+fn project(state: &Value, rows: &[Value], live: bool) -> Result<Vec<Value>, Failure> {
     let state = row_obj(state);
     let linked = match get(state, "linked").filter(|v| truthy(v)) {
         Some(value) => instant(value)?,
@@ -306,8 +317,9 @@ pub fn project_history(state: &Value, rows: &[Value]) -> Result<Vec<Value>, Fail
             Some(Value::String(id)) if !id.is_empty() => id,
             _ => continue,
         };
+        let after = created_key(row) > linked_key;
         if created(row).is_none()
-            || created_key(row) > linked_key
+            || after != live
             || get(fields, "deleted_at").is_some()
             || (account != dot && account != human)
             || seen.contains(id)
@@ -331,14 +343,23 @@ pub fn project_history(state: &Value, rows: &[Value]) -> Result<Vec<Value>, Fail
                 }
             }
         }
-        let mut card = history_card(row);
+        let mut card = if live {
+            live_card(row).or_else(|| history_card(row))
+        } else {
+            history_card(row)
+        };
         if let Some(found) = &card {
-            let prompt = found.get("prompt").and_then(Value::as_str).unwrap_or("");
-            let title = found.get("title").and_then(Value::as_str).unwrap_or("");
-            if prompt.is_empty() && title.is_empty() {
+            let words = |key: &str| found.get(key).and_then(Value::as_str).unwrap_or("");
+            let shown = format!("{}{}", words("prompt"), words("title"));
+            let shown = if shown.is_empty() && words("ask") == "owner" {
+                words("text").to_string()
+            } else {
+                shown
+            };
+            if shown.is_empty() {
                 card = None;
             } else {
-                text = format!("{prompt}{title}");
+                text = shown;
             }
         }
         if text.is_empty() && attachment {
@@ -366,6 +387,11 @@ pub fn project_history(state: &Value, rows: &[Value]) -> Result<Vec<Value>, Fail
                 message.insert("attachmentNames".into(), json!(names));
             }
         }
+        let files = raw_attachments.map_or(0, Vec::len);
+        if live && files > 0 {
+            let ids: Vec<String> = (0..files).map(|index| file_entry(id, index)).collect();
+            message.insert("attachmentIds".into(), json!(ids));
+        }
         if let Some(card) = card {
             message.insert("event".into(), card);
         }
@@ -373,6 +399,80 @@ pub fn project_history(state: &Value, rows: &[Value]) -> Result<Vec<Value>, Fail
     }
     result.sort_by_key(|pair| pair.0);
     Ok(result.into_iter().map(|(_, message)| message).collect())
+}
+
+/// The id the window opens a message's `index`th file with: the message's own id for the
+/// first, `#<index>` after it for the rest.
+pub fn file_entry(message: &str, index: usize) -> String {
+    if index == 0 {
+        format!("dot-history:{message}")
+    } else {
+        format!("dot-history:{message}#{index}")
+    }
+}
+
+/// The value an open question's `index`th option answers with.
+pub fn choice_value(index: usize) -> String {
+    format!("choice-{}", index + 1)
+}
+
+/// Whether a ChatGPT elicitation still waits for an answer.
+pub fn elicitation_open(elicitation: &Obj) -> bool {
+    let status = strip(text_of(elicitation.get("status"))).to_lowercase();
+    (status.is_empty() || status == "pending")
+        && get(elicitation, "tool_approval_response").is_none()
+}
+
+/// The card for a question or confirmation that is still open: `ask:'question'` with its
+/// options (an option picker without `selected`, or an elicitation with choices),
+/// `ask:'approval'` for a confirmation Clovy can answer, and `ask:'owner'` for one only
+/// ChatGPT can. None when the row has nothing open.
+pub fn live_card(row: &Value) -> Option<Value> {
+    let content = content_of(row_obj(row));
+    if let Some(elicitation) = obj(content.get("elicitation")) {
+        if !elicitation_open(elicitation) {
+            return None;
+        }
+        let asked = confirmation_question(row);
+        let question = strip(&asked).to_string();
+        if question.is_empty() {
+            return None;
+        }
+        if let Some(found) = choices(elicitation) {
+            let options: Vec<Value> = found
+                .iter()
+                .enumerate()
+                .map(|(index, (label, _))| json!({"label": label, "value": choice_value(index)}))
+                .collect();
+            return Some(json!({"type": "ask", "ask": "question", "prompt": question,
+                               "options": options, "multiSelect": false, "allowCustom": false,
+                               "skip": true}));
+        }
+        if binary(elicitation) {
+            let persist = tool_approval(elicitation).unwrap_or_default();
+            return Some(json!({"type": "ask", "ask": "approval", "title": question,
+                               "always": persist.iter().any(|p| p == "always"),
+                               "session": persist.iter().any(|p| p == "session")}));
+        }
+        return Some(json!({"type": "ask", "ask": "owner", "text": question}));
+    }
+    let (options, selected) = option_picker(row)?;
+    if selected.is_some() {
+        return None;
+    }
+    let prompt = strip(text_of(content.get("text")));
+    if prompt.is_empty() {
+        return None;
+    }
+    let options: Vec<Value> = options
+        .iter()
+        .enumerate()
+        .map(|(index, label)| json!({"label": label, "value": choice_value(index)}))
+        .collect();
+    Some(
+        json!({"type": "ask", "ask": "question", "prompt": prompt, "options": options,
+                "multiSelect": false, "allowCustom": false, "skip": false}),
+    )
 }
 
 /// What an older question (option picker or confirmation with choices) or confirmation asked,
