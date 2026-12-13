@@ -14,6 +14,7 @@ use tauri_plugin_updater::UpdaterExt;
 
 mod alerts;
 mod core;
+mod dot;
 mod tray;
 
 struct HubConfig {
