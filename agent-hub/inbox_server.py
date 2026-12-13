@@ -279,8 +279,11 @@ STATIC_MIME = {
 class Inbox:
     def __init__(self, origin, grokbot, grok_agent, frontend_origin=None, mac_messages=None,
                  dot=None, nuncio=None, dot_native_key=None, slack=None, fo=None, dot_signin=None,
-                 grok_signin=None, open_url=None, static_dir=None):
+                 grok_signin=None, open_url=None, static_dir=None, internal_host=None):
         self.origin = origin
+        # Behind Clovy's core the window uses `origin`, and the core reaches this
+        # service on its own private loopback address. Both are accepted.
+        self.hosts = {urlsplit(origin).netloc, internal_host} - {None}
         opener = 'open' if sys.platform == 'darwin' else 'xdg-open'
         self.open_url = open_url or (lambda url: subprocess.run([opener, url], check=False, timeout=10))
         self.static_dir = Path(static_dir).resolve() if static_dir else None
@@ -891,7 +894,6 @@ class Handler(BaseHTTPRequestHandler):
     def route(self):
         url = urlsplit(self.path)
         origin_parts = urlsplit(self.inbox.origin)
-        expected = origin_parts.netloc
         port = origin_parts.port
         host = self.headers.get('Host')
         if port and host == f'localhost:{port}':
@@ -925,7 +927,7 @@ class Handler(BaseHTTPRequestHandler):
                 Cross_Origin_Resource_Policy='same-origin',
             )
             return
-        if self.headers.get('Host') != expected:
+        if self.headers.get('Host') not in self.inbox.hosts:
             self.json({'error': 'Open the inbox using its loopback URL.'}, 403)
             return
         try:
@@ -1603,6 +1605,8 @@ class InboxServer(ThreadingHTTPServer):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=4391)
+    parser.add_argument('--public-port', type=int,
+                        help="The loopback port Clovy's core serves the window on, in front of this service.")
     parser.add_argument('--frontend-origin', help='Allow writes from one additional loopback frontend origin.')
     parser.add_argument('--grokbot', default=os.getenv('AGENT_HUB_GROKBOT') or shutil.which('grokbot'))
     parser.add_argument('--grok-agent', default=os.getenv('AGENT_HUB_GROK_AGENT'))
@@ -1650,9 +1654,11 @@ def main():
     with InboxServer(('127.0.0.1', args.port), Handler) as server:
         server_ref[0] = server
         inbox = Inbox(
-            f'http://127.0.0.1:{server.server_port}', grokbot, args.grok_agent, args.frontend_origin,
+            f'http://127.0.0.1:{args.public_port or server.server_port}', grokbot, args.grok_agent,
+            args.frontend_origin,
             MacMessages() if args.mac_messages else None, dot, nuncio, native_key, slack, fo, signin,
             grok_signin, static_dir=args.static_dir,
+            internal_host=f'127.0.0.1:{server.server_port}' if args.public_port else None,
         )
         if node_worker is not None:
             inbox.hub.attach_worker(node_worker)

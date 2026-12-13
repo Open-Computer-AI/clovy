@@ -420,6 +420,22 @@ class InboxTests(unittest.TestCase):
                         self.assertIn("connect-src 'self' wss://api.x.ai", response.call_args.kwargs['csp'])
             provider.assert_not_called()
 
+    def test_behind_clovys_core_it_also_answers_its_own_private_address(self):
+        inbox = Inbox('http://127.0.0.1:4391', None, None, internal_host='127.0.0.1:4393')
+        handler = Handler.__new__(Handler)
+        handler.server = type('Server', (), {'inbox': inbox})()
+        handler.command = 'GET'
+        handler.path = '/api/session'
+        for host, code in [('127.0.0.1:4391', 200), ('127.0.0.1:4393', 200), ('127.0.0.1:4394', 403)]:
+            with self.subTest(host=host):
+                handler.headers = {'Host': host}
+                with patch.object(handler, 'respond') as response, patch.object(handler, 'json') as refused:
+                    handler.route()
+                    if code == 200:
+                        self.assertEqual(response.call_args.args[0], 200)
+                    else:
+                        self.assertEqual(refused.call_args.args[1], 403)
+
     def test_second_loopback_frontend_gets_a_session_and_requires_exact_write_origin(self):
         frontend = 'http://127.0.0.1:1421'
         inbox = Inbox('http://127.0.0.1:4391', None, None, frontend)

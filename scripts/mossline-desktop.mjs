@@ -10,6 +10,8 @@ const scratch = join(root, ".mossline", "native");
 const target = join(root, ".mossline", "target");
 const site = "http://127.0.0.1:1421";
 const api = "http://127.0.0.1:4391";
+/** Agent Hub's own port in the desktop app, behind Clovy's core on 4391. */
+const hubPort = 4393;
 const python = process.env.MOSS_PYTHON || "python3";
 const service = resolve(root, process.env.MOSS_SERVICE || "agent-hub/inbox_server.py");
 const vite = join(root, "node_modules", "vite", "bin", "vite.js");
@@ -116,12 +118,23 @@ async function run() {
     );
     if (built || ending) return built || 1;
   }
-  const env = process.argv.includes("--browser")
+  const browser = process.argv.includes("--browser");
+  const env = browser
     ? process.env
-    : { ...process.env, MOSS_DOT_NATIVE_KEY: randomBytes(32).toString("hex") };
+    : {
+        ...process.env,
+        MOSS_DOT_NATIVE_KEY: randomBytes(32).toString("hex"),
+        // Clovy's core takes 4391 in front of Agent Hub on its own port.
+        MOSS_HUB_PORT: "4391",
+        MOSS_CORE_HUB_PORT: String(hubPort),
+      };
+  if (!browser) await checkPort(hubPort);
+  const hubArgs = browser
+    ? ["--port", "4391"]
+    : ["--port", String(hubPort), "--public-port", "4391"];
   const serve = managed(
     python,
-    ["-B", service, "--port", "4391", "--frontend-origin", site, "--mac-messages"],
+    ["-B", service, ...hubArgs, "--frontend-origin", site, "--mac-messages"],
     env,
   );
   const preview = managed(process.execPath, [
@@ -136,7 +149,8 @@ async function run() {
     if (!ending) throw new Error(`A local service exited before Clovy (${code}).`);
     return code;
   });
-  await Promise.race([services, Promise.all([ready(site), ready(`${api}/api/session`)])]);
+  const hub = browser ? api : `http://127.0.0.1:${hubPort}`;
+  await Promise.race([services, Promise.all([ready(site), ready(`${hub}/api/session`)])]);
   if (process.argv.includes("--browser")) {
     console.log(`Clovy in-app browser preview: ${site}`);
     return services;

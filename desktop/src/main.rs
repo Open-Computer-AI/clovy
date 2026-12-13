@@ -13,6 +13,7 @@ use tauri::{
 use tauri_plugin_updater::UpdaterExt;
 
 mod alerts;
+mod core;
 mod tray;
 
 struct HubConfig {
@@ -47,14 +48,37 @@ fn generate_native_key() -> Result<String, String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn pick_hub_port() -> u16 {
-    if TcpListener::bind(("127.0.0.1", 4391)).is_ok() {
-        return 4391;
-    }
+/// Takes the address the window loads: 4391 when free, so the window keeps
+/// its saved state, or any free loopback port.
+fn bind_window_port() -> Result<TcpListener, String> {
+    TcpListener::bind(("127.0.0.1", 4391))
+        .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
+        .map_err(|e| format!("Could not open a local port for Clovy: {e}"))
+}
+
+/// A free loopback port for Agent Hub, which sits behind Clovy's core.
+fn free_port() -> Result<u16, String> {
     TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|l| l.local_addr())
+        .and_then(|listener| listener.local_addr())
         .map(|addr| addr.port())
-        .unwrap_or(4391)
+        .map_err(|e| format!("Could not find a local port for Agent Hub: {e}"))
+}
+
+/// In development the dev script runs Agent Hub on its own port and names
+/// both ports; the core then takes the window's port in front of it.
+fn start_dev_core() -> Result<(), String> {
+    let port = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|&port| port > 0)
+    };
+    let (Some(window), Some(hub)) = (port("MOSS_HUB_PORT"), port("MOSS_CORE_HUB_PORT")) else {
+        return Ok(());
+    };
+    let listener = TcpListener::bind(("127.0.0.1", window))
+        .map_err(|e| format!("Could not open Clovy's port {window}: {e}"))?;
+    core::start(listener, hub).map_err(|e| format!("Could not start Clovy's core: {e}"))
 }
 
 fn hub_log_file() -> Option<std::fs::File> {
@@ -168,7 +192,12 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
         return Ok(None);
     }
     let key = generate_native_key()?;
-    let port = pick_hub_port();
+    let window = bind_window_port()?;
+    let port = window
+        .local_addr()
+        .map_err(|e| format!("Could not read Clovy's local port: {e}"))?
+        .port();
+    let hub_port = free_port()?;
     let runtime = resources.join("runtime");
     let bundled_python = runtime.join("python").join("bin").join("python3");
     let custom_python = std::env::var("MOSS_PYTHON")
@@ -186,6 +215,8 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
     cmd.arg("-B")
         .arg(&service)
         .arg("--port")
+        .arg(hub_port.to_string())
+        .arg("--public-port")
         .arg(port.to_string())
         .arg("--static-dir")
         .arg(&dist)
@@ -220,6 +251,7 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
     if let Ok(mut slot) = HUB_CHILD.lock() {
         *slot = Some(child);
     }
+    core::start(window, hub_port).map_err(|e| format!("Could not start Clovy's core: {e}"))?;
     let _ = HUB_CONFIG.set(HubConfig { port, key });
     wait_for_hub(port)?;
     let url = format!("http://127.0.0.1:{port}/")
@@ -937,8 +969,8 @@ async fn request_microphone_access() -> Result<String, String> {
         extern "C" {}
 
         use block2::RcBlock;
-        use objc2::runtime::{AnyClass, Bool};
         use objc2::msg_send;
+        use objc2::runtime::{AnyClass, Bool};
         use objc2_foundation::ns_string;
         use std::sync::{Arc, Mutex};
 
@@ -1038,9 +1070,7 @@ fn open_outside(url: Url) -> NewWindowResponse<tauri::Wry> {
         let opener = "/usr/bin/open";
         #[cfg(not(target_os = "macos"))]
         let opener = "xdg-open";
-        let _ = std::process::Command::new(opener)
-            .arg(url.as_str())
-            .spawn();
+        let _ = std::process::Command::new(opener).arg(url.as_str()).spawn();
     }
     NewWindowResponse::Deny
 }
@@ -1057,6 +1087,9 @@ fn main() {
         })
         .setup(|app| {
             let packaged_url = start_packaged_hub(app.handle())?;
+            if packaged_url.is_none() {
+                start_dev_core()?;
+            }
             // The main window is built here rather than from the config alone,
             // so it can hand outside links to the browser.
             let mut config = app
@@ -1151,9 +1184,15 @@ mod tests {
             json_text(reply, "url").as_deref(),
             Some("https://login.wajo.ai/?return_to=wajo%3A%2F%2Fauth")
         );
-        let long_url = format!("https://login.wajo.ai/?return_to=wajo%3A%2F%2Fauth&state={}", "a".repeat(380));
+        let long_url = format!(
+            "https://login.wajo.ai/?return_to=wajo%3A%2F%2Fauth&state={}",
+            "a".repeat(380)
+        );
         let compact = format!("\r\n\r\n{{\"url\":\"{long_url}\"}}");
-        assert_eq!(json_text(&compact, "url").as_deref(), Some(long_url.as_str()));
+        assert_eq!(
+            json_text(&compact, "url").as_deref(),
+            Some(long_url.as_str())
+        );
         assert_eq!(
             json_string("wajo://auth?code=a\"b\\c\n"),
             "\"wajo://auth?code=a\\\"b\\\\c\\u000a\""
