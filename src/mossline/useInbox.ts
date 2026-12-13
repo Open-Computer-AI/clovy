@@ -1,3 +1,4 @@
+import { isTauri } from "@tauri-apps/api/core";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DotWorkingStatus } from "./orbitState";
 import {
@@ -27,6 +28,7 @@ import {
   type Message,
   type Mode,
   type Pending,
+  providers,
   responses,
   sampleReplies,
   sampleThreads,
@@ -850,6 +852,25 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       closed = true;
       source?.close();
     };
+  }, [mode]);
+
+  // Clovy's core pushes an `imessage` event the moment Messages writes to its
+  // database. Network events reach a hidden window at once while its timers
+  // slow to about a minute, so this keeps iMessage chats current when hidden.
+  useEffect(() => {
+    if (mode !== "live" || !isTauri() || typeof EventSource === "undefined") return;
+    const source = new EventSource("/api/core/events");
+    source.addEventListener("update", (raw) => {
+      if (!(raw instanceof MessageEvent)) return;
+      try {
+        const parsed = JSON.parse(raw.data) as { events?: { topic?: string }[] };
+        if (!parsed.events?.some((event) => event.topic === "imessage")) return;
+        for (const id of providers.imessage.agents) refreshThread.current(id, true);
+      } catch {
+        // Ignore malformed frames.
+      }
+    });
+    return () => source.close();
   }, [mode]);
 
   async function loadOlderDot() {

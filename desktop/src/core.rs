@@ -5,16 +5,90 @@
 
 use std::convert::Infallible;
 use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
-use http_body_util::{combinators::BoxBody, BodyExt, Full};
+use http_body_util::{channel::Channel, combinators::BoxBody, BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{HeaderValue, CONTENT_TYPE, HOST};
+use hyper::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE, HOST};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 
 type Body = BoxBody<Bytes, hyper::Error>;
 type HubClient = Client<HttpConnector, Incoming>;
+
+/// How often the event stream says it is still there when nothing happens.
+const KEEPALIVE: Duration = Duration::from_secs(15);
+
+/// Events the core pushes to the window the moment they happen, over
+/// `/api/core/events`. Network events reach a hidden window at once, while
+/// its own timers slow to about a minute, so this is how a hidden window
+/// keeps up.
+#[derive(Clone)]
+pub struct Events(tokio::sync::broadcast::Sender<String>);
+
+impl Events {
+    pub fn new() -> Self {
+        Self(tokio::sync::broadcast::channel(64).0)
+    }
+
+    pub fn publish(&self, topic: &str) {
+        let update = serde_json::json!({ "events": [{ "topic": topic }] });
+        let _ = self.0.send(update.to_string());
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.0.subscribe()
+    }
+}
+
+/// The events every window connection hears.
+pub fn events() -> &'static Events {
+    static EVENTS: OnceLock<Events> = OnceLock::new();
+    EVENTS.get_or_init(Events::new)
+}
+
+/// Publishes `topic` whenever any of `paths` changes size or modified time,
+/// checking every `every`. A file it cannot read counts as unchanged.
+pub fn watch(paths: Vec<PathBuf>, topic: &'static str, events: Events, every: Duration) {
+    let stamp = move || -> Vec<Option<(SystemTime, u64)>> {
+        paths
+            .iter()
+            .map(|path| {
+                let meta = std::fs::metadata(path).ok()?;
+                Some((meta.modified().ok()?, meta.len()))
+            })
+            .collect()
+    };
+    tauri::async_runtime::spawn(async move {
+        let mut last = stamp();
+        loop {
+            tokio::time::sleep(every).await;
+            let now = stamp();
+            if now != last {
+                last = now;
+                events.publish(topic);
+            }
+        }
+    });
+}
+
+/// Tells the window when Messages writes to its database, so Instinct, Fo
+/// and Boardy refresh at once instead of on the window's next poll.
+pub fn watch_messages() {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let dir = PathBuf::from(home).join("Library/Messages");
+    watch(
+        vec![dir.join("chat.db"), dir.join("chat.db-wal")],
+        "imessage",
+        events().clone(),
+        Duration::from_secs(1),
+    );
+}
 
 /// Serves the window on `listener`, passing what Rust doesn't answer to
 /// Agent Hub on `hub_port`.
@@ -70,7 +144,8 @@ fn trace() -> bool {
 /// The routes Rust answers itself. Like Agent Hub, it only answers requests
 /// addressed to the window's own loopback origin.
 fn answer(request: &Request<Incoming>, public: u16) -> Option<Response<Body>> {
-    if request.method() != Method::GET || request.uri().path() != "/api/core" {
+    let path = request.uri().path();
+    if request.method() != Method::GET || !matches!(path, "/api/core" | "/api/core/events") {
         return None;
     }
     let host = HeaderValue::from_str(&format!("127.0.0.1:{public}")).ok()?;
@@ -79,6 +154,9 @@ fn answer(request: &Request<Incoming>, public: u16) -> Option<Response<Body>> {
             StatusCode::FORBIDDEN,
             r#"{"error":"Open Clovy from its loopback URL."}"#.into(),
         ));
+    }
+    if path == "/api/core/events" {
+        return Some(event_stream(events()));
     }
     let body = serde_json::json!({ "service": "clovy-core", "version": env!("CARGO_PKG_VERSION") });
     Some(json(StatusCode::OK, body.to_string()))
@@ -108,6 +186,43 @@ async fn forward(
             r#"{"error":"Clovy's local service is not responding."}"#.into(),
         ),
     }
+}
+
+/// A server-sent event stream of `events`, in the same shape as Agent Hub's
+/// `/api/events`: `connected` first, then an `update` per event.
+fn event_stream(events: &Events) -> Response<Body> {
+    use tokio::sync::broadcast::error::RecvError;
+
+    let mut updates = events.subscribe();
+    let (mut sender, body) = Channel::<Bytes>::new(8);
+    tokio::spawn(async move {
+        let connected = Bytes::from_static(b"event: connected\ndata: {}\n\n");
+        if sender.send_data(connected).await.is_err() {
+            return;
+        }
+        loop {
+            let frame = match tokio::time::timeout(KEEPALIVE, updates.recv()).await {
+                Ok(Ok(update)) => format!("event: update\ndata: {update}\n\n"),
+                Ok(Err(RecvError::Lagged(_))) => continue,
+                Ok(Err(RecvError::Closed)) => return,
+                Err(_) => ": keepalive\n\n".into(),
+            };
+            if sender.send_data(Bytes::from(frame)).await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut response = Response::new(body.map_err(|never| match never {}).boxed());
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store"),
+    );
+    response
 }
 
 fn json(status: StatusCode, body: String) -> Response<Body> {
@@ -242,6 +357,61 @@ mod tests {
         );
         let other = read_all(get(port, "/api/core", "evil.example"));
         assert!(other.starts_with("HTTP/1.1 403"), "{other}");
+    }
+
+    /// Reads from `stream` until `text` has arrived, or fails after 5 s.
+    fn read_until(stream: &mut TcpStream, text: &str) -> String {
+        let mut seen = String::new();
+        let mut buffer = [0u8; 1024];
+        while !seen.contains(text) {
+            let read = stream.read(&mut buffer).expect("timed out");
+            assert!(read > 0, "closed before {text:?}: {seen}");
+            seen.push_str(&String::from_utf8_lossy(&buffer[..read]));
+        }
+        seen
+    }
+
+    #[test]
+    fn it_pushes_published_events_to_the_window() {
+        let port = core(fake_hub());
+        let mut stream = get(port, "/api/core/events", &format!("127.0.0.1:{port}"));
+        let head = read_until(&mut stream, "event: connected");
+        assert!(head.contains("text/event-stream"), "{head}");
+        super::events().publish("test-topic");
+        let update = read_until(&mut stream, "test-topic");
+        assert!(update.contains("event: update"), "{update}");
+    }
+
+    #[test]
+    fn it_publishes_when_a_watched_file_changes() {
+        let dir = std::env::temp_dir().join(format!("clovy-core-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("chat.db-wal");
+        std::fs::write(&file, b"one").unwrap();
+        let events = super::Events::new();
+        let mut updates = events.subscribe();
+        super::watch(
+            vec![file.clone()],
+            "imessage",
+            events,
+            Duration::from_millis(50),
+        );
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            updates.try_recv().is_err(),
+            "published before anything changed"
+        );
+        std::fs::write(&file, b"one and two").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(update) = updates.try_recv() {
+                assert!(update.contains("imessage"), "{update}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "no event after the file changed");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

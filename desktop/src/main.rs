@@ -1090,6 +1090,8 @@ fn main() {
             if packaged_url.is_none() {
                 start_dev_core()?;
             }
+            #[cfg(target_os = "macos")]
+            core::watch_messages();
             // The main window is built here rather than from the config alone,
             // so it can hand outside links to the browser.
             let mut config = app
