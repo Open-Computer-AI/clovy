@@ -173,18 +173,29 @@ code, then deletes the old adapter.
    Quit (menu bar, app menu, Cmd+Q) still installs a downloaded update. The
    icon is the original app's template mark, stored as raw pixels so the
    shell needs no image decoder. No new crates.
-2. **Unread badge and notifications:** the window reports the unread total;
-   the menu bar item and Dock show it, and a new reply posts a system
-   notification that opens its chat. Uses `tauri-plugin-notification`
-   (already in `src-tauri/Cargo.lock`).
-3. **The core in front of Agent Hub:** a Rust loopback server takes over
-   `/api/*` and forwards every route to Agent Hub, so later stages can claim
-   routes one by one. It owns the event stream the window listens to.
+2. **Unread badge and notifications** (built 2026-12-14): the window reports
+   the unread total; the menu bar item and Dock show it, and a new reply posts
+   a system notification (via `mac-notification-sys`, in the vetted lock)
+   that opens its chat when clicked. It only notifies while Clovy is not the
+   app in front.
+3. **The core in front of Agent Hub** (built 2026-12-14): `desktop/src/core.rs`
+   owns the window's loopback port (4391 when free, so the window keeps its
+   origin and saved state) and Agent Hub moves to a private port behind it
+   (`--public-port`; it accepts both addresses). The core answers
+   `/api/core` and streams every other request through unchanged. Later
+   stages claim routes here one by one. `CLOVY_CORE_TRACE=1` prints each
+   request's method and path (never the query).
 4. **The local store:** SQLite for threads, messages, read markers and sync
    cursors, which the core fills and the window reads.
 5. **Background sync without the window:** the core keeps the agents' live
    connections and notifies from there, so sync no longer depends on the
    window's polling loops.
+
+**Measured 2026-12-14 with the core's trace:** visible, the window makes about
+34 requests a minute (Fo, Instinct and Boardy each every ~9 s). Hidden, it
+drops to roughly one poll a minute per chat; Slack's, Grok's and Dot's long
+polls keep running. So with the window closed, Fo and iMessage replies are
+noticed up to about a minute late until those agents move into the core.
 
 ## 6. Risks and open questions
 

@@ -50,10 +50,21 @@ async fn handle(
     public: u16,
     hub_port: u16,
 ) -> Result<Response<Body>, Infallible> {
+    if trace() {
+        // The path only: queries can carry OAuth codes.
+        eprintln!("core: {} {}", request.method(), request.uri().path());
+    }
     if let Some(response) = answer(&request, public) {
         return Ok(response);
     }
     Ok(forward(request, &client, hub_port).await)
+}
+
+/// `CLOVY_CORE_TRACE=1` prints each request's method and path, to see what
+/// the window asks for and how often.
+fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CLOVY_CORE_TRACE").is_ok_and(|value| value == "1"))
 }
 
 /// The routes Rust answers itself. Like Agent Hub, it only answers requests
