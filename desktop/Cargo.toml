@@ -31,6 +31,8 @@ tokio-tungstenite = { version = "=0.29.0", default-features = false, features = 
 futures-util = { version = "=0.3.32", default-features = false, features = ["sink"] }
 tokio-rustls = { version = "=0.26.6", default-features = false }
 rustls-platform-verifier = "=0.7.1"
+# The iMessage core reads link previews (NSKeyedArchiver plists): the version src-tauri locks.
+plist = "=1.9.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

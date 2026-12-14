@@ -17,6 +17,7 @@ mod core;
 mod dot;
 mod fo;
 mod grok;
+mod imessage;
 mod slack;
 mod tray;
 
