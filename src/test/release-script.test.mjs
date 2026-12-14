@@ -124,6 +124,18 @@ describe("pnpm release", () => {
     }
   });
 
+  it("empties the Linux bundle staging before Tauri reuses the cached target", () => {
+    // The target dir lives on a Docker volume shared by every release, and
+    // Tauri copies into an existing AppDir without emptying it, so runtimes
+    // removed long ago (Node, the Go dots binary, Synapse) kept shipping.
+    const source = readFileSync("scripts/package-linux-docker.mjs", "utf8");
+    const wipe = source.indexOf(
+      '"rm -rf /tmp/target/release/bundle/deb /tmp/target/release/bundle/appimage/Clovy.AppDir /tmp/target/release/bundle/appimage/*.AppImage"',
+    );
+    expect(wipe).toBeGreaterThan(-1);
+    expect(wipe).toBeLessThan(source.indexOf('"tauri build --config /work/tauri.conf.json --bundles deb"'));
+  });
+
   it("names the five installers", () => {
     expect(installerPaths("/r", "0.2.0")).toEqual([
       "/r/.mossline/release/dmg/Clovy_0.2.0_aarch64.dmg",
