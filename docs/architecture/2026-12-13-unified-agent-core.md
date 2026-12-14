@@ -280,6 +280,11 @@ stops and the user decides.
   typecheck and Biome clean; dev app and packaged app run with no Synapse or
   bridge process and the same Dots connected. macOS dmg 188 MiB to 99 MiB.
   Released as 0.2.5. Next: Grok (stage 4), which removes Node.
+- Grok, first half (G1 to G7 of the port contract) behind `CLOVY_GROK_CORE`
+  (`e4c8e623`): checked live 2026-12-14 with the switch on: the core read the
+  existing Grok sign-in, listed the bot, loaded 54 messages, ran the live feed,
+  and a test message got Grok's reply in about 10 s. 0.2.5 sizes: dmg 98 MiB,
+  app.tar.gz 81 MiB, amd64 deb 100 MiB.
 
 ## 6. Risks and open questions
 
