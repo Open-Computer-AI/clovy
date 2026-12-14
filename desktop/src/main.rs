@@ -15,6 +15,7 @@ use tauri_plugin_updater::UpdaterExt;
 mod alerts;
 mod core;
 mod dot;
+mod grok;
 mod tray;
 
 struct HubConfig {
@@ -118,6 +119,58 @@ fn dot_core(native_key: Option<String>) -> Result<std::sync::Arc<dot::routes::Do
     Ok(dot::routes::DotCore::new(service, origins, native_key))
 }
 
+/// `CLOVY_GROK_CORE=1` moves Grok's messages, sends and live feed into the core; Agent
+/// Hub then runs no Grok feed of its own (`--no-grok-feed`) and keeps every other Grok
+/// route. Read once, so the core and Agent Hub always agree.
+static GROK_CORE: OnceLock<bool> = OnceLock::new();
+
+fn grok_core_on() -> bool {
+    *GROK_CORE.get_or_init(|| std::env::var("CLOVY_GROK_CORE").is_ok_and(|value| value == "1"))
+}
+
+/// The core's Grok routes, when the switch is on.
+fn grok_core(
+    dot: &std::sync::Arc<dot::routes::DotCore>,
+) -> Option<std::sync::Arc<grok::routes::GrokCore>> {
+    use grok::accounts::{self, AppKeychain, CliStore, ExtraStore, Refresher, TokenSource};
+    use std::sync::Arc;
+    if !grok_core_on() {
+        return None;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    let support = dot_dir()?.parent()?.to_path_buf();
+    let mac = cfg!(target_os = "macos");
+    let run: Arc<dyn dot::accounts::Run> = Arc::new(dot::accounts::System);
+    let http = grok::wire::http_client();
+    let refresher = Refresher::new(http.clone(), &accounts::auth_base(), &accounts::client_id());
+    let primary = TokenSource::new(
+        Arc::new(CliStore::new(run.clone(), mac, &home)),
+        Some(Arc::new(AppKeychain::new(run.clone(), mac, &home))),
+        refresher.clone(),
+    );
+    let extra = Box::new(move |account: &str| {
+        let store = ExtraStore::new(run.clone(), mac, &home, account)?;
+        Some(TokenSource::new(Arc::new(store), None, refresher.clone()))
+    });
+    let config = grok::service::Config {
+        selector: std::env::var("AGENT_HUB_GROK_AGENT")
+            .ok()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Grok Bot".into()),
+        cache_path: support.join("grok").join("history-cache.json"),
+        accounts_path: support.join("grok").join("accounts.json"),
+        timing: grok::service::Timing::live(),
+        locale: grok::service::system_locale(),
+    };
+    let service = grok::service::Grok::new(
+        grok::wire::Wire::new(http, grok::wire::BACKEND),
+        grok::service::Accounts::new(primary, extra),
+        config,
+        Box::new(|| core::events().publish("status")),
+    );
+    Some(grok::routes::GrokCore::new(service, dot.clone()))
+}
+
 /// In development the dev script runs Agent Hub on its own port and names
 /// both ports; the core then takes the window's port in front of it.
 fn start_dev_core() -> Result<(), String> {
@@ -134,7 +187,9 @@ fn start_dev_core() -> Result<(), String> {
         .map_err(|e| format!("Could not open Clovy's port {window}: {e}"))?;
     // The dev script gives Agent Hub and the shell the same process secret.
     let native_key = active_hub().map(|(_, key)| key);
-    core::start_with(listener, hub, dot_core(native_key)?)
+    let dot = dot_core(native_key)?;
+    let grok = grok_core(&dot);
+    core::start_with(listener, hub, dot, grok)
         .map_err(|e| format!("Could not start Clovy's core: {e}"))
 }
 
@@ -302,13 +357,18 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
     }
     #[cfg(target_os = "macos")]
     cmd.arg("--mac-messages");
+    if grok_core_on() {
+        cmd.arg("--no-grok-feed");
+    }
     let child = cmd
         .spawn()
         .map_err(|e| format!("Could not start Clovy local service ({python}): {e}"))?;
     if let Ok(mut slot) = HUB_CHILD.lock() {
         *slot = Some(child);
     }
-    core::start_with(window, hub_port, dot_core(Some(key.clone()))?)
+    let dot = dot_core(Some(key.clone()))?;
+    let grok = grok_core(&dot);
+    core::start_with(window, hub_port, dot, grok)
         .map_err(|e| format!("Could not start Clovy's core: {e}"))?;
     let _ = HUB_CONFIG.set(HubConfig { port, key });
     wait_for_hub(port)?;

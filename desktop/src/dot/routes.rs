@@ -21,7 +21,7 @@ use super::service::{self, is_route, DotError, Service, Upload};
 pub type Reply = Response<Full<Bytes>>;
 type Body = crate::core::Body;
 
-fn full(bytes: Bytes) -> Body {
+pub(crate) fn full(bytes: Bytes) -> Body {
     Full::new(bytes).map_err(|never| match never {}).boxed()
 }
 
@@ -200,7 +200,7 @@ pub fn claim(method: &Method, path: &str) -> Option<Claim> {
 }
 
 /// A failure the window shows.
-struct Refusal(u16, String);
+pub(crate) struct Refusal(pub(crate) u16, pub(crate) String);
 
 impl From<DotError> for Refusal {
     fn from(error: DotError) -> Self {
@@ -208,7 +208,7 @@ impl From<DotError> for Refusal {
     }
 }
 
-fn refusal(status: u16, text: &str) -> Refusal {
+pub(crate) fn refusal(status: u16, text: &str) -> Refusal {
     Refusal(status, text.into())
 }
 
@@ -236,7 +236,7 @@ pub fn reply(status: u16, body: &Value) -> Reply {
     response
 }
 
-fn error_reply(Refusal(status, text): Refusal) -> Reply {
+pub(crate) fn error_reply(Refusal(status, text): Refusal) -> Reply {
     reply(status, &json!({ "error": text }))
 }
 
@@ -420,7 +420,7 @@ impl DotCore {
     }
 
     /// The request rules every claimed route meets before it is answered.
-    async fn admit(
+    pub(crate) async fn admit(
         &self,
         request: &Request<Incoming>,
         public: u16,
@@ -818,7 +818,7 @@ fn truthy(value: Option<&Value>) -> bool {
 }
 
 /// `GROK_ROUTE`: `grok-` and a UUID in lowercase hex.
-fn grok_route(agent: &str) -> bool {
+pub(crate) fn grok_route(agent: &str) -> bool {
     let Some(id) = agent.strip_prefix("grok-") else {
         return false;
     };
@@ -868,7 +868,7 @@ async fn read_exact(body: Incoming, size: usize) -> Option<Bytes> {
 }
 
 /// `read_body`: a JSON object of 1 to 70,000 bytes sent as `application/json`.
-async fn read_body(request: Request<Incoming>) -> Result<Map<String, Value>, Refusal> {
+pub(crate) async fn read_body(request: Request<Incoming>) -> Result<Map<String, Value>, Refusal> {
     read_json(request, JSON_LIMIT).await.map(|(_, body)| body)
 }
 
@@ -1506,7 +1506,7 @@ mod served {
             vec!["http://127.0.0.1:1421".into()],
             Some(NATIVE_KEY.into()),
         );
-        crate::core::start_with(listener, hub_port, core).unwrap();
+        crate::core::start_with(listener, hub_port, core, None).unwrap();
         Served {
             port,
             hub,

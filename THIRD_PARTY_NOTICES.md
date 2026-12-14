@@ -25,6 +25,13 @@ The original `engine.es.js` and its runtime chunk come from the published
 `thinking-orbs@0.3.2` package by Jakub Antalik. The MIT license is in
 `src/mossline/orbs/LICENSE`.
 
+## grokbot-core
+
+The Grok connector in Clovy's Rust core (`desktop/src/grok/`) ports logic from
+`grokbot-core` 0.5.1 (<https://github.com/Nuncio-hq/grokbot-cli>): the Connect
+wire, the transcript parser, the sign-in stores and token refresh. grokbot-core
+is licensed under the MIT License, Copyright (c) 2026 Nuncio.
+
 ## Agent icons
 
 The agent icons in `public/agent-icons/` identify their respective services.

@@ -425,7 +425,10 @@ class BridgeCoreTest(unittest.TestCase):
                 if method == 'grok.listAgents':
                     acct = params.get('accountId') or ''
                     if acct == extra_acct_id:
-                        return {'agents': [{'kind': 'agent', 'agentId': 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'name': 'Grok Work'}]}
+                        # The worker returns the backend's own rows: the kind is the wire enum.
+                        return {'agents': [
+                            {'kind': 'GROK_BOT_AGENT_KIND_AGENT', 'agentId': 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'name': 'Grok Work'},
+                            {'kind': 'GROK_BOT_AGENT_KIND_ROOM', 'agentId': 'cccccccc-cccc-cccc-cccc-cccccccccccc', 'name': 'A room'}]}
                     return {'agents': [{'kind': 'agent', 'agentId': 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', 'name': 'Grok Main'}]}
                 if method == 'grok.send':
                     return {'ok': True, 'sentAccount': params.get('accountId')}

@@ -36,6 +36,9 @@ CACHE = SUPPORT / 'grok' / 'history-cache.json'
 # Version 3 keeps calls, automation changes, notices, cards (open ones with what they ask),
 # files with the bot's own path, and bot links.
 CACHE_VERSION = 4
+# How many older pages a service without its own feed reads to find a card or file.
+ROW_SEARCH_PAGES = 40
+BOT_KINDS = ('agent', 'GROK_BOT_AGENT_KIND_AGENT')
 
 
 def clean_text(value, limit):
@@ -198,8 +201,12 @@ _ALL_ACCOUNTS = object()  # a feed 'closed' for every account (the worker died)
 
 class Nuncio:
     def __init__(self, executable, selector=None, cache_path=CACHE, *, worker=None, on_change=None,
-                 accounts_path=ACCOUNTS_FILE):
+                 accounts_path=ACCOUNTS_FILE, feed=True):
         self.executable = executable
+        # False when Clovy's core runs the Grok feed (--no-grok-feed): this service then
+        # neither watches nor writes the history cache, and reads rows it lacks from the
+        # cache the core writes, or from Grok.
+        self.feed_enabled = feed
         self.selector = selector or 'Grok Bot'
         self.worker = worker
         self.on_change = on_change
@@ -519,7 +526,9 @@ class Nuncio:
                         extra_agents = extra_raw.get('agents') if isinstance(extra_raw, dict) and isinstance(extra_raw.get('agents'), list) else []
                         count = 0
                         for row in extra_agents:
-                            if isinstance(row, dict) and row.get('kind') == 'agent' and row.get('agentId'):
+                            # The worker sends the backend's rows, whose kind is the wire enum;
+                            # the CLI's parsed rows say 'agent'.
+                            if isinstance(row, dict) and row.get('kind') in BOT_KINDS and row.get('agentId'):
                                 aid = row['agentId']
                                 if aid not in bots:
                                     bots[aid] = row.get('name') or 'Grok Bot'
@@ -564,7 +573,7 @@ class Nuncio:
                         self.restore_transcripts(bots)
                         for bot, transcript in self.transcripts.items():
                             self.publish(bot, {'entries': self.ordered_entries(transcript)})
-                    if self.node and bots:
+                    if self.node and bots and self.feed_enabled:
                         self.feed_key = object()
                         threading.Thread(target=self.watch, args=(tuple(bots), self.feed_key), daemon=True).start()
                 self.state = state
@@ -995,6 +1004,37 @@ class Nuncio:
         return next((row for row in rows if row.get('entryId') == entry_id),
                     self.older_rows.get(agent, {}).get(entry_id))
 
+    def _reload_cached(self, agent):
+        """Take one bot's rows from the history cache again (the core keeps it current)."""
+        saved = self.transcripts.pop(agent, None)
+        self.restore_transcripts({agent})
+        if agent not in self.transcripts and saved is not None:
+            self.transcripts[agent] = saved
+
+    def find_row(self, route, agent, entry_id):
+        """A row this service did not see: without its own feed, look in the core's cache,
+        then in Grok's pages, newest first. Never called holding self.lock."""
+        if self.feed_enabled:
+            return None
+        with self.lock:
+            self._reload_cached(agent)
+            row = self.known_row(agent, entry_id)
+        before = str(2 ** 63 - 1)
+        for _ in range(ROW_SEARCH_PAGES):
+            if row:
+                return row
+            try:
+                page = self.older(route, before)
+            except GrokError:
+                return None
+            seqs = [int(item['seq']) for item in page['entries'] if str(item.get('seq', '')).isdigit()]
+            with self.lock:
+                row = self.known_row(agent, entry_id)
+            if not seqs or not page['more'] or min(seqs) >= int(before):
+                return row
+            before = str(min(seqs))
+        return row
+
     def older(self, route, before):
         """One page of the conversation before seq `before`, oldest first."""
         if not (isinstance(before, str) and before.isascii() and before.isdigit()):
@@ -1019,6 +1059,7 @@ class Nuncio:
         with self.lock:
             agent = self.resolve(route)
             row = self.known_row(agent, entry_id)
+        row = row or self.find_row(route, agent, entry_id)
         ask = (row or {}).get('ask') if (row or {}).get('open') else None
         if not ask:
             raise GrokError('That card is no longer waiting for you.')
@@ -1051,7 +1092,8 @@ class Nuncio:
         """Download a file the bot posted or received, then open it (or show it in Finder)."""
         with self.lock:
             agent = self.resolve(route)
-            row = self.known_row(agent, entry_id) or {}
+            row = self.known_row(agent, entry_id)
+        row = row or self.find_row(route, agent, entry_id) or {}
         reply, raw = row.get('reply') or {}, row.get('raw') or {}
         path, name = (reply.get('path'), reply.get('fileName')) if reply.get('path') else (
             raw.get('file_path'), raw.get('file_name'))

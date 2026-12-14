@@ -288,6 +288,59 @@ class InboxTests(unittest.TestCase):
                     connector.resolve_card('grok', entry_id, action, 'x')
             self.assertEqual(run.call_count, 3)
 
+    def test_without_its_own_grok_feed_the_service_finds_rows_in_the_cores_cache_then_in_grok(self):
+        main = '11111111-1111-1111-1111-111111111111'
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = Path(scratch) / 'cache.json'
+            connector = Nuncio('/test/grokbot', cache_path=cache, feed=False)
+            connector.node = 'node'
+            connector.agent = main
+            connector.bots = {main: 'Grok Bot'}
+            card = {'seq': '9', 'entryId': 'q', 'kind': 'card', 'cardType': 'widget', 'open': True,
+                    'ask': {'type': 'question', 'prompt': 'Send it?', 'options': [], 'multiSelect': False,
+                            'allowCustom': True}}
+            # The core wrote the card after this service last read the cache.
+            cache.write_text(json.dumps({'version': 4, 'transcripts': {main: {
+                'cursor': {'generation': '0', 'afterUpdatedSeq': '9', 'sessionId': ''}, 'entries': [card]}}}))
+            with patch('grok_nuncio.subprocess.run') as run:
+                connector.resolve_card('grok', 'q', 'answer', 'Yes')
+                self.assertEqual(run.call_args.args[0][1], 'answer')
+            self.assertEqual(json.loads(cache.read_text())['transcripts'][main]['entries'], [card])
+
+            older = {'seq': '3', 'entryId': 'old', 'kind': 'card', 'cardType': 'widget', 'open': True,
+                     'ask': {'type': 'question', 'prompt': 'Old?', 'options': [], 'multiSelect': False,
+                             'allowCustom': True}}
+            pages = [{'more': True, 'entries': [{'seq': '8', 'entryId': 'n', 'kind': 'assistant-message',
+                                                  'content': 'Newer'}]},
+                     {'more': True, 'entries': [older]}]
+            with patch.object(connector, 'read', side_effect=[json.dumps(page).encode() for page in pages]) as read, \
+                    patch('grok_nuncio.subprocess.run') as run:
+                connector.resolve_card('grok', 'old', 'dismiss')
+                self.assertEqual([call.args[0]['beforeSeq'] for call in read.call_args_list],
+                                 [str(2 ** 63 - 1), '8'])
+                self.assertEqual(run.call_args.args[0][-1], '--dismiss')
+            with patch.object(connector, 'read', return_value=json.dumps({'more': False, 'entries': []}).encode()):
+                with self.assertRaisesRegex(GrokError, 'no longer waiting'):
+                    connector.resolve_card('grok', 'gone', 'dismiss')
+            # A service with its own feed never looks elsewhere.
+            fed = Nuncio('/test/grokbot', cache_path=cache)
+            fed.agent, fed.bots = main, {main: 'Grok Bot'}
+            with patch.object(fed, 'read') as read, self.assertRaises(GrokError):
+                fed.resolve_card('grok', 'q', 'answer', 'Yes')
+            read.assert_not_called()
+
+    def test_grok_feed_flag_keeps_the_service_from_watching(self):
+        main = '11111111-1111-1111-1111-111111111111'
+        with tempfile.TemporaryDirectory() as scratch:
+            connector = Nuncio('/test/grokbot', cache_path=Path(scratch) / 'cache.json', feed=False)
+            connector.node = 'node'
+            with patch.object(connector, 'call', return_value={'agents': [
+                    {'kind': 'agent', 'agentId': main, 'name': 'Grok Bot'}]}), \
+                    patch('grok_nuncio.threading.Thread') as thread:
+                connector.probe()
+            thread.assert_not_called()
+            self.assertEqual(connector.roster(), [{'id': 'grok', 'name': 'Grok Bot'}])
+
     def test_grok_files_download_only_the_bots_own_files_and_never_run_them(self):
         main = '11111111-1111-1111-1111-111111111111'
         connector = Nuncio('/test/grokbot')

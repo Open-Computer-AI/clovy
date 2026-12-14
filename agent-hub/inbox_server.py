@@ -1378,6 +1378,8 @@ def main():
     parser.add_argument('--grok-agent', default=os.getenv('AGENT_HUB_GROK_AGENT'))
     parser.add_argument('--mac-messages', action='store_true', help='Use local Apple Messages for Instinct and Fo.')
     parser.add_argument('--static-dir', help='Serve a built frontend dist/ directory on the same origin.')
+    parser.add_argument('--no-grok-feed', action='store_true',
+                        help="Clovy's core watches Grok and serves its messages; do not run a second feed.")
     parser.add_argument('--watch-stdin', action='store_true', help='Shut down when stdin reaches EOF (parent exited).')
     args = parser.parse_args()
     if args.frontend_origin and not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}', args.frontend_origin):
@@ -1394,7 +1396,8 @@ def main():
     )
     if native_key and not grokbot:
         grokbot = shutil.which(INSTALLED)
-    nuncio = Nuncio(grokbot, args.grok_agent, worker=node_worker) if native_key and grokbot else None
+    nuncio = Nuncio(grokbot, args.grok_agent, worker=node_worker,
+                    feed=not args.no_grok_feed) if native_key and grokbot else None
     grok_signin = GrokSignIn(grokbot, on_change=lambda: nuncio.check()) if nuncio else None
     slack = SlackDirect(worker=node_worker) if native_key else None
     fo = WajoFo() if native_key else None

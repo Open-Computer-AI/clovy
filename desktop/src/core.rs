@@ -20,6 +20,7 @@ pub(crate) type Body = BoxBody<Bytes, hyper::Error>;
 type HubClient = Client<HttpConnector, Incoming>;
 
 use crate::dot::routes::{self, DotCore};
+use crate::grok::{self, routes::GrokCore};
 
 /// How often the event stream says it is still there when nothing happens.
 const KEEPALIVE: Duration = Duration::from_secs(15);
@@ -107,7 +108,12 @@ pub fn watch_messages() {
 
 /// Serves the window on `listener`, answering Dot's routes with `dot` and
 /// passing what Rust doesn't answer to Agent Hub on `hub_port`.
-pub fn start_with(listener: TcpListener, hub_port: u16, dot: Arc<DotCore>) -> std::io::Result<()> {
+pub fn start_with(
+    listener: TcpListener,
+    hub_port: u16,
+    dot: Arc<DotCore>,
+    grok: Option<Arc<GrokCore>>,
+) -> std::io::Result<()> {
     let public = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
     tauri::async_runtime::spawn(async move {
@@ -121,9 +127,17 @@ pub fn start_with(listener: TcpListener, hub_port: u16, dot: Arc<DotCore>) -> st
             };
             let client = client.clone();
             let dot = dot.clone();
+            let grok = grok.clone();
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |request| {
-                    handle(request, client.clone(), public, hub_port, dot.clone())
+                    handle(
+                        request,
+                        client.clone(),
+                        public,
+                        hub_port,
+                        dot.clone(),
+                        grok.clone(),
+                    )
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service)
@@ -143,6 +157,7 @@ async fn handle(
     public: u16,
     hub_port: u16,
     dot: Arc<DotCore>,
+    grok: Option<Arc<GrokCore>>,
 ) -> Result<Response<Body>, Infallible> {
     if trace() {
         // The path only: queries can carry OAuth codes.
@@ -164,11 +179,43 @@ async fn handle(
             .headers_mut()
             .insert(READY_DOTS, HeaderValue::from(ready));
     }
+    if let Some(grok) = &grok {
+        let kind = request
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|t| t.to_str().ok())
+            .unwrap_or("");
+        if let Some(claim) = grok::routes::claim(request.method(), request.uri().path(), kind) {
+            let reply = grok.answer(request, claim, public, hub_port).await;
+            return Ok(routes::boxed(reply));
+        }
+    }
     match routes::claim(request.method(), request.uri().path()) {
-        None => Ok(forward(request, &client, hub_port).await),
-        Some(routes::Claim::Status) => {
+        None => {
+            let (method, path) = (request.method().clone(), request.uri().path().to_string());
             let response = forward(request, &client, hub_port).await;
-            Ok(dot.with_statuses(response).await)
+            let Some(grok) = &grok else {
+                return Ok(response);
+            };
+            if grok::routes::may_link(&method, &path) {
+                return Ok(grok.watch_link(response).await);
+            }
+            if response.status().is_success() && grok::routes::changes_grok(&method, &path) {
+                grok.grok().check();
+            }
+            Ok(response)
+        }
+        Some(routes::Claim::Status) => {
+            let force = request
+                .uri()
+                .query()
+                .is_some_and(|query| routes::query_value(Some(query), "refresh") == "1");
+            let response = forward(request, &client, hub_port).await;
+            let response = dot.with_statuses(response).await;
+            match &grok {
+                Some(grok) => Ok(grok.with_statuses(response, force).await),
+                None => Ok(response),
+            }
         }
         Some(claim) => {
             let reply = dot.answer(request, claim, public, hub_port).await;
@@ -335,7 +382,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let world = crate::dot::service::testing::world(false, |_| None);
         let dot = crate::dot::routes::DotCore::new(world.service.clone(), Vec::new(), None);
-        super::start_with(listener, hub, dot).unwrap();
+        super::start_with(listener, hub, dot, None).unwrap();
         port
     }
 

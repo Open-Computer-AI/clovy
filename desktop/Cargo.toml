@@ -21,6 +21,9 @@ reqwest = { version = "=0.13.4", default-features = false, features = ["rustls-n
 rustls = { version = "=0.23.49", default-features = false, features = ["ring"] }
 base64 = "=0.22.1"
 sha2 = "=0.10.9"
+# The Grok core opens the Grok Bot app's safeStorage token: the versions src-tauri locks.
+aes = "=0.8.4"
+sha1 = "=0.10.6"
 getrandom = "=0.3.4"
 # The Dot core's live socket: the websocket clovy-api locks (no TLS of its own), over the
 # tokio-rustls and platform verifier reqwest already brings.
