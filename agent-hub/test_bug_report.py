@@ -214,6 +214,7 @@ class RouteTests(unittest.TestCase):
                                ('x', ['Instinct (iMessage)']), ('65', ['Instinct (iMessage)']),
                                (None, ['Instinct (iMessage)'])):
             handler = self.handler(inbox, 'GET', '/api/report-bug/details')
+            handler.headers['X-Clovy-Messages-Ready'] = 'instinct'
             if header is not None:
                 handler.headers['X-Clovy-Dot-Ready'] = header
             with patch.object(handler, 'json') as reply, patch.object(Inbox, 'connections', return_value=found):
@@ -228,6 +229,7 @@ class RouteTests(unittest.TestCase):
         for header, agents in (('3', ['Grok ×3', 'Instinct (iMessage)']), ('0', ['Instinct (iMessage)']),
                                ('x', ['Instinct (iMessage)']), (None, ['Instinct (iMessage)'])):
             handler = self.handler(inbox, 'GET', '/api/report-bug/details')
+            handler.headers['X-Clovy-Messages-Ready'] = 'instinct'
             if header is not None:
                 handler.headers['X-Clovy-Grok-Ready'] = header
             with patch.object(handler, 'json') as reply, patch.object(Inbox, 'connections', return_value=found):
@@ -236,33 +238,35 @@ class RouteTests(unittest.TestCase):
 
     def test_the_report_lists_fo_when_clovy_core_names_ready_fo_chats(self):
         # The core serves Fo's account chats and names the ready ones; its header is the only
-        # source for them. The iMessage Fo is still this service's own.
+        # source for them.
         inbox = Inbox('http://127.0.0.1:4391')
         found = {'statuses': {'fo-abc': {'ready': True}, 'instinct': {'ready': True}}}
         for header, agents in (('2', ['Fo', 'Instinct (iMessage)']), ('0', ['Instinct (iMessage)']),
                                ('x', ['Instinct (iMessage)']), (None, ['Instinct (iMessage)'])):
             handler = self.handler(inbox, 'GET', '/api/report-bug/details')
+            handler.headers['X-Clovy-Messages-Ready'] = 'instinct'
             if header is not None:
                 handler.headers['X-Clovy-Fo-Ready'] = header
             with patch.object(handler, 'json') as reply, patch.object(Inbox, 'connections', return_value=found):
                 handler.route()
             self.assertEqual(reply.call_args.args[0]['agents'], agents, header)
+        # An iMessage Fo status from anywhere but the core's header is not counted.
         imessage = {'statuses': {'fo': {'ready': True}}}
         handler = self.handler(inbox, 'GET', '/api/report-bug/details')
         handler.headers['X-Clovy-Fo-Ready'] = '0'
         with patch.object(handler, 'json') as reply, patch.object(Inbox, 'connections', return_value=imessage):
             handler.route()
-        self.assertEqual(reply.call_args.args[0]['agents'], ['Fo'])
+        self.assertEqual(reply.call_args.args[0]['agents'], [])
 
     def test_the_report_takes_apple_messages_from_clovy_core_when_it_serves_them(self):
-        # With CLOVY_IMESSAGE_CORE=1 the core serves Instinct, Fo and Boardy over iMessage and
-        # names the ready ones; its header, even an empty one, replaces this service's statuses
-        # for those three. Without the header this service's own statuses count.
+        # Clovy's core serves Instinct, Fo and Boardy over iMessage and names the ready ones; its
+        # header, even an empty one, is the only source for those three. Without the header none
+        # of them counts, whatever this service's own statuses say.
         inbox = Inbox('http://127.0.0.1:4391')
         found = {'statuses': {'instinct': {'ready': True}, 'fo': {'ready': True}, 'slack': {'ready': True}}}
         for header, agents in (('instinct,boardy', ['Instinct (iMessage)', 'Boardy (iMessage)', 'Slack']),
                                ('fo', ['Fo', 'Slack']), ('', ['Slack']), ('nobody, fo ', ['Fo', 'Slack']),
-                               (None, ['Fo', 'Instinct (iMessage)', 'Slack'])):
+                               (None, ['Slack'])):
             handler = self.handler(inbox, 'GET', '/api/report-bug/details')
             if header is not None:
                 handler.headers['X-Clovy-Messages-Ready'] = header

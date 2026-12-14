@@ -343,6 +343,13 @@ uncommitted sits under `desktop/src/<stage>/`; gate it before committing.
   header. Not exercised live: turning Full Disk Access off and on, re-linking a chat
   (it rewrites the user's links file). Next: delete Agent Hub's iMessage code and the
   switch.
+- iMessage stage (stage 3): done. The core is the only iMessage path; the switch, Agent
+  Hub's `--mac-messages` flag, `messages_mac.py`, `local_files.py` and the Beeper client
+  are deleted (about 1,300 lines). Checked in the dev app with no switch: every
+  connection as before, 100 messages for each iMessage agent, Slack live. Agent Hub now
+  serves only its own plumbing (listed at the end of `ports/imessage-progress.md`).
+  Released as 0.2.8 so installs get the core for Fo, Slack and iMessage before stage 6.
+  Next: stage 6, move that plumbing into the core and delete Python and Agent Hub.
 
 ## 6. Risks and open questions
 

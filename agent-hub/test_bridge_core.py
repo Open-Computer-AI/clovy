@@ -2,9 +2,6 @@
 
 import io
 import json
-from pathlib import Path
-import struct
-import tempfile
 import threading
 import time
 import unittest
@@ -12,8 +9,6 @@ from unittest.mock import MagicMock, patch
 
 from bridge_core import BridgeHub, EventBus, HttpPool, HttpPoolError
 from inbox_server import Handler, Inbox
-from local_files import open_private_file
-from messages_mac import attributed_text
 
 
 class _FakeResponse:
@@ -259,32 +254,6 @@ class BridgeCoreTest(unittest.TestCase):
             self.assertIn('"topic": "status"', payload)
         finally:
             inbox.hub.stop_all()
-
-    def test_regression_streamtyped_large_lengths(self):
-        # 260-byte UTF-8 message uses 0x81 + uint16 LE (macOS Foundation NSArchiver format).
-        text_260 = 'Hello Clovy! ' * 20
-        raw_260 = text_260.encode('utf-8')
-        blob_260 = b'streamtyped\x00NSString\x01+\x81' + struct.pack('<H', len(raw_260)) + raw_260 + b'\x86\x84'
-        self.assertEqual(attributed_text(blob_260), text_260)
-
-        # 70,000-byte UTF-8 message uses 0x82 + uint32 LE.
-        text_70k = 'A' * 70000
-        raw_70k = text_70k.encode('utf-8')
-        blob_70k = b'streamtyped\x00NSString\x01+\x82' + struct.pack('<I', len(raw_70k)) + raw_70k + b'\x86\x84'
-        self.assertEqual(attributed_text(blob_70k), text_70k)
-
-    def test_regression_local_files_blocks_long_double_extension_bypass(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            opener = MagicMock()
-            opener.return_value = MagicMock(returncode=0)
-            evil_name = ('report-' + 'a' * 160) + '.pdf.command'
-            result = open_private_file(base, 'slot1', evil_name, b'#!/bin/sh\necho hi\n', opener=opener)
-            # Must NOT execute .command — must reveal in Finder (-R) and preserve .command suffix!
-            self.assertFalse(result['opened'])
-            self.assertTrue(result['name'].endswith('.command'))
-            open_calls = [c.args[0] for c in opener.call_args_list if c.args and c.args[0][0] == 'open']
-            self.assertTrue(any('-R' in cmd for cmd in open_calls))
 
     def test_microphone_access_and_unified_transcribe_router(self):
         import base64

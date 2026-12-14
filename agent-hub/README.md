@@ -13,7 +13,7 @@ python3 "$HOME/.codex/benchmarks/ram-guard.py" \
   --log /private/tmp/mossline-inbox-memory.csv -- python3 inbox_server.py
 ```
 
-Open `http://127.0.0.1:4391/`. Use **Connections → Authorize Beeper** with Beeper Desktop running and its local API enabled. Instinct and Fo use your existing iMessage chats. If Fo is unresolved, enter the number or email from its contact card. For Dot, add **ChatGPT Dots** in Beeper and sign into the ChatGPT account that owns your primary Dot.
+Open `http://127.0.0.1:4391/`. Agent Hub no longer serves any connection: Clovy's Rust core serves every connector, so this page shows no connection status of its own.
 
 ## Grok
 
@@ -23,11 +23,15 @@ Grok is not part of Agent Hub either. Clovy's Rust core (`desktop/src/grok/`) se
 
 Slack is not part of Agent Hub. Clovy's Rust core (`desktop/src/slack/`) serves every Slack route and runs the Socket Mode websocket, and reads the connection Agent Hub kept before (the Keychain item, or its file off macOS), so nobody connects again. Agent Hub has no Slack routes, socket or bridge entry.
 
-The service binds to loopback. It keeps Beeper approval and the Fo lookup in memory for the local session. **Disconnect Beeper** removes the local API approval without disconnecting iMessage from Beeper. Existing conversation history stays with the source connectors. This local version depends on Beeper and Apple Messages for iMessage.
+The service binds to loopback and keeps nothing about any connector.
+
+## iMessage
+
+Apple Messages (Instinct, Fo and Boardy over iMessage) is not part of Agent Hub. Clovy's Rust core (`desktop/src/imessage/`) reads `chat.db` read-only through `/usr/bin/sqlite3`, sends with `osascript`, serves `/api/messages/<agent>`, its attachments, `/api/target/<agent>` and the Full Disk Access opener, and merges the three agents' statuses. It reads the linked chats Agent Hub kept (`imessage.json`) and its attachment cache, so nobody links again. Off macOS the core answers the same "Connect Beeper" statuses Agent Hub did; Agent Hub has no Beeper client any more. Agent Hub's only iMessage input is the `X-Clovy-Messages-Ready` list the core adds to bug report requests.
 
 ## Fo
 
-Fo through your Fo account (Wajo) is not part of Agent Hub. Clovy's Rust core (`desktop/src/fo/`) serves every Fo account route, sign-in included, and reads the Fo sign-ins and chat data Agent Hub kept before, so nobody signs in again. Agent Hub keeps the iMessage Fo, and its only input about Fo accounts is the `X-Clovy-Fo-Ready` count the core adds to bug report requests.
+Fo through your Fo account (Wajo) is not part of Agent Hub. Clovy's Rust core (`desktop/src/fo/`) serves every Fo account route, sign-in included, and reads the Fo sign-ins and chat data Agent Hub kept before, so nobody signs in again. Agent Hub's only input about Fo accounts is the `X-Clovy-Fo-Ready` count the core adds to bug report requests.
 
 ## Dot
 

@@ -190,25 +190,12 @@ fn fo_core(
     Some(fo::routes::FoCore::new(service, dot.clone()))
 }
 
-/// `CLOVY_IMESSAGE_CORE=1` moves Apple Messages (Instinct, Fo and Boardy over iMessage) into
-/// the core; Agent Hub then runs without `--mac-messages`. Read once, so the core and Agent
-/// Hub always agree.
-static IMESSAGE_CORE: OnceLock<bool> = OnceLock::new();
-
-fn imessage_core_on() -> bool {
-    *IMESSAGE_CORE
-        .get_or_init(|| std::env::var("CLOVY_IMESSAGE_CORE").is_ok_and(|value| value == "1"))
-}
-
-/// The core's Apple Messages routes, when the switch is on. Linked chats are read where
+/// The core's Apple Messages routes, the only iMessage path. Linked chats are read where
 /// Agent Hub kept them (`imessage.json`), and Messages' own database is only ever opened
 /// read-only.
 fn imessage_core(
     dot: &std::sync::Arc<dot::routes::DotCore>,
 ) -> Option<std::sync::Arc<imessage::routes::ImessageRoutes>> {
-    if !imessage_core_on() {
-        return None;
-    }
     let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
     let support = dot_dir()?.parent()?.to_path_buf();
     let config = imessage::service::Config::live(&home, support, cfg!(target_os = "macos"));
@@ -406,13 +393,6 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
         // which can break system python3's shared libraries.
         #[cfg(target_os = "linux")]
         cmd.env_remove("LD_LIBRARY_PATH");
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // With CLOVY_IMESSAGE_CORE=1 the core serves Apple Messages and Agent Hub does not.
-        if !imessage_core_on() {
-            cmd.arg("--mac-messages");
-        }
     }
     let child = cmd
         .spawn()

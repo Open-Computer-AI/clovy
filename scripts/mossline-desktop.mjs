@@ -138,13 +138,7 @@ async function run() {
   const hubArgs = browser
     ? ["--port", "4391"]
     : ["--port", String(hubPort), "--public-port", "4391"];
-  // CLOVY_IMESSAGE_CORE=1 moves Apple Messages into Clovy's core, so Agent Hub does not read it.
-  const macMessages = !browser && process.env.CLOVY_IMESSAGE_CORE === "1" ? [] : ["--mac-messages"];
-  const serve = managed(
-    python,
-    ["-B", service, ...hubArgs, "--frontend-origin", site, ...macMessages],
-    env,
-  );
+  const serve = managed(python, ["-B", service, ...hubArgs, "--frontend-origin", site], env);
   const preview = managed(process.execPath, [
     vite,
     "--host",

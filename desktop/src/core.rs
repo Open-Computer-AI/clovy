@@ -120,7 +120,7 @@ struct Cores {
 }
 
 /// Serves the window on `listener`, answering Dot's, Grok's and the Fo account's routes with
-/// `dot`, `grok` and `fo`, Apple Messages' with `imessage` (when its switch is on), all of
+/// `dot`, `grok` and `fo`, Apple Messages' with `imessage`, all of
 /// Slack's routes with `slack`, and passing what Rust doesn't answer to Agent Hub on
 /// `hub_port`.
 pub fn start_with(
@@ -483,13 +483,13 @@ mod tests {
     fn it_passes_requests_through_with_the_windows_host() {
         let port = core(fake_hub());
         let host = format!("127.0.0.1:{port}");
-        let reply = read_all(get(port, "/api/messages/fo?limit=5", &host));
+        let reply = read_all(get(port, "/api/session?limit=5", &host));
         assert!(
             reply.starts_with("HTTP/1.") && reply.contains(" 200 OK"),
             "{reply}"
         );
         assert!(
-            reply.contains(&format!("GET /api/messages/fo?limit=5 HTTP/1.1 {host}")),
+            reply.contains(&format!("GET /api/session?limit=5 HTTP/1.1 {host}")),
             "{reply}"
         );
     }

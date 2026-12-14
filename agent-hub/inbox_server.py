@@ -2,7 +2,6 @@
 
 import argparse
 import base64
-import hashlib
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -14,17 +13,13 @@ import signal
 import subprocess
 import sys
 import threading
-import time
-from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import bug_report
-from bridge_core import BridgeHub, HttpPoolError, SHARED_HTTP_POOL
-from messages_mac import MacMessages, MessagesError
+from bridge_core import BridgeHub
 
 
 ROOT = Path(__file__).resolve().parent
-BEEPER = 'http://127.0.0.1:23373'
 STATIC = {
     '/': ('index.html', 'text/html'),
     '/inbox.css': ('inbox.css', 'text/css'),
@@ -34,60 +29,13 @@ STATIC = {
     '/orb.js': ('orb.js', 'text/javascript'),
     '/vendor/thinking-orbs/engine.js': ('vendor/thinking-orbs/engine.js', 'text/javascript'),
 }
-NAMES = {
-    'instinct': {'instinct', 'instinct ai'},
-    'fo': {'fo', 'fo by wajo', 'wajo fo', 'wajo'},
-    'boardy': {'boardy', 'boardy boardman'},
-}
-# System Settings, Privacy and Security, Full Disk Access & Microphone.
-FULL_DISK_ACCESS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'
 MICROPHONE_ACCESS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'
+
+
 class InboxError(Exception):
     def __init__(self, message, status=409):
         super().__init__(message)
         self.status = status
-
-
-def beeper(path, *, token=None, data=None, form=None):
-    headers = {'Accept': 'application/json'}
-    body = None
-    method = 'GET'
-    if data is not None:
-        headers['Content-Type'] = 'application/json'
-        body = json.dumps(data).encode()
-        method = 'POST'
-    if form is not None:
-        headers['Content-Type'] = 'application/x-www-form-urlencoded'
-        body = urlencode(form).encode()
-        method = 'POST'
-    if token:
-        headers['Authorization'] = 'Bearer ' + token
-    try:
-        code, _, raw = SHARED_HTTP_POOL.request(
-            BEEPER + path, method=method, headers=headers, body=body,
-            timeout=12, max_bytes=16 * 1024 * 1024,
-        )
-    except HttpPoolError as error:
-        if 'safety cap' in str(error):
-            raise InboxError('Beeper returned an unexpectedly large response.', 502) from None
-        raise URLError(str(error)) from error
-    if code >= 400:
-        raise HTTPError(BEEPER + path, code, f'HTTP {code}', {}, None)
-    if code >= 300:
-        raise URLError(f'Unexpected redirect HTTP {code}')
-    return json.loads(raw) if raw else {}
-
-
-def contact_id(value):
-    return re.sub(r'[().\s-]', '', value).casefold() if '@' not in value else value.strip().casefold()
-
-
-def status(label, detail='', ready=False):
-    return {'label': label, 'detail': detail, 'ready': ready}
-
-
-def message(text, identifier, outgoing, timestamp):
-    return {'text': text, 'id': identifier, 'self': outgoing, 'timestamp': timestamp}
 
 
 STATIC_MIME = {
@@ -110,7 +58,7 @@ STATIC_MIME = {
 
 
 class Inbox:
-    def __init__(self, origin, frontend_origin=None, mac_messages=None, native_key=None,
+    def __init__(self, origin, frontend_origin=None, native_key=None,
                  open_url=None, static_dir=None, internal_host=None):
         self.origin = origin
         # Behind Clovy's core the window uses `origin`, and the core reaches this
@@ -120,202 +68,19 @@ class Inbox:
         self.open_url = open_url or (lambda url: subprocess.run([opener, url], check=False, timeout=10))
         self.static_dir = Path(static_dir).resolve() if static_dir else None
         self.write_origins = {origin, frontend_origin} - {None}
-        self.mac_messages = mac_messages
         # The process secret the desktop shell sends with its sign-in steps.
         self.native_key = native_key
         self.session = secrets.token_urlsafe(32)
-        self.token = None
-        self.client_id = None
-        self.flow = None
-        self.fo_contact = ''
-        self.chats = {}
-        self.status_cache = None
-        self.status_time = 0
         self.lock = threading.RLock()
-        self.status_lock = threading.Lock()
         self.hub = BridgeHub()
-        if mac_messages:
-            self.hub.register(
-                'imessage', 'apple-messages-sqlite', ('chat', 'attachments', 'tapbacks'),
-                lambda: {'platform': sys.platform, 'available': True},
-            )
 
     def forget_status(self):
-        with self.lock:
-            self.status_cache = None
         self.hub.events.publish('status')
 
-    def connect_url(self):
-        state = secrets.token_urlsafe(24)
-        verifier = secrets.token_urlsafe(48)
-        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
-        redirect = self.origin + '/oauth/callback'
-        registration = beeper('/oauth/register', data={
-            'client_name': 'Mossline', 'redirect_uris': [redirect], 'grant_types': ['authorization_code'],
-            'response_types': ['code'], 'token_endpoint_auth_method': 'none',
-        })
-        client = registration['client_id']
-        with self.lock:
-            self.flow = (state, verifier, redirect, client, time.monotonic() + 300)
-        query = urlencode({'response_type': 'code', 'client_id': client, 'redirect_uri': redirect,
-                           'scope': 'read write', 'state': state, 'code_challenge': challenge,
-                           'code_challenge_method': 'S256'})
-        return BEEPER + '/oauth/authorize?' + query
-
-    def finish_connection(self, params):
-        with self.lock:
-            flow = self.flow
-            if not flow or time.monotonic() > flow[4] or not secrets.compare_digest(flow[0], params.get('state', [''])[0]):
-                raise InboxError('Start a new Beeper authorization from Connections.', 400)
-            self.flow = None
-            if 'code' not in params:
-                raise InboxError('Beeper authorization was declined.', 403)
-            _, verifier, redirect, client, _ = flow
-        token = beeper('/oauth/token', form={
-            'grant_type': 'authorization_code', 'client_id': client, 'redirect_uri': redirect,
-            'code_verifier': verifier, 'code': params['code'][0],
-        })['access_token']
-        self.disconnect()
-        with self.lock:
-            self.client_id = client
-            self.token = token
-            self.status_cache = None
-
-    def disconnect(self):
-        with self.lock:
-            token, client_id = self.token, self.client_id
-            self.token = self.client_id = self.status_cache = None
-            self.chats.clear()
-        if token:
-            try:
-                beeper('/oauth/revoke', form={'token': token, 'token_type_hint': 'access_token',
-                                                'client_id': client_id})
-            except HTTPError as error:
-                error.close()
-            except (URLError, TimeoutError, OSError):
-                # Discard local access even when the desktop authority cannot be reached.
-                pass
-
-    def search_imessage(self, agent, accounts):
-        exact = self.fo_contact if agent == 'fo' else ''
-        search = exact or agent
-        query = [('query', search), ('type', 'single'), ('limit', 40)]
-        query.extend(('accountIDs', item) for item in accounts)
-        results = beeper('/v1/chats/search?' + urlencode(query), token=self.token)['items']
-        matches = set()
-        for chat in results:
-            if chat.get('accountID') not in accounts or chat.get('type') != 'single' or chat.get('isReadOnly'):
-                continue
-            others = [p for p in (chat.get('participants') or {}).get('items', []) if not p.get('isSelf')]
-            if exact:
-                values = [chat.get('title'), (chat.get('localChatID') or '').split(';')[-1]]
-                values.extend(person.get(key) for person in others for key in ('phoneNumber', 'email', 'username'))
-                found = any(contact_id(value) == exact for value in values if value)
-            else:
-                labels = [chat.get('title'), *(person.get('fullName') for person in others)]
-                found = any(value.strip().casefold() in NAMES[agent] for value in labels if value)
-            if found:
-                matches.add(chat['id'])
-        return matches.pop() if len(matches) == 1 else None
-
     def connections(self, force=False):
-        with self.status_lock:
-            now = time.monotonic()
-            with self.lock:
-                if not force and self.status_cache is not None:
-                    waiting = any(state['label'] in {'Checking', 'Starting'}
-                                  for state in self.status_cache['statuses'].values())
-                    if now - self.status_time < (4 if waiting else 12):
-                        return self.status_cache
-                token = self.token
-            statuses = {agent: status('Connect Beeper', 'Open Connections to authorize Beeper Desktop.')
-                        for agent in NAMES}
-            beeper_state = 'unauthorized'
-            new_chats = {}
-            if token:
-                try:
-                    accounts = beeper('/v1/accounts', token=token)
-                    beeper_state = 'connected'
-                    imessage = []
-                    for account in accounts:
-                        if account.get('status') != 'connected':
-                            continue
-                        connector = (account.get('bridge') or {}).get('type') or ''
-                        descriptor = f'{account.get("network", "")} {connector}'.casefold()
-                        if 'imessage' in descriptor:
-                            imessage.append(account['accountID'])
-                    for agent in () if self.mac_messages else NAMES:
-                        chat = self.search_imessage(agent, imessage) if imessage else None
-                        if chat:
-                            new_chats[agent] = chat
-                            statuses[agent] = status('Connected', ready=True)
-                        elif imessage:
-                            detail = ('Open Connections and enter the contact from Fo’s iMessage chat.'
-                                      if agent == 'fo' else f'Confirm that your existing {agent.title()} chat appears in Beeper.')
-                            statuses[agent] = status('Chat unresolved', detail)
-                        else:
-                            statuses[agent] = status('Connect iMessage', 'Add your iMessage account in Beeper Desktop.')
-                except HTTPError as error:
-                    error.close()
-                    new_chats.clear()
-                    beeper_state = 'unavailable'
-                    for agent in NAMES:
-                        statuses[agent] = status('Beeper unavailable', 'Check that Beeper Desktop is running and reauthorize in Connections.')
-                except (URLError, TimeoutError, KeyError, ValueError, TypeError):
-                    new_chats.clear()
-                    beeper_state = 'unavailable'
-                    for agent in NAMES:
-                        statuses[agent] = status('Beeper unavailable', 'Check that Beeper Desktop is running and reauthorize in Connections.')
-            if self.mac_messages:
-                try:
-                    checked = self.mac_messages.check(NAMES)
-                except MessagesError as error:
-                    checked = dict.fromkeys(NAMES, error)
-                for agent, error in checked.items():
-                    statuses[agent] = (
-                        {**status('Needs setup', str(error)), 'canLink': error.can_link,
-                         **({'needsAccess': True} if error.needs_access else {})}
-                        if error else status('Connected', 'Syncing from Apple Messages on this Mac.', ready=True)
-                    )
-            result = {
-                'statuses': statuses,
-                'beeper': beeper_state,
-            }
-            with self.lock:
-                self.chats.clear()
-                self.chats.update(new_chats)
-                self.status_time = now
-                self.status_cache = result
-            return result
-
-    def conversation(self, agent):
-        if self.mac_messages and agent in NAMES:
-            return self.mac_messages.history(agent)
-        token, path = self.get_beeper_chat(agent)
-        items = beeper(path, token=token)['items']
-        return sorted((message(item['text'], item['id'], item.get('isSender', False), item.get('timestamp'))
-                       for item in items if item.get('text') and not item.get('isDeleted') and not item.get('isHidden')),
-                      key=lambda item: item['timestamp'] or '')
-
-    def get_beeper_chat(self, agent):
-        # Refresh outside self.lock: connections() takes status_lock, then self.lock.
-        connection = self.connections()['statuses'][agent]
-        with self.lock:
-            chat = self.chats.get(agent)
-            if not self.token or not chat:
-                raise InboxError(connection['detail'] or 'The conversation is unavailable.')
-            return self.token, '/v1/chats/' + quote(chat, safe='') + '/messages'
-
-    def send(self, agent, text):
-        if not isinstance(text, str) or len(text.strip()) > 10000 or not text.strip():
-            raise InboxError('Enter a message between 1 and 10,000 characters.', 400)
-        if self.mac_messages and agent in NAMES:
-            self.mac_messages.send(agent, text.strip())
-            return {'queued': False}
-        token, path = self.get_beeper_chat(agent)
-        beeper(path, token=token, data={'text': text.strip()})
-        self.hub.events.publish('messages', {'agent': agent})
-        return {'queued': False}
+        """The base /api/status answer. Clovy's core owns every connection status (Dot, Grok,
+        Fo, Slack, Apple Messages) and merges them over this; nothing is served from here."""
+        return {'statuses': {}, 'beeper': 'unauthorized'}
 
     def transcribe(self, payload):
         """Clovy's core transcribes with a ChatGPT (Dot) or Grok account; this service has
@@ -368,12 +133,11 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(code, 'application/json; charset=utf-8', json.dumps(data).encode())
 
     def report_connections(self):
-        """The connections a bug report counts. Clovy's core serves Dot and Grok, and names
-        how many of its Dots and Grok bots are ready in X-Clovy-Dot-Ready and
-        X-Clovy-Grok-Ready; this service has neither. The core also serves Fo's account
-        chats and names the ready ones in X-Clovy-Fo-Ready; the iMessage Fo is this
-        service's own, unless the core serves Apple Messages too and names its ready agents
-        in X-Clovy-Messages-Ready."""
+        """The connections a bug report counts. Clovy's core serves Dot, Grok, Fo's account
+        chats and Apple Messages, and names how many of its Dots, Grok bots and Fo chats are
+        ready in X-Clovy-Dot-Ready, X-Clovy-Grok-Ready and X-Clovy-Fo-Ready, and which of
+        Instinct, Fo and Boardy over iMessage are ready in X-Clovy-Messages-Ready; those
+        headers, which only the core sets, are the only source for them."""
         found = self.inbox.connections()
 
         def ready(header):
@@ -384,13 +148,12 @@ class Handler(BaseHTTPRequestHandler):
         fos = ready('X-Clovy-Fo-Ready')
         statuses = {route: state for route, state in (found.get('statuses') or {}).items()
                     if route.split('-', 1)[0] not in ('dot', 'grok') and not route.startswith('fo-')}
-        # With CLOVY_IMESSAGE_CORE=1 the core serves Apple Messages and names the ready agents
-        # (possibly none); then its header, not this service's statuses, is the source for them.
         messages = self.headers.get('X-Clovy-Messages-Ready')
+        for agent in ('instinct', 'fo', 'boardy'):
+            statuses.pop(agent, None)
         if isinstance(messages, str):
             named = {name.strip() for name in messages.split(',')}
             for agent in ('instinct', 'fo', 'boardy'):
-                statuses.pop(agent, None)
                 if agent in named:
                     statuses[agent] = {'ready': True}
         if 0 < dots <= 64:
@@ -457,10 +220,6 @@ class Handler(BaseHTTPRequestHandler):
                     csp = "default-src 'self'; connect-src 'self' wss://api.x.ai; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
                 self.respond(200, kind + '; charset=utf-8', (ROOT / name).read_bytes(), csp=csp, **headers)
                 return
-            if self.command == 'GET' and url.path == '/oauth/callback':
-                self.inbox.finish_connection(parse_qs(url.query))
-                self.respond(200, 'text/plain; charset=utf-8', b'Beeper connected. Return to the Mossline tab.')
-                return
             try:
                 cookies = SimpleCookie(self.headers.get('Cookie', ''))
             except CookieError as error:
@@ -470,13 +229,6 @@ class Handler(BaseHTTPRequestHandler):
                 raise InboxError('Open Clovy to start a local session.', 403)
             if self.command == 'POST' and self.headers.get('Origin') not in self.inbox.write_origins:
                 raise InboxError('Send requests must come from Clovy.', 403)
-            if self.command == 'POST' and url.path == '/api/system/full-disk-access':
-                self.read_body()
-                if sys.platform != 'darwin':
-                    raise InboxError('Full Disk Access settings are only available on macOS.', 400)
-                self.inbox.open_url(FULL_DISK_ACCESS)
-                self.json({'ok': True})
-                return
             if self.command == 'GET' and url.path == '/api/report-bug/details':
                 query = parse_qs(url.query)
                 self.json(bug_report.details(self.report_connections(), bug_report.log_path(),
@@ -506,9 +258,6 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'POST' and url.path == '/api/transcribe':
                 self.json(self.inbox.transcribe(self.read_body(max_bytes=16 * 1024 * 1024)))
                 return
-            if self.command == 'GET' and url.path == '/connect/beeper':
-                self.respond(302, 'text/plain', b'', Location=self.inbox.connect_url())
-                return
             if self.command == 'GET' and url.path == '/api/health':
                 self.json({
                     'service': 'agent-hub',
@@ -525,57 +274,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'GET' and url.path == '/api/status':
                 self.json(self.inbox.connections(force=parse_qs(url.query).get('refresh') == ['1']))
                 return
-            # A photo, file or link picture from an iMessage chat: drawn inline,
-            # or opened on the Mac with the app that owns it.
-            shared = re.fullmatch(r'/api/messages/([a-z]+)/attachments/([0-9]{1,12})(/open)?', url.path)
-            if shared and self.inbox.mac_messages and shared[1] in NAMES:
-                if self.command == 'GET' and not shared[3]:
-                    self.respond(200, *self.inbox.mac_messages.attachment_image(shared[1], shared[2]))
-                    return
-                if self.command == 'POST' and shared[3]:
-                    self.read_body()
-                    self.json(self.inbox.mac_messages.open_attachment(shared[1], shared[2]))
-                    return
-            found = re.fullmatch(r'/api/messages/([A-Za-z0-9_-]+)', url.path)
-            if found and found[1] in NAMES:
-                if self.command == 'GET':
-                    self.json(self.inbox.conversation(found[1]))
-                elif self.headers.get('Content-Type', '').lower().startswith('multipart/form-data'):
-                    raise InboxError('This connection does not support sending attachments.', 415)
-                else:
-                    self.json(self.inbox.send(found[1], self.read_body().get('text')))
-                return
-            target = re.fullmatch(r'/api/target/([a-z]+)', url.path)
-            if (self.command == 'POST' and target and target[1] in NAMES
-                    and (self.inbox.mac_messages or target[1] == 'fo')):
-                candidate = self.read_body().get('contact')
-                normalized = contact_id(candidate) if isinstance(candidate, str) else ''
-                if not re.fullmatch(r'\+[1-9][0-9]{6,14}|[^\s@]+@[^\s@]+\.[^\s@]+', normalized):
-                    raise InboxError('Enter the iMessage phone number with a country code or the email address.', 400)
-                with self.inbox.lock:
-                    if self.inbox.mac_messages:
-                        self.inbox.mac_messages.link(target[1], normalized)
-                    else:
-                        self.inbox.fo_contact = normalized
-                    self.inbox.status_cache = None
-                self.json({'saved': True})
-                return
-            if self.command == 'POST' and url.path == '/api/disconnect/beeper':
-                self.inbox.disconnect()
-                self.json({'disconnected': True})
-                return
             self.json({'error': 'This inbox route does not exist.'}, 404)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except InboxError as error:
             self.json({'error': str(error)}, error.status)
-        except MessagesError as error:
-            self.json({'error': str(error)}, 409)
-        except HTTPError as error:
-            code = error.code
-            error.close()
-            self.json({'error': f'Beeper returned HTTP {code}. Check the connection before trying again.'}, 502)
-        except (URLError, TimeoutError, OSError, KeyError, ValueError):
+        except (TimeoutError, OSError, KeyError, ValueError):
             self.json({'error': 'The connector could not complete this request. Check the conversation before retrying a send.'}, 502)
 
     def stream_events(self, url):
@@ -638,7 +342,6 @@ def main():
     parser.add_argument('--public-port', type=int,
                         help="The loopback port Clovy's core serves the window on, in front of this service.")
     parser.add_argument('--frontend-origin', help='Allow writes from one additional loopback frontend origin.')
-    parser.add_argument('--mac-messages', action='store_true', help='Use local Apple Messages for Instinct and Fo.')
     parser.add_argument('--static-dir', help='Serve a built frontend dist/ directory on the same origin.')
     parser.add_argument('--watch-stdin', action='store_true', help='Shut down when stdin reaches EOF (parent exited).')
     args = parser.parse_args()
@@ -664,7 +367,7 @@ def main():
         server_ref[0] = server
         inbox = Inbox(
             f'http://127.0.0.1:{args.public_port or server.server_port}', args.frontend_origin,
-            MacMessages() if args.mac_messages else None, native_key,
+            native_key,
             static_dir=args.static_dir,
             internal_host=f'127.0.0.1:{server.server_port}' if args.public_port else None,
         )
@@ -685,7 +388,6 @@ def main():
             pass
         finally:
             inbox.hub.stop_all()
-            inbox.disconnect()
 
 
 if __name__ == '__main__':

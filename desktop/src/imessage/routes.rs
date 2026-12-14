@@ -887,9 +887,9 @@ mod tests {
                 .find(|(name, _)| name == "x-clovy-messages-ready")
                 .map(|(_, value)| value)
         };
-        // Switch off: nothing is set, and the forged header does not get through.
+        // No Apple Messages service: nothing is set, and the forged header does not get through.
         assert_eq!(ask(&world_with(false, false, STATUS_TTL)), None);
-        // Switch on, nothing ready (off macOS): the header is there and empty.
+        // With the service, nothing ready (off macOS): the header is there and empty.
         assert_eq!(ask(&world(false)), Some(String::new()));
     }
 
