@@ -22,6 +22,7 @@ type HubClient = Client<HttpConnector, Incoming>;
 use crate::dot::routes::{self, DotCore};
 use crate::fo::routes::FoCore;
 use crate::grok::{self, routes::GrokCore};
+use crate::imessage::routes::ImessageRoutes;
 use crate::slack::routes::SlackRoutes;
 
 /// How often the event stream says it is still there when nothing happens.
@@ -108,17 +109,36 @@ pub fn watch_messages() {
     );
 }
 
+/// The core's route owners, cloned into each connection.
+#[derive(Clone)]
+struct Cores {
+    dot: Arc<DotCore>,
+    grok: Option<Arc<GrokCore>>,
+    fo: Option<Arc<FoCore>>,
+    imessage: Option<Arc<ImessageRoutes>>,
+    slack: Arc<SlackRoutes>,
+}
+
 /// Serves the window on `listener`, answering Dot's, Grok's and the Fo account's routes with
-/// `dot`, `grok` and `fo`, all of Slack's routes with `slack`, and passing what Rust doesn't
-/// answer to Agent Hub on `hub_port`.
+/// `dot`, `grok` and `fo`, Apple Messages' with `imessage` (when its switch is on), all of
+/// Slack's routes with `slack`, and passing what Rust doesn't answer to Agent Hub on
+/// `hub_port`.
 pub fn start_with(
     listener: TcpListener,
     hub_port: u16,
     dot: Arc<DotCore>,
     grok: Option<Arc<GrokCore>>,
     fo: Option<Arc<FoCore>>,
+    imessage: Option<Arc<ImessageRoutes>>,
     slack: Arc<SlackRoutes>,
 ) -> std::io::Result<()> {
+    let cores = Cores {
+        dot,
+        grok,
+        fo,
+        imessage,
+        slack,
+    };
     let public = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
     tauri::async_runtime::spawn(async move {
@@ -131,21 +151,10 @@ pub fn start_with(
                 continue;
             };
             let client = client.clone();
-            let dot = dot.clone();
-            let grok = grok.clone();
-            let fo = fo.clone();
-            let slack = slack.clone();
+            let cores = cores.clone();
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |request| {
-                    handle(
-                        request,
-                        client.clone(),
-                        (public, hub_port),
-                        dot.clone(),
-                        grok.clone(),
-                        fo.clone(),
-                        slack.clone(),
-                    )
+                    handle(request, client.clone(), (public, hub_port), cores.clone())
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service)
@@ -162,17 +171,23 @@ const READY_DOTS: &str = "x-clovy-dot-ready";
 const READY_GROKS: &str = "x-clovy-grok-ready";
 /// How many of the core's Fo account chats are ready, likewise.
 const READY_FOS: &str = "x-clovy-fo-ready";
+/// Which of the core's Apple Messages agents are ready (a comma list), likewise.
+const READY_MESSAGES: &str = "x-clovy-messages-ready";
 
 /// Answers one request; `ports` are the window's and Agent Hub's.
 async fn handle(
     request: Request<Incoming>,
     client: HubClient,
     (public, hub_port): (u16, u16),
-    dot: Arc<DotCore>,
-    grok: Option<Arc<GrokCore>>,
-    fo: Option<Arc<FoCore>>,
-    slack: Arc<SlackRoutes>,
+    cores: Cores,
 ) -> Result<Response<Body>, Infallible> {
+    let Cores {
+        dot,
+        grok,
+        fo,
+        imessage,
+        slack,
+    } = cores;
     if trace() {
         // The path only: queries can carry OAuth codes.
         eprintln!("core: {} {}", request.method(), request.uri().path());
@@ -186,12 +201,13 @@ async fn handle(
             return Ok(routes::boxed(reply));
         }
     }
-    // Agent Hub counts the core's Dots, Grok bots and Fo chats in a bug report by these
-    // headers, which only the core may set.
+    // Agent Hub counts the core's Dots, Grok bots, Fo chats and Apple Messages agents in a
+    // bug report by these headers, which only the core may set.
     let mut request = request;
     request.headers_mut().remove(READY_DOTS);
     request.headers_mut().remove(READY_GROKS);
     request.headers_mut().remove(READY_FOS);
+    request.headers_mut().remove(READY_MESSAGES);
     if matches!(
         request.uri().path(),
         "/api/report-bug" | "/api/report-bug/details"
@@ -211,6 +227,11 @@ async fn handle(
             request
                 .headers_mut()
                 .insert(READY_FOS, HeaderValue::from(ready));
+        }
+        if let Some(imessage) = &imessage {
+            if let Ok(ready) = HeaderValue::from_str(&imessage.ready_list().await) {
+                request.headers_mut().insert(READY_MESSAGES, ready);
+            }
         }
     }
     if let Some(grok) = &grok {
@@ -236,6 +257,12 @@ async fn handle(
             return Ok(routes::boxed(reply));
         }
     }
+    if let Some(imessage) = &imessage {
+        if crate::imessage::routes::claims(request.method(), request.uri().path()) {
+            let reply = imessage.answer(request, public, hub_port).await;
+            return Ok(routes::boxed(reply));
+        }
+    }
     if crate::slack::routes::claims(request.method(), request.uri().path()) {
         let reply = slack.answer(request, public, hub_port).await;
         return Ok(routes::boxed(reply));
@@ -251,6 +278,11 @@ async fn handle(
             let response = dot.with_statuses(response).await;
             let response = match &grok {
                 Some(grok) => grok.with_statuses(response, force).await,
+                None => response,
+            };
+            // Before Fo's, which says "Sign in to Fo" over the iMessage `fo` status.
+            let response = match &imessage {
+                Some(imessage) => imessage.with_statuses(response, force).await,
                 None => response,
             };
             match &fo {
@@ -424,7 +456,7 @@ mod tests {
         let world = crate::dot::service::testing::world(false, |_| None);
         let dot = crate::dot::routes::DotCore::new(world.service.clone(), Vec::new(), None);
         let slack = crate::slack::routes::idle(&dot);
-        super::start_with(listener, hub, dot, None, None, slack).unwrap();
+        super::start_with(listener, hub, dot, None, None, None, slack).unwrap();
         port
     }
 

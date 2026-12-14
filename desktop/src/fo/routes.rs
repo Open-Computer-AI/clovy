@@ -394,7 +394,7 @@ mod tests {
         );
         let fo = FoCore::new(world.fo.clone(), dot.clone());
         let slack = crate::slack::routes::idle(&dot);
-        crate::core::start_with(listener, hub_port, dot, None, Some(fo), slack).unwrap();
+        crate::core::start_with(listener, hub_port, dot, None, Some(fo), None, slack).unwrap();
         Served {
             port,
             hub,

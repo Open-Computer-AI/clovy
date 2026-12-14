@@ -1567,7 +1567,7 @@ mod served {
             Some(NATIVE_KEY.into()),
         );
         let slack = crate::slack::routes::idle(&core);
-        crate::core::start_with(listener, hub_port, core, None, None, slack).unwrap();
+        crate::core::start_with(listener, hub_port, core, None, None, None, slack).unwrap();
         Served {
             port,
             hub,

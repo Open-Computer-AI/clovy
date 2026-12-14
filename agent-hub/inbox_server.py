@@ -372,7 +372,8 @@ class Handler(BaseHTTPRequestHandler):
         how many of its Dots and Grok bots are ready in X-Clovy-Dot-Ready and
         X-Clovy-Grok-Ready; this service has neither. The core also serves Fo's account
         chats and names the ready ones in X-Clovy-Fo-Ready; the iMessage Fo is this
-        service's own."""
+        service's own, unless the core serves Apple Messages too and names its ready agents
+        in X-Clovy-Messages-Ready."""
         found = self.inbox.connections()
 
         def ready(header):
@@ -383,6 +384,15 @@ class Handler(BaseHTTPRequestHandler):
         fos = ready('X-Clovy-Fo-Ready')
         statuses = {route: state for route, state in (found.get('statuses') or {}).items()
                     if route.split('-', 1)[0] not in ('dot', 'grok') and not route.startswith('fo-')}
+        # With CLOVY_IMESSAGE_CORE=1 the core serves Apple Messages and names the ready agents
+        # (possibly none); then its header, not this service's statuses, is the source for them.
+        messages = self.headers.get('X-Clovy-Messages-Ready')
+        if isinstance(messages, str):
+            named = {name.strip() for name in messages.split(',')}
+            for agent in ('instinct', 'fo', 'boardy'):
+                statuses.pop(agent, None)
+                if agent in named:
+                    statuses[agent] = {'ready': True}
         if 0 < dots <= 64:
             statuses.update({f'dot-core-{index}': {'ready': True} for index in range(dots)})
         if 0 < groks <= 64:

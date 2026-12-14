@@ -751,7 +751,7 @@ mod tests {
         let dot = DotCore::new(dot_world.service.clone(), Vec::new(), None);
         let grok = GrokCore::new(world.grok.clone(), dot.clone());
         let slack = crate::slack::routes::idle(&dot);
-        crate::core::start_with(listener, hub_port, dot, Some(grok), None, slack).unwrap();
+        crate::core::start_with(listener, hub_port, dot, Some(grok), None, None, slack).unwrap();
         Served {
             port,
             hub,

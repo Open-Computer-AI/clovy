@@ -254,6 +254,32 @@ class RouteTests(unittest.TestCase):
             handler.route()
         self.assertEqual(reply.call_args.args[0]['agents'], ['Fo'])
 
+    def test_the_report_takes_apple_messages_from_clovy_core_when_it_serves_them(self):
+        # With CLOVY_IMESSAGE_CORE=1 the core serves Instinct, Fo and Boardy over iMessage and
+        # names the ready ones; its header, even an empty one, replaces this service's statuses
+        # for those three. Without the header this service's own statuses count.
+        inbox = Inbox('http://127.0.0.1:4391')
+        found = {'statuses': {'instinct': {'ready': True}, 'fo': {'ready': True}, 'slack': {'ready': True}}}
+        for header, agents in (('instinct,boardy', ['Instinct (iMessage)', 'Boardy (iMessage)', 'Slack']),
+                               ('fo', ['Fo', 'Slack']), ('', ['Slack']), ('nobody, fo ', ['Fo', 'Slack']),
+                               (None, ['Fo', 'Instinct (iMessage)', 'Slack'])):
+            handler = self.handler(inbox, 'GET', '/api/report-bug/details')
+            if header is not None:
+                handler.headers['X-Clovy-Messages-Ready'] = header
+            with patch.object(handler, 'json') as reply, patch.object(Inbox, 'connections', return_value=found):
+                handler.route()
+            self.assertEqual(reply.call_args.args[0]['agents'], agents, header)
+
+    def test_the_messages_header_does_not_touch_the_account_fo_the_core_serves(self):
+        inbox = Inbox('http://127.0.0.1:4391')
+        found = {'statuses': {'fo-abc': {'ready': True}, 'instinct': {'ready': True}}}
+        handler = self.handler(inbox, 'GET', '/api/report-bug/details')
+        handler.headers['X-Clovy-Messages-Ready'] = ''
+        handler.headers['X-Clovy-Fo-Ready'] = '1'
+        with patch.object(handler, 'json') as reply, patch.object(Inbox, 'connections', return_value=found):
+            handler.route()
+        self.assertEqual(reply.call_args.args[0]['agents'], ['Fo'])
+
     def test_only_the_cores_header_counts_dots(self):
         # A Dot entry from anywhere else is not counted: the core's header is the only source.
         inbox = Inbox('http://127.0.0.1:4391')

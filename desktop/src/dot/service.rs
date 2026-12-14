@@ -1645,13 +1645,13 @@ fn approval_content(elicitation: &Map<String, Value>) -> Value {
 
 /// Files a downloaded copy may open directly. Anything else is shown in Finder, so a
 /// script or app a Dot sends never runs on a click.
-const OPENABLE: [&str; 22] = [
+pub(crate) const OPENABLE: [&str; 22] = [
     "md", "txt", "pdf", "csv", "json", "png", "jpg", "jpeg", "gif", "webp", "heic", "mp3", "m4a",
     "wav", "mp4", "mov", "docx", "xlsx", "pptx", "pages", "numbers", "key",
 ];
 
 /// Python's `Path(name).suffix`: from the last dot, unless the name starts or ends there.
-fn suffix(name: &str) -> &str {
+pub(crate) fn suffix(name: &str) -> &str {
     match name.rfind('.') {
         Some(at) if at > 0 && at + 1 < name.len() => &name[at..],
         _ => "",

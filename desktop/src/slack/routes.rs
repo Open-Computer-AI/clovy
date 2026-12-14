@@ -298,7 +298,7 @@ mod tests {
         let dot_world = crate::dot::service::testing::world(false, |_| None);
         let dot = DotCore::new(dot_world.service.clone(), Vec::new(), None);
         let routes = SlackRoutes::new(world.slack.clone(), dot.clone());
-        crate::core::start_with(listener, hub_port, dot, None, None, routes).unwrap();
+        crate::core::start_with(listener, hub_port, dot, None, None, None, routes).unwrap();
         Served {
             port,
             hub,

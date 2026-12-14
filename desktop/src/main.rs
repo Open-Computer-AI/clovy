@@ -190,6 +190,36 @@ fn fo_core(
     Some(fo::routes::FoCore::new(service, dot.clone()))
 }
 
+/// `CLOVY_IMESSAGE_CORE=1` moves Apple Messages (Instinct, Fo and Boardy over iMessage) into
+/// the core; Agent Hub then runs without `--mac-messages`. Read once, so the core and Agent
+/// Hub always agree.
+static IMESSAGE_CORE: OnceLock<bool> = OnceLock::new();
+
+fn imessage_core_on() -> bool {
+    *IMESSAGE_CORE
+        .get_or_init(|| std::env::var("CLOVY_IMESSAGE_CORE").is_ok_and(|value| value == "1"))
+}
+
+/// The core's Apple Messages routes, when the switch is on. Linked chats are read where
+/// Agent Hub kept them (`imessage.json`), and Messages' own database is only ever opened
+/// read-only.
+fn imessage_core(
+    dot: &std::sync::Arc<dot::routes::DotCore>,
+) -> Option<std::sync::Arc<imessage::routes::ImessageRoutes>> {
+    if !imessage_core_on() {
+        return None;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    let support = dot_dir()?.parent()?.to_path_buf();
+    let config = imessage::service::Config::live(&home, support, cfg!(target_os = "macos"));
+    let service = imessage::service::Imessage::new(
+        config,
+        std::sync::Arc::new(dot::accounts::System),
+        std::sync::Arc::new(imessage::service::SystemPrograms),
+    );
+    Some(imessage::routes::ImessageRoutes::new(service, dot.clone()))
+}
+
 /// The core's Slack routes. The connection is read from where Agent Hub kept it (the
 /// Keychain item, or its file off macOS) and followed from launch.
 fn slack_routes(
@@ -228,8 +258,9 @@ fn start_dev_core() -> Result<(), String> {
     let dot = dot_core(native_key)?;
     let grok = grok_core(&dot);
     let fo = fo_core(&dot);
+    let imessage = imessage_core(&dot);
     let slack = slack_routes(&dot);
-    core::start_with(listener, hub, dot, grok, fo, slack)
+    core::start_with(listener, hub, dot, grok, fo, imessage, slack)
         .map_err(|e| format!("Could not start Clovy's core: {e}"))
 }
 
@@ -377,7 +408,12 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
         cmd.env_remove("LD_LIBRARY_PATH");
     }
     #[cfg(target_os = "macos")]
-    cmd.arg("--mac-messages");
+    {
+        // With CLOVY_IMESSAGE_CORE=1 the core serves Apple Messages and Agent Hub does not.
+        if !imessage_core_on() {
+            cmd.arg("--mac-messages");
+        }
+    }
     let child = cmd
         .spawn()
         .map_err(|e| format!("Could not start Clovy local service ({python}): {e}"))?;
@@ -387,8 +423,9 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
     let dot = dot_core(Some(key.clone()))?;
     let grok = grok_core(&dot);
     let fo = fo_core(&dot);
+    let imessage = imessage_core(&dot);
     let slack = slack_routes(&dot);
-    core::start_with(window, hub_port, dot, grok, fo, slack)
+    core::start_with(window, hub_port, dot, grok, fo, imessage, slack)
         .map_err(|e| format!("Could not start Clovy's core: {e}"))?;
     let _ = HUB_CONFIG.set(HubConfig { port, key });
     wait_for_hub(port)?;
