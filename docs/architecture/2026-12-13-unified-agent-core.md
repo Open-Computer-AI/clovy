@@ -307,6 +307,11 @@ uncommitted sits under `desktop/src/<stage>/`; gate it before committing.
   Packaged app: only the app and Python run; Grok, Dot and Slack work; quit
   leaves nothing. macOS dmg 99 MiB to 57 MiB. Released as 0.2.6. Next: Fo
   (stage 1).
+- Fo behind `CLOVY_FO_CORE` (`ed57edc2`): checked live 2026-12-14: Agent Hub on
+  `--no-fo`; the core read the existing Fo sign-in with no new sign-in, showed
+  the same five Fo chats, 45 chats in history and the open chat's messages; a
+  test message to Fo streamed its reply ("OK") with `responding` set and then
+  cleared. Next: delete Agent Hub's Fo code and the switch, release.
 
 ## 6. Risks and open questions
 
