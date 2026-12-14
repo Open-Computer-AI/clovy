@@ -317,6 +317,17 @@ uncommitted sits under `desktop/src/<stage>/`; gate it before committing.
   no switch: the five Fo chats from the core, iMessage `fo` from Agent Hub,
   Slack live, every connection as before. No runtime removed, so no release
   of its own. Next: Slack (stage 2).
+- 0.2.7 (2026-12-14): 86ee31b2 had removed the `port` name Agent Hub's built-window
+  page rule still read, so every 0.2.6 install failed to load its window (dev builds
+  load from Vite and missed it). Fixed with a test in `3d2fb40f`, checked in a
+  packaged build, released as 0.2.7.
+- Slack behind `CLOVY_SLACK_CORE` (`64b320b9`): checked live 2026-12-14: Agent Hub on
+  `--no-slack`; the core read the saved Slack connection with no new sign-in
+  (ready, live socket, workspace); 30 threads plus a second page of 29, a thread of
+  21 messages, the composer link, and the update feed; a test reply in the Instinct
+  DM was sent, shown as yours, and came back as two feed events (the send and the
+  core's own socket), as with Agent Hub; the window's Slack unread count came from
+  the core. Next: delete Agent Hub's Slack code and the switch.
 
 ## 6. Risks and open questions
 
