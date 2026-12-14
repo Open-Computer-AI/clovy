@@ -1,6 +1,6 @@
 //! What Wajo sends and how Clovy reads it: the chat row and event mappers, run frames,
 //! the NDJSON line splitter, session checks and the texts the window shows. A port of
-//! the pure parts of `agent-hub/wajo_fo.py`; nothing here makes a call.
+//! the pure parts of Agent Hub's Wajo Fo bridge; nothing here makes a call.
 
 use serde_json::{json, Map, Value};
 

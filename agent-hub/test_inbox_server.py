@@ -156,9 +156,9 @@ class InboxTests(unittest.TestCase):
             handler.route()
         self.assertEqual(response.call_args.args[0], 200)
 
-    def test_no_fo_leaves_fo_account_routes_to_clovys_core_and_keeps_imessage_fo(self):
+    def test_every_fo_account_route_is_left_to_clovys_core_and_the_imessage_fo_stays(self):
         inbox = Inbox('http://127.0.0.1:4391', internal_host='127.0.0.1:4393',
-                      native_key='native', no_fo=True)
+                      native_key='native')
         handler = Handler.__new__(Handler)
         handler.server = type('Server', (), {'inbox': inbox})()
         for command, path in [('GET', '/api/fo/history'), ('POST', '/api/fo/chats'),
@@ -181,9 +181,8 @@ class InboxTests(unittest.TestCase):
         with patch.object(handler, 'json') as reply:
             handler.route()
         self.assertEqual(reply.call_args.args[0][0]['text'], 'Hi')
-        # /api/bridges has no Fo entry (it only ever reported an error).
-        with_fo = Inbox('http://127.0.0.1:4391', fo=MagicMock())
-        self.assertNotIn('fo', with_fo.hub.snapshot()['bridges'])
+        # /api/bridges has no Fo entry.
+        self.assertNotIn('fo', inbox.hub.snapshot()['bridges'])
 
     def test_every_dot_route_and_status_is_left_to_clovys_core(self):
         inbox = Inbox('http://127.0.0.1:4391', internal_host='127.0.0.1:4393',

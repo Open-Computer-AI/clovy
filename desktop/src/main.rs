@@ -169,23 +169,11 @@ fn grok_core(
     Some(grok::routes::GrokCore::new(service, dot.clone()))
 }
 
-/// `CLOVY_FO_CORE=1` moves Fo's account chats (Wajo) into the core; Agent Hub then runs
-/// with `--no-fo` and keeps only the iMessage Fo. Read once, so the core and Agent Hub
-/// always agree.
-static FO_CORE: OnceLock<bool> = OnceLock::new();
-
-fn fo_core_on() -> bool {
-    *FO_CORE.get_or_init(|| std::env::var("CLOVY_FO_CORE").is_ok_and(|value| value == "1"))
-}
-
-/// The core's Fo account routes, when the switch is on. Sign-ins are read where Agent Hub
-/// kept them.
+/// The core's Fo account routes (Wajo), Fo's only path; Agent Hub keeps only the iMessage
+/// Fo. Sign-ins are read where Agent Hub kept them.
 fn fo_core(
     dot: &std::sync::Arc<dot::routes::DotCore>,
 ) -> Option<std::sync::Arc<fo::routes::FoCore>> {
-    if !fo_core_on() {
-        return None;
-    }
     let dir = dot_dir()?.parent()?.join("fo");
     let run: std::sync::Arc<dyn dot::accounts::Run> = std::sync::Arc::new(dot::accounts::System);
     let stores = fo::accounts::system_stores(run, cfg!(target_os = "macos"), dir.clone());
@@ -380,9 +368,6 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
     }
     #[cfg(target_os = "macos")]
     cmd.arg("--mac-messages");
-    if fo_core_on() {
-        cmd.arg("--no-fo");
-    }
     let child = cmd
         .spawn()
         .map_err(|e| format!("Could not start Clovy local service ({python}): {e}"))?;

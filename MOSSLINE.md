@@ -28,6 +28,8 @@ The dev runner uses `agent-hub/inbox_server.py` (Agent Hub, in this repo) by def
 
 Clovy's Rust core (`desktop/src/dot/`) serves ChatGPT Dot itself, talking to ChatGPT with each account's own sign-in; it needs no extra runtime. Use Settings → Connections → ChatGPT Dot → Sign in to ChatGPT. Sign-ins are kept in Keychain, and the core imports the old Dots bridge's sign-ins once on upgrade.
 
+The core (`desktop/src/fo/`) also serves Fo through your Fo account (Wajo), reading the Fo sign-ins and chat data Agent Hub kept, so nobody signs in again. Agent Hub keeps only the iMessage Fo.
+
 The core (`desktop/src/grok/`) serves Grok too, with the Grok Bot app's existing sign-in. It matches the exact existing bot named Grok Bot and sends and reads by its resolved ID. Set `AGENT_HUB_GROK_AGENT` to select a different exact bot name or ID. Slack's live updates come from the core's Socket Mode websocket; Agent Hub keeps the rest of Slack.
 
 ## Connector and packaging gates

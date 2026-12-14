@@ -22,7 +22,6 @@ import bug_report
 from bridge_core import BridgeHub, HttpPoolError, SHARED_HTTP_POOL
 from messages_mac import MacMessages, MessagesError
 from slack_direct import MANIFEST as SLACK_MANIFEST, TIMESTAMP as SLACK_TIMESTAMP, SlackDirect, SlackError
-from wajo_fo import CHAT_ROUTE as FO_CHAT, FoError, WajoFo
 
 
 ROOT = Path(__file__).resolve().parent
@@ -44,11 +43,6 @@ NAMES = {
 # System Settings, Privacy and Security, Full Disk Access & Microphone.
 FULL_DISK_ACCESS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'
 MICROPHONE_ACCESS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'
-FO_PIN = re.compile(r'/api/fo/chats/fo-([A-Za-z0-9_-]{1,200})/pin')
-FO_REMOVE_ACCOUNT = re.compile(r'/api/fo/accounts/(primary|acct-[a-f0-9]{12})/remove')
-# What `--no-fo` turns away: every route of Fo through a Fo account. Clovy's core answers
-# them before they reach this service; the iMessage Fo (`fo`) stays here.
-NO_FO_PATHS = re.compile(r'/api/(?:fo/.*|messages/fo-[A-Za-z0-9_-]{1,200})')
 class InboxError(Exception):
     def __init__(self, message, status=409):
         super().__init__(message)
@@ -118,11 +112,8 @@ STATIC_MIME = {
 
 class Inbox:
     def __init__(self, origin, frontend_origin=None, mac_messages=None, native_key=None, slack=None,
-                 fo=None, open_url=None, static_dir=None, internal_host=None, no_fo=False):
+                 open_url=None, static_dir=None, internal_host=None):
         self.origin = origin
-        # Behind Clovy's core with CLOVY_FO_CORE=1 the core serves Fo's account chats: this
-        # service then has only the iMessage Fo.
-        self.no_fo = no_fo
         # Behind Clovy's core the window uses `origin`, and the core reaches this
         # service on its own private loopback address. Both are accepted.
         self.hosts = {urlsplit(origin).netloc, internal_host} - {None}
@@ -134,7 +125,6 @@ class Inbox:
         # The process secret the desktop shell sends with its sign-in steps.
         self.native_key = native_key
         self.slack = slack
-        self.fo = fo
         self.session = secrets.token_urlsafe(32)
         self.token = None
         self.client_id = None
@@ -146,8 +136,6 @@ class Inbox:
         self.lock = threading.RLock()
         self.status_lock = threading.Lock()
         self.hub = BridgeHub()
-        if fo:
-            fo.on_change = self._on_fo_change
         if slack:
             slack.on_change = lambda event: self.hub.events.publish('slack', {'thread': event.get('thread')})
             self.hub.register(
@@ -160,10 +148,6 @@ class Inbox:
                 'imessage', 'apple-messages-sqlite', ('chat', 'attachments', 'tapbacks'),
                 lambda: {'platform': sys.platform, 'available': True},
             )
-
-    def _on_fo_change(self):
-        self.forget_status()
-        self.hub.events.publish('fo')
 
     def forget_status(self):
         with self.lock:
@@ -244,18 +228,6 @@ class Inbox:
         return matches.pop() if len(matches) == 1 else None
 
     def connections(self, force=False):
-        found = self.local_connections(force)
-        if not self.fo:
-            return found
-        # Fo's account chats are checked apart from the cache: a run that
-        # starts or ends shows on the next check, not twelve seconds later.
-        state, chats = self.fo.state()
-        statuses = {**found['statuses'], **chats}
-        if state['route'] == 'account' and not state['signedIn']:
-            statuses['fo'] = status('Sign in to Fo', 'Open Connections and sign in with your Fo account.')
-        return {**found, 'statuses': statuses, 'fo': state}
-
-    def local_connections(self, force=False):
         with self.status_lock:
             now = time.monotonic()
             with self.lock:
@@ -326,9 +298,6 @@ class Inbox:
             return result
 
     def conversation(self, agent):
-        fo_chat = self.fo and FO_CHAT.fullmatch(agent)
-        if fo_chat:
-            return self.fo.history(fo_chat[1])
         if self.mac_messages and agent in NAMES:
             return self.mac_messages.history(agent)
         token, path = self.get_beeper_chat(agent)
@@ -338,9 +307,8 @@ class Inbox:
                       key=lambda item: item['timestamp'] or '')
 
     def get_beeper_chat(self, agent):
-        # Refresh outside self.lock and use local_connections() so Beeper lookups never
-        # touch WajoFo.lock while holding Inbox.lock (preventing AB-BA deadlock).
-        connection = self.local_connections()['statuses'][agent]
+        # Refresh outside self.lock: connections() takes status_lock, then self.lock.
+        connection = self.connections()['statuses'][agent]
         with self.lock:
             chat = self.chats.get(agent)
             if not self.token or not chat:
@@ -350,10 +318,6 @@ class Inbox:
     def send(self, agent, text):
         if not isinstance(text, str) or len(text.strip()) > 10000 or not text.strip():
             raise InboxError('Enter a message between 1 and 10,000 characters.', 400)
-        fo_chat = self.fo and FO_CHAT.fullmatch(agent)
-        if fo_chat:
-            self.fo.send(fo_chat[1], text.strip())
-            return {'queued': False}
         if self.mac_messages and agent in NAMES:
             self.mac_messages.send(agent, text.strip())
             return {'queued': False}
@@ -415,8 +379,9 @@ class Handler(BaseHTTPRequestHandler):
     def report_connections(self):
         """The connections a bug report counts. Clovy's core serves Dot and Grok, and names
         how many of its Dots and Grok bots are ready in X-Clovy-Dot-Ready and
-        X-Clovy-Grok-Ready; this service has neither. With CLOVY_FO_CORE=1 it serves Fo's
-        account chats too, and names the ready ones in X-Clovy-Fo-Ready."""
+        X-Clovy-Grok-Ready; this service has neither. The core also serves Fo's account
+        chats and names the ready ones in X-Clovy-Fo-Ready; the iMessage Fo is this
+        service's own."""
         found = self.inbox.connections()
 
         def ready(header):
@@ -425,10 +390,8 @@ class Handler(BaseHTTPRequestHandler):
 
         dots, groks = ready('X-Clovy-Dot-Ready'), ready('X-Clovy-Grok-Ready')
         fos = ready('X-Clovy-Fo-Ready')
-        core_fo = self.headers.get('X-Clovy-Fo-Ready') is not None
         statuses = {route: state for route, state in (found.get('statuses') or {}).items()
-                    if route.split('-', 1)[0] not in ('dot', 'grok')
-                    and not (core_fo and route.startswith('fo-'))}
+                    if route.split('-', 1)[0] not in ('dot', 'grok') and not route.startswith('fo-')}
         if 0 < dots <= 64:
             statuses.update({f'dot-core-{index}': {'ready': True} for index in range(dots)})
         if 0 < groks <= 64:
@@ -450,9 +413,6 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if self.headers.get('Host') not in self.inbox.hosts:
             self.json({'error': 'Open the inbox using its loopback URL.'}, 403)
-            return
-        if self.inbox.no_fo and NO_FO_PATHS.fullmatch(url.path):
-            self.json({'error': 'This inbox route does not exist.'}, 404)
             return
         try:
             if self.command in ('GET', 'HEAD') and url.path == '/api/session':
@@ -497,18 +457,6 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'GET' and url.path == '/oauth/callback':
                 self.inbox.finish_connection(parse_qs(url.query))
                 self.respond(200, 'text/plain; charset=utf-8', b'Beeper connected. Return to the Mossline tab.')
-                return
-            if self.command == 'POST' and url.path in ('/api/fo/native/start', '/api/fo/native/finish'):
-                native_key = self.headers.get('X-Mossline-Native', '')
-                if not self.inbox.native_key or not self.inbox.fo or not secrets.compare_digest(
-                    native_key, self.inbox.native_key,
-                ):
-                    raise InboxError('Start Fo sign-in from the desktop app.', 403)
-                if url.path.endswith('/start'):
-                    self.json({'url': self.inbox.fo.begin_login()})
-                else:
-                    self.inbox.fo.finish_login(self.read_body().get('callback'))
-                    self.json({'ok': True})
                 return
             try:
                 cookies = SimpleCookie(self.headers.get('Cookie', ''))
@@ -592,51 +540,6 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'POST' and url.path == '/api/transcribe':
                 self.json(self.inbox.transcribe(self.read_body(max_bytes=16 * 1024 * 1024)))
                 return
-            if self.inbox.fo and self.command == 'GET' and url.path == '/api/fo/inspector':
-                fo_state, _ = self.inbox.fo.state()
-                chats = fo_state.get('chats') or []
-                self.json({
-                    'route': fo_state.get('route', 'imessage'),
-                    'accounts': fo_state.get('accounts') or [],
-                    'pinnedChats': [c for c in chats if c.get('pinned')],
-                    'totalChats': len(chats),
-                })
-                return
-            fo = self.inbox.fo
-            if fo and self.command == 'POST' and url.path == '/api/fo/route':
-                fo.choose(self.read_body().get('route'))
-                self.json({'route': fo.route})
-                return
-            if fo and self.command == 'POST' and url.path == '/api/fo/signout':
-                self.read_body()
-                fo.sign_out()
-                self.json({'signedIn': False})
-                return
-            fo_removing = FO_REMOVE_ACCOUNT.fullmatch(url.path)
-            if fo and self.command == 'POST' and fo_removing:
-                self.read_body()
-                result = fo.remove_account(fo_removing[1])
-                self.inbox.forget_status()
-                self.json(result)
-                return
-            if fo and self.command == 'POST' and url.path == '/api/fo/chats':
-                body = self.read_body()
-                account_id = body.get('accountId') if isinstance(body.get('accountId'), str) else None
-                self.json(fo.new_chat(account_id=account_id))
-                return
-            if fo and self.command == 'GET' and url.path == '/api/fo/history':
-                self.json({'chats': fo.all_chats(force=parse_qs(url.query).get('refresh') == ['1'])})
-                return
-            pinning = FO_PIN.fullmatch(url.path)
-            if fo and self.command == 'POST' and pinning:
-                pinned = self.read_body().get('pinned')
-                if not isinstance(pinned, bool):
-                    raise InboxError('Say whether to pin the chat.', 400)
-                fo.pin(pinning[1], pinned)
-                with self.inbox.lock:
-                    self.inbox.status_cache = None
-                self.json({'pinned': pinned})
-                return
             if self.command == 'GET' and url.path == '/connect/beeper':
                 self.respond(302, 'text/plain', b'', Location=self.inbox.connect_url())
                 return
@@ -668,7 +571,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.json(self.inbox.mac_messages.open_attachment(shared[1], shared[2]))
                     return
             found = re.fullmatch(r'/api/messages/([A-Za-z0-9_-]+)', url.path)
-            if found and (found[1] in NAMES or (self.inbox.fo and FO_CHAT.fullmatch(found[1]))):
+            if found and found[1] in NAMES:
                 if self.command == 'GET':
                     self.json(self.inbox.conversation(found[1]))
                 elif self.headers.get('Content-Type', '').lower().startswith('multipart/form-data'):
@@ -698,7 +601,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json({'error': 'This inbox route does not exist.'}, 404)
         except (BrokenPipeError, ConnectionResetError):
             pass
-        except (InboxError, SlackError, FoError) as error:
+        except (InboxError, SlackError) as error:
             self.json({'error': str(error)}, error.status)
         except MessagesError as error:
             self.json({'error': str(error)}, 409)
@@ -771,8 +674,6 @@ def main():
     parser.add_argument('--frontend-origin', help='Allow writes from one additional loopback frontend origin.')
     parser.add_argument('--mac-messages', action='store_true', help='Use local Apple Messages for Instinct and Fo.')
     parser.add_argument('--static-dir', help='Serve a built frontend dist/ directory on the same origin.')
-    parser.add_argument('--no-fo', action='store_true',
-                        help="Leave Fo's account chats to Clovy's core; keep only the iMessage Fo.")
     parser.add_argument('--watch-stdin', action='store_true', help='Shut down when stdin reaches EOF (parent exited).')
     args = parser.parse_args()
     if args.frontend_origin and not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}', args.frontend_origin):
@@ -781,7 +682,6 @@ def main():
     # Clovy's core runs Slack's live socket; it serves the window on the public port.
     core = f'127.0.0.1:{args.public_port}' if args.public_port else None
     slack = SlackDirect(core=core, key=native_key) if native_key else None
-    fo = WajoFo() if native_key and not args.no_fo else None
     stopping = threading.Event()
     server_ref = [None]
 
@@ -801,10 +701,9 @@ def main():
         server_ref[0] = server
         inbox = Inbox(
             f'http://127.0.0.1:{args.public_port or server.server_port}', args.frontend_origin,
-            MacMessages() if args.mac_messages else None, native_key, slack, fo,
+            MacMessages() if args.mac_messages else None, native_key, slack,
             static_dir=args.static_dir,
             internal_host=f'127.0.0.1:{server.server_port}' if args.public_port else None,
-            no_fo=args.no_fo,
         )
         server.inbox = inbox
         if slack:

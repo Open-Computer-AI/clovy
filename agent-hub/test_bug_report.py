@@ -235,12 +235,12 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(reply.call_args.args[0]['agents'], agents, header)
 
     def test_the_report_lists_fo_when_clovy_core_names_ready_fo_chats(self):
-        # With CLOVY_FO_CORE=1 the core serves Fo's account chats and names the ready ones;
-        # the iMessage Fo is still this service's own.
+        # The core serves Fo's account chats and names the ready ones; its header is the only
+        # source for them. The iMessage Fo is still this service's own.
         inbox = Inbox('http://127.0.0.1:4391')
         found = {'statuses': {'fo-abc': {'ready': True}, 'instinct': {'ready': True}}}
         for header, agents in (('2', ['Fo', 'Instinct (iMessage)']), ('0', ['Instinct (iMessage)']),
-                               ('x', ['Instinct (iMessage)']), (None, ['Fo', 'Instinct (iMessage)'])):
+                               ('x', ['Instinct (iMessage)']), (None, ['Instinct (iMessage)'])):
             handler = self.handler(inbox, 'GET', '/api/report-bug/details')
             if header is not None:
                 handler.headers['X-Clovy-Fo-Ready'] = header

@@ -25,6 +25,10 @@ Agent Hub owns the Slack connection, history and sends. Clovy's core runs the So
 
 The service binds to loopback. It keeps Beeper approval and the Fo lookup in memory for the local session. **Disconnect Beeper** removes the local API approval without disconnecting iMessage from Beeper. Existing conversation history stays with the source connectors. This local version depends on Beeper and Apple Messages for iMessage.
 
+## Fo
+
+Fo through your Fo account (Wajo) is not part of Agent Hub. Clovy's Rust core (`desktop/src/fo/`) serves every Fo account route, sign-in included, and reads the Fo sign-ins and chat data Agent Hub kept before, so nobody signs in again. Agent Hub keeps the iMessage Fo, and its only input about Fo accounts is the `X-Clovy-Fo-Ready` count the core adds to bug report requests.
+
 ## Dot
 
 ChatGPT Dot is not part of Agent Hub. Clovy's Rust core (`desktop/src/dot/`) serves every Dot route itself and talks to ChatGPT with each account's own sign-in, which it keeps in Keychain and renews. Users upgrading from Clovy 0.2.4 or earlier keep their Dots: the core imports the old Dots bridge's sign-ins once from its files. Agent Hub's only Dot input is the `X-Clovy-Dot-Ready` count the core adds to bug report requests. The core provides:

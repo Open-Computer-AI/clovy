@@ -312,6 +312,11 @@ uncommitted sits under `desktop/src/<stage>/`; gate it before committing.
   the same five Fo chats, 45 chats in history and the open chat's messages; a
   test message to Fo streamed its reply ("OK") with `responding` set and then
   cleared. Next: delete Agent Hub's Fo code and the switch, release.
+- Fo stage (stage 1): done. The core is the only Fo (Wajo) path; `wajo_fo.py`
+  and the switch are deleted (about 1,600 lines). Checked in the dev app with
+  no switch: the five Fo chats from the core, iMessage `fo` from Agent Hub,
+  Slack live, every connection as before. No runtime removed, so no release
+  of its own. Next: Slack (stage 2).
 
 ## 6. Risks and open questions
 

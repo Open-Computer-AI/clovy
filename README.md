@@ -123,8 +123,8 @@ Automated cross-platform builds are also configured in [`.github/workflows/relea
 .
 ├── src/mossline/          # React inbox UI, onboarding, 3D Dot & Grok avatars, agent editor
 ├── src/components/        # Shared Clovy UI primitives, chat turns, markdown renderer
-├── desktop/               # Standalone Tauri 2 Rust shell and local core (ChatGPT Dots in desktop/src/dot/)
-├── agent-hub/             # Local Python + Node service (Grok, Fo, Slack, iMessage)
+├── desktop/               # Standalone Tauri 2 Rust shell and local core (Dot, Grok and Fo accounts in desktop/src/)
+├── agent-hub/             # Local Python service (Slack, iMessage, Fo over iMessage)
 ├── scripts/               # Dev launcher (mossline-desktop.mjs) and macOS/Linux packagers
 ├── public/                # App icons, wordmark, static assets
 └── .github/workflows/     # Release workflow for macOS and Linux installers
