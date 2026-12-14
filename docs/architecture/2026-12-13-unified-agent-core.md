@@ -285,6 +285,13 @@ stops and the user decides.
   existing Grok sign-in, listed the bot, loaded 54 messages, ran the live feed,
   and a test message got Grok's reply in about 10 s. 0.2.5 sizes: dmg 98 MiB,
   app.tar.gz 81 MiB, amd64 deb 100 MiB.
+- Grok, second half (G8 to G14) behind the switch (`b3a21972`): checked live
+  with Agent Hub on `--no-grok`: status with the attachment limit, the
+  inspector (218 files, 6 routines), the profile, a test file sent to Grok
+  (echo shows its name, Grok replied) and opened back byte-identical. Not
+  exercised on the real account on purpose: sign-out, deletes, renames,
+  routine toggles, voice calls. Next: Slack's live socket into the core, then
+  delete Node and Agent Hub's Grok code, release.
 
 ## 6. Risks and open questions
 
