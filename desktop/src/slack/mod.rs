@@ -11,6 +11,19 @@
 //! the watch, and a new watch replaces the old one, because Slack hands each event to only
 //! one of an app's sockets.
 
+// Batch A of the Slack port (contract: docs/architecture/ports/slack.md section 7): pure
+// pieces the service and routes of batch B build on. Nothing here is wired in yet.
+#[allow(dead_code)]
+pub mod api;
+#[cfg(test)]
+mod fake;
+#[allow(dead_code)]
+pub mod feed;
+#[allow(dead_code)]
+pub mod store;
+#[allow(dead_code)]
+pub mod wire;
+
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
