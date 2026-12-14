@@ -118,9 +118,10 @@ WORKDIR /work
     "export APPIMAGE_EXTRACT_AND_RUN=1",
     "export NO_STRIP=true",
     // The target dir is a Docker volume reused by every release. Tauri copies
-    // into an existing AppDir without emptying it, so empty it here; keep
-    // bundle/appimage/tools, the cached linuxdeploy downloads.
-    "rm -rf /tmp/target/release/bundle/deb /tmp/target/release/bundle/appimage/Clovy.AppDir /tmp/target/release/bundle/appimage/*.AppImage",
+    // into its existing staging (appimage_deb, then the AppDir) without
+    // emptying it, so empty both here; keep bundle/appimage/tools, the cached
+    // linuxdeploy downloads.
+    "rm -rf /tmp/target/release/bundle/deb /tmp/target/release/bundle/appimage_deb /tmp/target/release/bundle/appimage/Clovy.AppDir /tmp/target/release/bundle/appimage/*.AppImage",
     "tauri build --config /work/tauri.conf.json --bundles deb",
     "cp -a /tmp/target/release/bundle/deb/*.deb /out/",
     "if ! tauri build --config /work/tauri.conf.json --bundles appimage; then",

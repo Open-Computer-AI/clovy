@@ -133,7 +133,7 @@ describe("pnpm release", () => {
     // removed long ago (Node, the Go dots binary, Synapse) kept shipping.
     const source = readFileSync("scripts/package-linux-docker.mjs", "utf8");
     const wipe = source.indexOf(
-      '"rm -rf /tmp/target/release/bundle/deb /tmp/target/release/bundle/appimage/Clovy.AppDir /tmp/target/release/bundle/appimage/*.AppImage"',
+      '"rm -rf /tmp/target/release/bundle/deb /tmp/target/release/bundle/appimage_deb /tmp/target/release/bundle/appimage/Clovy.AppDir /tmp/target/release/bundle/appimage/*.AppImage"',
     );
     expect(wipe).toBeGreaterThan(-1);
     expect(wipe).toBeLessThan(
