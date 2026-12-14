@@ -224,6 +224,7 @@ class WajoFo:
         self.lock = threading.RLock()
         self.refresh_lock = threading.Lock()
         self.session = self.vault.load()
+        self.unsaved = None
         self.verifier = None
         self.agent = None
         self.account = None
@@ -424,6 +425,7 @@ class WajoFo:
             return None
 
     def token(self):
+        self.save_pending()
         with self.lock:
             session = self.session
             if not session:
@@ -446,10 +448,28 @@ class WajoFo:
                     self.forget()
                     raise FoError('Your Fo sign-in expired. Sign in again in Settings.') from None
                 raise FoError('Could not refresh Fo sign-in. Check your connection.', 502) from None
-            self.vault.save(fresh)
+            # Keep the renewed session before saving it: Wajo may have rotated the refresh token,
+            # so dropping it when Keychain refuses the save would sign the user out.
             with self.lock:
                 self.session = fresh
+                self.unsaved = fresh
+            self.save_pending()
             return fresh['wajo_token']
+
+    def save_pending(self):
+        """Save a renewed session Keychain refused earlier; keep it in memory if it refuses again."""
+        with self.lock:
+            pending = self.unsaved
+            if pending is None or pending is not self.session:
+                self.unsaved = None
+                return
+        try:
+            self.vault.save(pending)
+        except FoError:
+            return
+        with self.lock:
+            if self.unsaved is pending:
+                self.unsaved = None
 
     def forget(self):
         self.vault.clear()

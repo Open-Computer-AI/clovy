@@ -101,6 +101,32 @@ class SignInTests(unittest.TestCase):
         self.assertEqual(client.open.calls[1]['headers']['Authorization'], 'Bearer access-2')
         self.assertEqual(client.vault.session['wajo_token'], 'access-2')
 
+    def test_a_renewal_keychain_will_not_take_is_kept_and_saved_later(self):
+        soon = {**SESSION, 'session_expires_at': '2027-01-15T08:00:10Z'}
+        renewed = {**SESSION, 'wajo_token': 'access-2', 'refresh_token': 'refresh-2',
+                   'session_expires_at': '2099-01-01T00:00:00Z'}
+        client = fo({('POST', '/auth/native-refresh'): renewed,
+                     ('GET', '/v1/agentHandles/fo'): {'id': 'agent-1'}},
+                    session=soon, clock=lambda: 1_800_000_000)
+        saved = client.vault.save
+        refusals = [FoError('Could not save the Fo sign-in.')]
+
+        def flaky_save(session):
+            if refusals:
+                raise refusals.pop()
+            saved(session)
+
+        client.vault.save = flaky_save
+        client.call('GET', '/v1/agentHandles/fo')
+        # The call still goes out with the renewed token, and the rotated refresh token is kept.
+        self.assertEqual(client.open.calls[1]['headers']['Authorization'], 'Bearer access-2')
+        self.assertEqual(client.session['refresh_token'], 'refresh-2')
+        self.assertEqual(client.vault.session['wajo_token'], 'access-1')
+        client.call('GET', '/v1/agentHandles/fo')
+        # The next call saves it without asking Wajo to renew again.
+        self.assertEqual([c['path'] == '/auth/native-refresh' for c in client.open.calls].count(True), 1)
+        self.assertEqual(client.vault.session['refresh_token'], 'refresh-2')
+
     def test_a_refused_token_signs_out_here(self):
         client = fo({('GET', '/v1/sessions:recent'): 401})
         with self.assertRaises(FoError):
