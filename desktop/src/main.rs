@@ -13,6 +13,7 @@ use tauri::{
 use tauri_plugin_updater::UpdaterExt;
 
 mod alerts;
+mod base;
 mod core;
 mod dot;
 mod fo;
@@ -85,8 +86,12 @@ fn dot_dir() -> Option<std::path::PathBuf> {
 }
 
 /// The core's Dot service: it imports the old bridge's Dot sign-ins once, then
-/// owns them. `native_key` is the process secret the shell's sign-in steps carry.
-fn dot_core(native_key: Option<String>) -> Result<std::sync::Arc<dot::routes::DotCore>, String> {
+/// owns them. `native_key` is the process secret the shell's sign-in steps carry, and
+/// `session` the launch's session token the window's cookie carries.
+fn dot_core(
+    native_key: Option<String>,
+    session: String,
+) -> Result<std::sync::Arc<dot::routes::DotCore>, String> {
     use dot::accounts::{self, Accounts, Endpoints, Vault};
     const NO_HOME: &str = "Could not find your home folder for Clovy's data.";
     let dir = dot_dir().ok_or(NO_HOME)?;
@@ -119,7 +124,9 @@ fn dot_core(native_key: Option<String>) -> Result<std::sync::Arc<dot::routes::Do
         .into_iter()
         .collect();
     tauri::async_runtime::spawn(service.clone().boot());
-    Ok(dot::routes::DotCore::new(service, origins, native_key))
+    Ok(dot::routes::DotCore::new(
+        service, origins, native_key, session,
+    ))
 }
 
 /// The core's Grok routes: Grok lives only in the core.
@@ -235,19 +242,21 @@ fn start_dev_core() -> Result<(), String> {
             .and_then(|value| value.parse::<u16>().ok())
             .filter(|&port| port > 0)
     };
-    let (Some(window), Some(hub)) = (port("MOSS_HUB_PORT"), port("MOSS_CORE_HUB_PORT")) else {
+    let (Some(window), Some(_)) = (port("MOSS_HUB_PORT"), port("MOSS_CORE_HUB_PORT")) else {
         return Ok(());
     };
     let listener = TcpListener::bind(("127.0.0.1", window))
         .map_err(|e| format!("Could not open Clovy's port {window}: {e}"))?;
     // The dev script gives Agent Hub and the shell the same process secret.
     let native_key = active_hub().map(|(_, key)| key);
-    let dot = dot_core(native_key)?;
+    let session = base::new_session().ok_or("Could not make Clovy's local session.")?;
+    let dot = dot_core(native_key, session)?;
     let grok = grok_core(&dot);
     let fo = fo_core(&dot);
     let imessage = imessage_core(&dot);
     let slack = slack_routes(&dot);
-    core::start_with(listener, hub, dot, grok, fo, imessage, slack)
+    let base = base::routes::Base::live(dot.clone(), None);
+    core::start_with(listener, dot, grok, fo, imessage, slack, base)
         .map_err(|e| format!("Could not start Clovy's core: {e}"))
 }
 
@@ -400,12 +409,15 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
     if let Ok(mut slot) = HUB_CHILD.lock() {
         *slot = Some(child);
     }
-    let dot = dot_core(Some(key.clone()))?;
+    let session = base::new_session().ok_or("Could not make Clovy's local session.")?;
+    let dot = dot_core(Some(key.clone()), session)?;
     let grok = grok_core(&dot);
     let fo = fo_core(&dot);
     let imessage = imessage_core(&dot);
     let slack = slack_routes(&dot);
-    core::start_with(window, hub_port, dot, grok, fo, imessage, slack)
+    // The core serves the window's own files; Agent Hub is no longer asked anything.
+    let base = base::routes::Base::live(dot.clone(), Some(dist.clone()));
+    core::start_with(window, dot, grok, fo, imessage, slack, base)
         .map_err(|e| format!("Could not start Clovy's core: {e}"))?;
     let _ = HUB_CONFIG.set(HubConfig { port, key });
     wait_for_hub(port)?;
@@ -620,9 +632,7 @@ async fn download_update(app: &AppHandle) -> Result<Option<String>, String> {
 /// Note an update problem in the Clovy log: nothing else shows it, since the
 /// sidebar only offers updates that are ready.
 fn log_update_error(what: &str, error: &str) {
-    if let Some(mut log) = hub_log_file() {
-        let _ = writeln!(log, "Clovy update: {what} failed: {error}");
-    }
+    base::log::error("update", &format!("{what} failed: {error}"));
 }
 
 /// Install the waiting update, if any. True when one was installed.
@@ -1231,6 +1241,11 @@ fn open_outside(url: Url) -> NewWindowResponse<tauri::Wry> {
 }
 
 fn main() {
+    // The core's own log, which a bug report reads, and every panic in it.
+    if let Some(log) = base::log::path() {
+        base::log::init(log);
+    }
+    base::log::install_panic_hook();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .on_menu_event(|app, event| {

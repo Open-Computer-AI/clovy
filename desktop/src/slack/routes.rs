@@ -91,8 +91,8 @@ impl SlackRoutes {
         Arc::new(Self { slack, dot })
     }
 
-    pub async fn answer(&self, request: Request<Incoming>, public: u16, hub_port: u16) -> Reply {
-        if let Err(refused) = self.dot.admit(&request, public, hub_port).await {
+    pub async fn answer(&self, request: Request<Incoming>, public: u16) -> Reply {
+        if let Err(refused) = self.dot.admit(&request, public).await {
             return error_reply(refused);
         }
         match self.route(request).await {
@@ -168,9 +168,7 @@ mod tests {
     use crate::dot::fake::{Reply as Fakereply, Seen};
     use crate::slack::service::testing::*;
     use serde_json::json;
-    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
-    use std::sync::Mutex;
     use std::time::Duration;
 
     const TOKEN: &str = "session-token-1234";
@@ -235,73 +233,22 @@ mod tests {
         }
     }
 
-    type Log = Arc<Mutex<Vec<String>>>;
-
-    /// A stand-in Agent Hub: gives the session cookie and logs every request line.
-    fn hub() -> (u16, Log) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen: Log = Arc::default();
-        let log = seen.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let log = log.clone();
-                std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut first = String::new();
-                    reader.read_line(&mut first).unwrap();
-                    let mut length = 0;
-                    loop {
-                        let mut line = String::new();
-                        reader.read_line(&mut line).unwrap();
-                        if line == "\r\n" || line.is_empty() {
-                            break;
-                        }
-                        if let Some(value) =
-                            line.to_ascii_lowercase().strip_prefix("content-length:")
-                        {
-                            length = value.trim().parse().unwrap_or(0);
-                        }
-                    }
-                    let mut body = vec![0; length];
-                    let _ = reader.read_exact(&mut body);
-                    log.lock().unwrap().push(first.trim().to_string());
-                    let extra = if first.starts_with("GET /api/session ") {
-                        format!("Set-Cookie: inbox_session={TOKEN}; HttpOnly; Path=/\r\n")
-                    } else {
-                        String::new()
-                    };
-                    let body = r#"{"from":"hub"}"#;
-                    let mut stream = stream;
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                });
-            }
-        });
-        (port, seen)
-    }
-
     struct Served {
         port: u16,
-        hub: Log,
         world: World,
         http: reqwest::Client,
     }
 
     fn serve(world: World) -> Served {
-        let (hub_port, hub) = hub();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let dot_world = crate::dot::service::testing::world(false, |_| None);
-        let dot = DotCore::new(dot_world.service.clone(), Vec::new(), None);
+        let dot = DotCore::new(dot_world.service.clone(), Vec::new(), None, TOKEN.into());
         let routes = SlackRoutes::new(world.slack.clone(), dot.clone());
-        crate::core::start_with(listener, hub_port, dot, None, None, None, routes).unwrap();
+        let base = crate::base::routes::idle(&dot);
+        crate::core::start_with(listener, dot, None, None, None, routes, base).unwrap();
         Served {
             port,
-            hub,
             world,
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
         }
@@ -351,14 +298,6 @@ mod tests {
                 .iter()
                 .filter(|seen| seen.path() != "/api/apps.connections.open")
                 .count()
-        }
-
-        fn hub_saw(&self, line: &str) -> bool {
-            self.hub
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|seen| seen.starts_with(line))
         }
     }
 
@@ -434,7 +373,6 @@ mod tests {
             body["manifest"]["oauth_config"]["scopes"]["user"],
             json!(["im:read", "im:history", "chat:write"])
         );
-        assert!(!served.hub_saw("GET /api/slack/"));
         assert_eq!(served.slack_calls(), 0);
     }
 
@@ -475,7 +413,6 @@ mod tests {
             json!({"url": format!("https://acme.slack.com/messages/{DM}/p1769767200000001?thread_ts={ROOT}"),
                    "team": "T1", "channel": DM, "root": ROOT})
         );
-        assert!(!served.hub_saw("GET /api/slack/"));
     }
 
     #[test]
@@ -751,8 +688,8 @@ mod tests {
                 "{method} {path}"
             );
         }
-        // PUT is not an Agent Hub method: it goes there (and gets what Agent Hub says).
-        let (_, put) = rt.block_on(
+        // PUT is not an Agent Hub method: the core's base answers it as Agent Hub's 501 (D12).
+        let (status, put) = rt.block_on(
             served.got(
                 served
                     .http
@@ -760,7 +697,10 @@ mod tests {
                     .header("cookie", format!("inbox_session={TOKEN}")),
             ),
         );
-        assert_eq!(put["from"], "hub");
+        assert_eq!(
+            (status, put),
+            (501, json!({"error": "This inbox route does not exist."}))
+        );
         assert_eq!(served.slack_calls(), 0);
     }
 
@@ -818,8 +758,6 @@ mod tests {
         }
         assert!(served.world.calls("chat.postMessage").is_empty());
         assert_eq!(served.slack_calls(), 0);
-        assert!(!served.hub_saw("GET /api/slack/"));
-        assert!(!served.hub_saw("POST /api/slack/"));
     }
 
     #[test]

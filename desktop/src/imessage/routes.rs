@@ -19,7 +19,7 @@ use crate::dot::routes::{
 
 const STATUS_LIMIT: usize = 8 << 20;
 const NO_ROUTE: &str = "This inbox route does not exist.";
-const HUB_DOWN: &str = "Clovy's local service is not responding.";
+const NOT_RESPONDING: &str = "Clovy's local service is not responding.";
 const FULL_DISK_ACCESS: &str = "/api/system/full-disk-access";
 
 impl From<ImessageError> for Refusal {
@@ -124,8 +124,8 @@ impl ImessageRoutes {
         &self.imessage
     }
 
-    pub async fn answer(&self, request: Request<Incoming>, public: u16, hub_port: u16) -> Reply {
-        if let Err(refused) = self.dot.admit(&request, public, hub_port).await {
+    pub async fn answer(&self, request: Request<Incoming>, public: u16) -> Reply {
+        if let Err(refused) = self.dot.admit(&request, public).await {
             return error_reply(refused);
         }
         match self.route(request).await {
@@ -178,7 +178,7 @@ impl ImessageRoutes {
         Ok(reply(200, &body))
     }
 
-    /// Replaces the three agents' entries in Agent Hub's `/api/status` reply. Anything but a
+    /// Replaces the three agents' entries in the `/api/status` reply. Anything but a
     /// JSON 200 passes through. `force` is `?refresh=1`.
     pub async fn with_statuses(&self, response: Response<Body>, force: bool) -> Response<Body> {
         let json = response
@@ -191,7 +191,7 @@ impl ImessageRoutes {
         }
         let (mut parts, body) = response.into_parts();
         let Ok(collected) = Limited::new(body, STATUS_LIMIT).collect().await else {
-            return boxed(error_reply(refusal(502, HUB_DOWN)));
+            return boxed(error_reply(refusal(502, NOT_RESPONDING)));
         };
         let raw = collected.to_bytes();
         let parsed: Option<Value> = serde_json::from_slice(&raw).ok();
@@ -207,9 +207,10 @@ impl ImessageRoutes {
         Response::from_parts(parts, full(Bytes::from(found.to_string())))
     }
 
-    /// The ready agents, comma separated, for Agent Hub's bug report (may be empty).
-    pub async fn ready_list(&self) -> String {
-        self.imessage.ready_agents().await.join(",")
+    /// The ready agents (`instinct`, `fo`, `boardy`), for the bug report.
+    pub async fn ready_agents(&self) -> Vec<String> {
+        let ready = self.imessage.ready_agents().await;
+        ready.into_iter().map(String::from).collect()
     }
 }
 
@@ -218,11 +219,11 @@ mod tests {
     use super::*;
     use crate::dot::accounts::{Ran, Run, System};
     use crate::imessage::service::{
-        Config, Failure, Output, Programs, BAD_CONTACT, BAD_TEXT, BEEPER_DETAIL, BEEPER_LABEL,
-        FULL_DISK_ACCESS as FDA_URL, SEND_SCRIPT,
+        Config, Failure, Output, Programs, BAD_CONTACT, BAD_TEXT, FULL_DISK_ACCESS as FDA_URL,
+        SEND_SCRIPT,
     };
     use serde_json::json;
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -353,69 +354,7 @@ mod tests {
         }
     }
 
-    // A stand-in Agent Hub and the child programs.
-
-    type Seen = Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>;
-
-    /// Gives the session cookie, a status list, and `{"from":"hub"}` for the rest; logs each
-    /// request line with its headers.
-    fn hub() -> (u16, Seen) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen: Seen = Arc::default();
-        let log = seen.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let log = log.clone();
-                std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut first = String::new();
-                    reader.read_line(&mut first).unwrap();
-                    let mut headers = Vec::new();
-                    let mut length = 0;
-                    loop {
-                        let mut line = String::new();
-                        reader.read_line(&mut line).unwrap();
-                        if line == "\r\n" || line.is_empty() {
-                            break;
-                        }
-                        if let Some((name, value)) = line.trim_end().split_once(':') {
-                            let (name, value) = (name.to_ascii_lowercase(), value.trim());
-                            if name == "content-length" {
-                                length = value.parse().unwrap_or(0);
-                            }
-                            headers.push((name, value.to_string()));
-                        }
-                    }
-                    let mut body = vec![0; length];
-                    let _ = reader.read_exact(&mut body);
-                    let first = first.trim().to_string();
-                    log.lock().unwrap().push((first.clone(), headers));
-                    let extra = if first.starts_with("GET /api/session ") {
-                        format!("Set-Cookie: inbox_session={TOKEN}; HttpOnly; Path=/\r\n")
-                    } else {
-                        String::new()
-                    };
-                    let body = if first.starts_with("GET /api/status") {
-                        json!({"statuses": {
-                            "instinct": {"label": BEEPER_LABEL, "detail": BEEPER_DETAIL, "ready": false},
-                            "slack": {"label": "Connected", "detail": "", "ready": true}},
-                            "beeper": "unauthorized"})
-                        .to_string()
-                    } else {
-                        r#"{"from":"hub"}"#.to_string()
-                    };
-                    let mut stream = stream;
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                });
-            }
-        });
-        (port, seen)
-    }
+    // The child programs.
 
     #[derive(Clone, Debug)]
     struct Call {
@@ -515,7 +454,6 @@ mod tests {
         fake: Arc<Fake>,
         sqlite: Arc<Counting>,
         port: u16,
-        hub: Seen,
         http: reqwest::Client,
         rt: tokio::runtime::Runtime,
     }
@@ -567,14 +505,14 @@ mod tests {
         let mut config = Config::live(&home, support.clone(), mac);
         config.ttl = ttl;
         let service = Imessage::new(config, sqlite.clone(), fake.clone());
-        let (hub_port, hub) = hub();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let dot_world = crate::dot::service::testing::world(false, |_| None);
-        let dot = DotCore::new(dot_world.service.clone(), Vec::new(), None);
+        let dot = DotCore::new(dot_world.service.clone(), Vec::new(), None, TOKEN.into());
         let routes = on.then(|| ImessageRoutes::new(service, dot.clone()));
         let slack = crate::slack::routes::idle(&dot);
-        crate::core::start_with(listener, hub_port, dot, None, None, routes, slack).unwrap();
+        let base = crate::base::routes::idle(&dot);
+        crate::core::start_with(listener, dot, None, None, routes, slack, base).unwrap();
         World {
             database: messages.join("chat.db"),
             home,
@@ -583,7 +521,6 @@ mod tests {
             fake,
             sqlite,
             port,
-            hub,
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             rt: runtime(),
         }
@@ -679,14 +616,6 @@ mod tests {
             self.post_json(&format!("/api/target/{agent}"), json!({"contact": contact}))
         }
 
-        fn hub_saw(&self, line: &str) -> bool {
-            self.hub
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(seen, _)| seen.starts_with(line))
-        }
-
         fn status(&self, refresh: bool) -> Value {
             let path = if refresh {
                 "/api/status?refresh=1"
@@ -712,10 +641,6 @@ mod tests {
         for agent in ["instinct", "fo", "boardy"] {
             assert_eq!(found["statuses"][agent], beeper, "{agent}");
         }
-        assert_eq!(
-            found["statuses"]["slack"],
-            json!({"label": "Connected", "detail": "", "ready": true})
-        );
         assert_eq!(found["beeper"], "unauthorized");
         // History and sending: the Beeper connection error, after the text check.
         for agent in ["instinct", "fo", "boardy"] {
@@ -861,36 +786,28 @@ mod tests {
         // What is not a route is Agent Hub's own 404.
         let missing = w.get("/api/messages/fo/foo");
         assert_eq!((missing.status, missing.error()), (404, NO_ROUTE.into()));
-        // Other agents' message routes still reach Agent Hub.
-        assert_eq!(w.get("/api/messages/fo-1234").status, 200);
-        assert!(w.hub_saw("GET /api/messages/fo-1234"));
+        // Other agents' message routes are not Apple Messages': here, the base's 404.
+        let other = w.get("/api/messages/fo-1234");
+        assert_eq!((other.status, other.error()), (404, NO_ROUTE.into()));
     }
 
     #[test]
     fn the_core_names_ready_agents_to_the_bug_report_and_no_request_can_forge_it() {
         let forged = "instinct,fo,boardy";
         let ask = |w: &World| {
-            w.send(
+            let found = w.send(
                 w.http
                     .get(w.url("/api/report-bug/details"))
                     .header("cookie", format!("inbox_session={TOKEN}"))
                     .header("x-clovy-messages-ready", forged),
             );
-            let seen = w.hub.lock().unwrap();
-            let (_, headers) = seen
-                .iter()
-                .find(|(line, _)| line.starts_with("GET /api/report-bug/details"))
-                .unwrap()
-                .clone();
-            headers
-                .into_iter()
-                .find(|(name, _)| name == "x-clovy-messages-ready")
-                .map(|(_, value)| value)
+            assert_eq!(found.status, 200);
+            found.json()["agents"].clone()
         };
-        // No Apple Messages service: nothing is set, and the forged header does not get through.
-        assert_eq!(ask(&world_with(false, false, STATUS_TTL)), None);
-        // With the service, nothing ready (off macOS): the header is there and empty.
-        assert_eq!(ask(&world(false)), Some(String::new()));
+        // No Apple Messages service, or nothing ready (off macOS): none is named, and the
+        // header Agent Hub once read changes nothing.
+        assert_eq!(ask(&world_with(false, false, STATUS_TTL)), json!([]));
+        assert_eq!(ask(&world(false)), json!([]));
     }
 
     const STATUS_TTL: Duration = Duration::from_secs(12);
@@ -994,8 +911,7 @@ mod tests {
         assert_eq!(found["statuses"]["instinct"], unlinked);
         assert_eq!(found["statuses"]["fo"], unlinked);
         assert_eq!(found["statuses"]["boardy"], unlinked);
-        // Agent Hub's other entries and its Beeper state stay.
-        assert_eq!(found["statuses"]["slack"]["ready"], true);
+        // The base's Beeper state stays.
         assert_eq!(found["beeper"], "unauthorized");
         // Kept: no more database runs until the cache is bypassed or cleared.
         let runs = w.sqlite_runs();
@@ -1040,24 +956,15 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn the_bug_report_header_lists_the_ready_agents() {
+    fn the_bug_report_lists_the_ready_agents() {
         let w = world(true);
         w.linked_fo();
-        w.send(
+        let found = w.send(
             w.http
                 .get(w.url("/api/report-bug/details"))
                 .header("cookie", format!("inbox_session={TOKEN}")),
         );
-        let seen = w.hub.lock().unwrap();
-        let (_, headers) = seen
-            .iter()
-            .find(|(line, _)| line.starts_with("GET /api/report-bug/details"))
-            .unwrap();
-        let value = headers
-            .iter()
-            .find(|(name, _)| name == "x-clovy-messages-ready")
-            .map(|(_, value)| value.as_str());
-        assert_eq!(value, Some("fo"));
+        assert_eq!(found.json()["agents"], json!(["Fo"]));
     }
 
     #[cfg(target_os = "macos")]

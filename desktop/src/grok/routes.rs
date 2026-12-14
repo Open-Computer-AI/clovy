@@ -167,14 +167,8 @@ impl GrokCore {
         &self.grok
     }
 
-    pub async fn answer(
-        &self,
-        request: Request<Incoming>,
-        claim: Claim,
-        public: u16,
-        hub_port: u16,
-    ) -> Reply {
-        if let Err(refused) = self.dot.admit(&request, public, hub_port).await {
+    pub async fn answer(&self, request: Request<Incoming>, claim: Claim, public: u16) -> Reply {
+        if let Err(refused) = self.dot.admit(&request, public).await {
             return error_reply(refused);
         }
         match self.route(request, claim, public).await {
@@ -558,9 +552,7 @@ mod tests {
     use super::*;
     use crate::dot::fake::Reply as Answer;
     use crate::grok::service::testing::*;
-    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
-    use std::sync::Mutex;
 
     const TOKEN: &str = "session-token-1234";
 
@@ -676,85 +668,23 @@ mod tests {
         }
     }
 
-    type Log = Arc<Mutex<Vec<String>>>;
-
-    /// A stand-in Agent Hub, logging request lines.
-    fn hub() -> (u16, Log) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen: Log = Arc::default();
-        let log = seen.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let log = log.clone();
-                std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut first = String::new();
-                    reader.read_line(&mut first).unwrap();
-                    let mut length = 0;
-                    loop {
-                        let mut line = String::new();
-                        reader.read_line(&mut line).unwrap();
-                        if line == "\r\n" || line.is_empty() {
-                            break;
-                        }
-                        if let Some(value) =
-                            line.to_ascii_lowercase().strip_prefix("content-length:")
-                        {
-                            length = value.trim().parse().unwrap_or(0);
-                        }
-                    }
-                    let mut body = vec![0; length];
-                    let _ = reader.read_exact(&mut body);
-                    log.lock().unwrap().push(first.trim().to_string());
-                    let (extra, body) = if first.starts_with("GET /api/session ") {
-                        (
-                            format!("Set-Cookie: inbox_session={TOKEN}; HttpOnly; Path=/\r\n"),
-                            "{}".to_string(),
-                        )
-                    } else if first.starts_with("GET /api/status") {
-                        let stale = format!("grok-{OTHER}");
-                        (String::new(), json!({"statuses": {
-                            "instinct": {"label": "Connected", "detail": "", "ready": true},
-                            "grok": {"label": "Nuncio configured", "detail": "", "ready": true},
-                            stale: {"label": "Connected", "ready": true, "feed": true, "attachmentLimit": 20971520}},
-                            "grokBots": [{"id": "stale"}], "grokAccounts": [], "beeper": "unauthorized"}).to_string())
-                    } else if first.starts_with("GET /api/grok/signin/status") {
-                        (String::new(), r#"{"state":"linked"}"#.to_string())
-                    } else {
-                        (String::new(), r#"{"ok":true,"from":"hub"}"#.to_string())
-                    };
-                    let mut stream = stream;
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                });
-            }
-        });
-        (port, seen)
-    }
-
     struct Served {
         port: u16,
-        hub: Log,
         world: World,
         http: reqwest::Client,
     }
 
     fn serve(world: World) -> Served {
-        let (hub_port, hub) = hub();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let dot_world = crate::dot::service::testing::world(false, |_| None);
-        let dot = DotCore::new(dot_world.service.clone(), Vec::new(), None);
+        let dot = DotCore::new(dot_world.service.clone(), Vec::new(), None, TOKEN.into());
         let grok = GrokCore::new(world.grok.clone(), dot.clone());
         let slack = crate::slack::routes::idle(&dot);
-        crate::core::start_with(listener, hub_port, dot, Some(grok), None, None, slack).unwrap();
+        let base = crate::base::routes::idle(&dot);
+        crate::core::start_with(listener, dot, Some(grok), None, None, slack, base).unwrap();
         Served {
             port,
-            hub,
             world,
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
         }
@@ -791,14 +721,6 @@ mod tests {
             )
             .await
         }
-
-        fn hub_saw(&self, line: &str) -> bool {
-            self.hub
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|seen| seen.starts_with(line))
-        }
     }
 
     fn backend() -> impl Fn(&crate::dot::fake::Seen) -> Answer + Send + Sync {
@@ -818,14 +740,13 @@ mod tests {
     }
 
     #[test]
-    fn status_puts_the_cores_grok_in_agent_hubs_reply() {
+    fn status_puts_the_cores_grok_in_the_base() {
         let served = serve(world(&[], true, backend()));
         let rt = runtime();
         rt.block_on(served.world.grok.clone().probe());
         let (status, body) = rt.block_on(served.get("/api/status?refresh=1"));
         assert_eq!(status, 200);
         let statuses = &body["statuses"];
-        assert_eq!(statuses["instinct"]["label"], json!("Connected"));
         // As in Agent Hub, the primary bot's entry is the `grok` entry.
         let bot = json!({"label": "Connected", "detail": USING_SIGN_IN_TEXT, "ready": true, "feed": true,
                          "attachmentLimit": 20971520});
@@ -902,8 +823,6 @@ mod tests {
             "--b--",
         ));
         assert_eq!(status, 400);
-        assert!(!served.hub_saw("POST /api/messages/grok "));
-        assert!(!served.hub_saw("GET /api/messages/grok "));
 
         let (status, page) = rt.block_on(served.get("/api/grok/history?before=10"));
         assert_eq!((status, page["more"].clone()), (200, json!(false)));
@@ -928,7 +847,6 @@ mod tests {
             (status, accounts["accounts"][0]["botsCount"].clone()),
             (200, json!(2))
         );
-        assert!(!served.hub_saw("GET /api/grok/"));
     }
 
     #[test]
@@ -1062,8 +980,6 @@ mod tests {
         );
         let (status, checked) = rt.block_on(served.post("/api/grok/signin/check", json, "{}"));
         assert_eq!((status, checked), (200, json!({"ok": true})));
-        assert!(!served.hub_saw("GET /api/grok/"));
-        assert!(!served.hub_saw("POST /api/grok/"));
     }
 
     #[test]

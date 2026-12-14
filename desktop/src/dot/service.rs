@@ -1013,11 +1013,17 @@ impl Service {
         };
         let client = self.client(&login);
         let rows = self.live_rows(&client, &room).await.map_err(|error| {
-            eprintln!("dot: live messages for {route} could not be read: {error}");
+            crate::base::log::error(
+                "dot",
+                &format!("live messages for {route} could not be read: {error}"),
+            );
             refuse(REFRESH_FAILED)
         })?;
         let mut messages = history::project_live(&room.state, &rows).map_err(|error| {
-            eprintln!("dot: live messages for {route} could not be shown: {error:?}");
+            crate::base::log::error(
+                "dot",
+                &format!("live messages for {route} could not be shown: {error:?}"),
+            );
             refuse(REFRESH_FAILED)
         })?;
         if messages.len() > LIVE_LIMIT {

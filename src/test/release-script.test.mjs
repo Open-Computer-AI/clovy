@@ -133,7 +133,9 @@ describe("pnpm release", () => {
       '"rm -rf /tmp/target/release/bundle/deb /tmp/target/release/bundle/appimage/Clovy.AppDir /tmp/target/release/bundle/appimage/*.AppImage"',
     );
     expect(wipe).toBeGreaterThan(-1);
-    expect(wipe).toBeLessThan(source.indexOf('"tauri build --config /work/tauri.conf.json --bundles deb"'));
+    expect(wipe).toBeLessThan(
+      source.indexOf('"tauri build --config /work/tauri.conf.json --bundles deb"'),
+    );
   });
 
   it("names the five installers", () => {

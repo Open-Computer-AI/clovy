@@ -106,19 +106,11 @@ impl FoCore {
         Arc::new(Self { fo, dot })
     }
 
-    pub async fn answer(
-        &self,
-        request: Request<Incoming>,
-        claim: Claim,
-        public: u16,
-        hub_port: u16,
-    ) -> Reply {
+    pub async fn answer(&self, request: Request<Incoming>, claim: Claim, public: u16) -> Reply {
         let admitted = match claim {
             // The shell's sign-in steps carry the process secret instead of a session.
-            Claim::Native(_) => self
-                .dot
-                .admit_native(&request, public, hub_port, NATIVE_ONLY),
-            _ => self.dot.admit(&request, public, hub_port).await,
+            Claim::Native(_) => self.dot.admit_native(&request, public, NATIVE_ONLY),
+            _ => self.dot.admit(&request, public).await,
         };
         if let Err(refused) = admitted {
             return error_reply(refused);
@@ -189,7 +181,7 @@ impl FoCore {
         }
     }
 
-    /// Adds the Fo account's part to Agent Hub's `/api/status` reply: a status per Fo chat,
+    /// Adds the Fo account's part to the `/api/status` reply: a status per Fo chat,
     /// `fo` (the account state), and "Sign in to Fo" in place of the iMessage `fo` status
     /// when Fo goes through a signed-out account. Anything but a JSON 200 passes through.
     pub async fn with_statuses(&self, response: Response<Body>) -> Response<Body> {
@@ -231,7 +223,7 @@ impl FoCore {
         Response::from_parts(parts, full(Bytes::from(found.to_string())))
     }
 
-    /// How many Fo chats are ready, for Agent Hub's bug report.
+    /// How many Fo chats are ready, for the bug report.
     pub fn ready_count(&self) -> usize {
         self.fo.ready_count()
     }
@@ -243,9 +235,7 @@ mod tests {
     use crate::dot::fake::Seen;
     use crate::fo::fake::Answer;
     use crate::fo::service::testing::*;
-    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
-    use std::sync::Mutex;
 
     const TOKEN: &str = "session-token-1234";
     const NATIVE_KEY: &str = "native-key-0123456789abcdef";
@@ -314,76 +304,13 @@ mod tests {
         }
     }
 
-    type Log = Arc<Mutex<Vec<String>>>;
-
-    /// A stand-in Agent Hub, logging request lines; its status has an iMessage `fo` entry
-    /// and a stale Fo chat.
-    fn hub() -> (u16, Log) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen: Log = Arc::default();
-        let log = seen.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let log = log.clone();
-                std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut first = String::new();
-                    reader.read_line(&mut first).unwrap();
-                    let mut length = 0;
-                    loop {
-                        let mut line = String::new();
-                        reader.read_line(&mut line).unwrap();
-                        if line == "\r\n" || line.is_empty() {
-                            break;
-                        }
-                        if let Some(value) =
-                            line.to_ascii_lowercase().strip_prefix("content-length:")
-                        {
-                            length = value.trim().parse().unwrap_or(0);
-                        }
-                    }
-                    let mut body = vec![0; length];
-                    let _ = reader.read_exact(&mut body);
-                    log.lock().unwrap().push(first.trim().to_string());
-                    let (extra, body) = if first.starts_with("GET /api/session ") {
-                        (
-                            format!("Set-Cookie: inbox_session={TOKEN}; HttpOnly; Path=/\r\n"),
-                            "{}".to_string(),
-                        )
-                    } else if first.starts_with("GET /api/status") {
-                        (
-                            String::new(),
-                            json!({"statuses": {
-                            "fo": {"label": "Connected", "detail": "", "ready": true},
-                            "instinct": {"label": "Connected", "detail": "", "ready": true},
-                            "fo-stale": {"label": "Connected", "ready": true}}})
-                            .to_string(),
-                        )
-                    } else {
-                        (String::new(), r#"{"ok":true,"from":"hub"}"#.to_string())
-                    };
-                    let mut stream = stream;
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                });
-            }
-        });
-        (port, seen)
-    }
-
     struct Served {
         port: u16,
-        hub: Log,
         world: World,
         http: reqwest::Client,
     }
 
     fn serve(world: World) -> Served {
-        let (hub_port, hub) = hub();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let dot_world = crate::dot::service::testing::world(false, |_| None);
@@ -391,13 +318,14 @@ mod tests {
             dot_world.service.clone(),
             Vec::new(),
             Some(NATIVE_KEY.into()),
+            TOKEN.into(),
         );
         let fo = FoCore::new(world.fo.clone(), dot.clone());
         let slack = crate::slack::routes::idle(&dot);
-        crate::core::start_with(listener, hub_port, dot, None, Some(fo), None, slack).unwrap();
+        let base = crate::base::routes::idle(&dot);
+        crate::core::start_with(listener, dot, None, Some(fo), None, slack, base).unwrap();
         Served {
             port,
-            hub,
             world,
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
         }
@@ -445,14 +373,6 @@ mod tests {
                 request = request.header("x-mossline-native", key);
             }
             self.got(request).await
-        }
-
-        fn hub_saw(&self, line: &str) -> bool {
-            self.hub
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|seen| seen.starts_with(line))
         }
     }
 
@@ -526,7 +446,6 @@ mod tests {
             ),
         );
         assert_eq!(status, 403);
-        assert!(!served.hub_saw("POST /api/fo/"));
     }
 
     #[test]
@@ -536,10 +455,7 @@ mod tests {
         let (status, body) = rt.block_on(served.get("/api/status"));
         assert_eq!(status, 200);
         let statuses = &body["statuses"];
-        assert_eq!(statuses["instinct"]["label"], json!("Connected"));
-        // The iMessage Fo stays as Agent Hub said while Fo goes through iMessage.
-        assert_eq!(statuses["fo"]["label"], json!("Connected"));
-        assert!(statuses.get("fo-stale").is_none());
+        assert!(statuses.get("fo").is_none());
         assert_eq!(
             statuses["fo-s1"],
             json!({"label": "Connected", "detail": "Using Sam.", "ready": true, "responding": false})
@@ -556,6 +472,29 @@ mod tests {
             json!({"label": SIGN_IN_LABEL, "detail": SIGN_IN_DETAIL, "ready": false})
         );
         assert_eq!(body["fo"]["signedIn"], json!(false));
+
+        // Over another owner's entries: the iMessage Fo stays while Fo goes through
+        // iMessage, and a Fo chat that is no longer there goes.
+        let dot_world = crate::dot::service::testing::world(false, |_| None);
+        let dot = DotCore::new(dot_world.service.clone(), Vec::new(), None, TOKEN.into());
+        let fo = FoCore::new(served.world.fo.clone(), dot);
+        let before = crate::dot::routes::boxed(crate::dot::routes::reply(
+            200,
+            &json!({"statuses": {
+                "fo": {"label": "Connected", "detail": "", "ready": true},
+                "instinct": {"label": "Connected", "detail": "", "ready": true},
+                "fo-stale": {"label": "Connected", "ready": true}}}),
+        ));
+        let merged = rt.block_on(async {
+            let response = fo.with_statuses(before).await;
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        });
+        let statuses = &merged["statuses"];
+        assert_eq!(statuses["instinct"]["label"], json!("Connected"));
+        assert_eq!(statuses["fo"]["label"], json!("Connected"));
+        assert!(statuses.get("fo-stale").is_none());
+        assert_eq!(statuses["fo-s1"]["ready"], json!(true));
     }
 
     #[test]
@@ -615,8 +554,6 @@ mod tests {
         let (status, out) = rt.block_on(served.post("/api/fo/signout", json, "{}"));
         assert_eq!((status, out), (200, json!({"signedIn": false})));
         assert_eq!(served.world.primary.get(), None);
-        assert!(!served.hub_saw("GET /api/fo/"));
-        assert!(!served.hub_saw("POST /api/fo/"));
     }
 
     #[test]
@@ -680,11 +617,12 @@ mod tests {
             ),
         );
         assert_eq!(status, 403);
-        assert!(!served.hub_saw("GET /api/messages/fo-"));
-        assert!(!served.hub_saw("POST /api/messages/fo-"));
-        // The iMessage Fo still goes to Agent Hub.
-        let (_, hub) = rt.block_on(served.get("/api/messages/fo"));
-        assert_eq!(hub["from"], json!("hub"));
+        // The iMessage Fo is Apple Messages' route: without that core it is the base's 404.
+        let (status, missing) = rt.block_on(served.get("/api/messages/fo"));
+        assert_eq!(
+            (status, missing),
+            (404, json!({"error": "This inbox route does not exist."}))
+        );
     }
 
     #[test]

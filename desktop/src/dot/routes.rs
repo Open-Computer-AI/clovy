@@ -1,20 +1,16 @@
 //! The window's Dot routes, answered by the core. Every request
-//! meets the rules Agent Hub's `Handler.route` applies: the loopback Host, the
+//! meets the rules Agent Hub's `Handler.route` applied: the loopback Host, the
 //! `inbox_session` cookie, the `Origin` of a write, and the size and type of a body. The
-//! session token is Agent Hub's own, read once from its `/api/session`, so one cookie keeps
-//! working for every route whichever process answers it.
+//! session token is the core's own, made once per launch and held in memory only; the
+//! window gets it from `/api/session` or the packaged index (`crate::base`).
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use http_body_util::{BodyExt, Empty, Full, Limited};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{HeaderValue, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
+use hyper::header::{HeaderValue, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, ORIGIN};
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::client::legacy::{connect::HttpConnector, Client};
-use hyper_util::rt::TokioExecutor;
 use serde_json::{json, Map, Value};
-use tokio::time::Instant;
 
 use super::service::{self, is_route, DotError, Service, Upload};
 
@@ -32,9 +28,8 @@ pub fn boxed(reply: Reply) -> Response<Body> {
 
 const JSON_LIMIT: usize = 70_000;
 const UPLOAD_SLACK: usize = 65_536;
-/// The most of Agent Hub's `/api/status` the core reads to add Dot's entries.
+/// The most of the `/api/status` base the core reads to add Dot's entries.
 const STATUS_LIMIT: usize = 8 << 20;
-const SESSION_RECHECK: Duration = Duration::from_secs(5);
 
 const WRONG_HOST: &str = "Open the inbox using its loopback URL.";
 const NO_SESSION: &str = "Open Clovy to start a local session.";
@@ -51,7 +46,7 @@ const BAD_CAPTION: &str = "The attachment caption must be valid UTF-8.";
 const BAD_UPDATES_CURSOR: &str = "The Dot live sync cursor is invalid.";
 const BAD_CARD: &str = "That answer is not one Clovy can send.";
 const ONE_ENTRY: &str = "Choose one file to open.";
-const HUB_DOWN: &str = "Clovy's local service is not responding.";
+const NOT_RESPONDING: &str = "Clovy's local service is not responding.";
 const NATIVE_ONLY: &str = "Start Dot sign-in from the desktop app.";
 const NO_AVATAR: &str = "The Dot avatar is unavailable.";
 const NO_KEPT: &str = "Your own character is not available.";
@@ -85,7 +80,7 @@ const NATIVE: [&str; 9] = [
 /// A route the core answers for Dot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Claim {
-    /// `GET /api/status`: Agent Hub's reply with Dot's entries added.
+    /// `GET /api/status`: the base with Dot's entries added.
     Status,
     Messages(String),
     Send(String),
@@ -106,7 +101,7 @@ pub enum Claim {
     Profile(String),
     KeptCharacter(String),
     Avatar(String, String),
-    /// `POST /api/transcribe`: ChatGPT first, then Agent Hub (which has Grok).
+    /// `POST /api/transcribe`: ChatGPT first, then the core's Grok.
     Transcribe,
     /// `GET /api/dot-character/entry`: the 3D engine's frame and the preset characters.
     CharacterEntry,
@@ -300,7 +295,7 @@ fn decode(text: &str) -> String {
 }
 
 /// `%XX` escapes as bytes (and `+` as a space when `plus`); a broken escape stays as it is.
-fn unescape(raw: &[u8], plus: bool) -> Vec<u8> {
+pub(crate) fn unescape(raw: &[u8], plus: bool) -> Vec<u8> {
     let hex = |byte: u8| (byte as char).to_digit(16).map(|d| d as u8);
     let mut out = Vec::with_capacity(raw.len());
     let mut at = 0;
@@ -333,21 +328,17 @@ pub fn cookie(header: &str, name: &str) -> Option<String> {
     })
 }
 
-/// Agent Hub's first rule: the request names the window's loopback address (or the core's
-/// private one for Agent Hub).
-fn loopback_host(request: &Request<Incoming>, public: u16, hub_port: u16) -> Result<(), Refusal> {
+/// Agent Hub's first rule: the request names the window's loopback address, exactly.
+pub(crate) fn loopback_host(request: &Request<Incoming>, public: u16) -> Result<(), Refusal> {
     let host = request.headers().get(HOST).and_then(|h| h.to_str().ok());
-    let hosts = [
-        format!("127.0.0.1:{public}"),
-        format!("127.0.0.1:{hub_port}"),
-    ];
-    if host.is_some_and(|host| hosts.iter().any(|h| h == host)) {
+    if host == Some(format!("127.0.0.1:{public}").as_str()) {
         Ok(())
     } else {
         Err(refusal(403, WRONG_HOST))
     }
 }
 
+/// Whether two secrets are equal, comparing every byte whatever differs first.
 fn same(a: &str, b: &str) -> bool {
     a.len() == b.len()
         && a.bytes()
@@ -356,17 +347,13 @@ fn same(a: &str, b: &str) -> bool {
             == 0
 }
 
-type Hub = Client<HttpConnector, Empty<Bytes>>;
-type HubWithBody = Client<HttpConnector, Full<Bytes>>;
-
 /// The core's Dot routes, over a [`Service`].
 pub struct DotCore {
     service: Arc<Service>,
     /// Write origins besides the window's own: the dev frontend.
     origins: Vec<String>,
-    hub: Hub,
-    hub_with_body: HubWithBody,
-    session: tokio::sync::Mutex<(Option<String>, Option<Instant>)>,
+    /// This launch's session token, which the `inbox_session` cookie must carry.
+    session: String,
     /// The process secret the Tauri shell sends as `X-Mossline-Native`.
     native_key: Option<String>,
     /// The core's Grok, which transcribes for Grok.
@@ -374,17 +361,17 @@ pub struct DotCore {
 }
 
 impl DotCore {
+    /// `session` is this launch's session token ([`crate::base::new_session`]).
     pub fn new(
         service: Arc<Service>,
         origins: Vec<String>,
         native_key: Option<String>,
+        session: String,
     ) -> Arc<Self> {
         Arc::new(Self {
             service,
             origins,
-            hub: Client::builder(TokioExecutor::new()).build_http(),
-            hub_with_body: Client::builder(TokioExecutor::new()).build_http(),
-            session: tokio::sync::Mutex::new((None, None)),
+            session,
             native_key: native_key.filter(|key| !key.is_empty()),
             grok: std::sync::OnceLock::new(),
         })
@@ -404,32 +391,9 @@ impl DotCore {
         &self.service
     }
 
-    /// Agent Hub's session token, from its `/api/session`.
-    async fn hub_session(&self, public: u16, hub_port: u16, again: bool) -> Option<String> {
-        let mut held = self.session.lock().await;
-        if let (Some(token), false) = (&held.0, again) {
-            return Some(token.clone());
-        }
-        if again && held.1.is_some_and(|at| at.elapsed() < SESSION_RECHECK) {
-            return held.0.clone();
-        }
-        held.1 = Some(Instant::now());
-        let request = Request::builder()
-            .uri(format!("http://127.0.0.1:{hub_port}/api/session"))
-            .header(HOST, format!("127.0.0.1:{public}"))
-            .body(Empty::new())
-            .ok()?;
-        let asked = tokio::time::timeout(Duration::from_secs(10), self.hub.request(request));
-        let response = asked.await.ok()?.ok()?;
-        let token = response
-            .headers()
-            .get_all(SET_COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .find_map(|value| cookie(value.split(';').next().unwrap_or(""), "inbox_session"))
-            .filter(|token| !token.is_empty())?;
-        held.0 = Some(token.clone());
-        Some(token)
+    /// This launch's session token, for the cookie the window is given.
+    pub(crate) fn session(&self) -> &str {
+        &self.session
     }
 
     /// The request rules every claimed route meets before it is answered.
@@ -437,9 +401,8 @@ impl DotCore {
         &self,
         request: &Request<Incoming>,
         public: u16,
-        hub_port: u16,
     ) -> Result<(), Refusal> {
-        loopback_host(request, public, hub_port)?;
+        loopback_host(request, public)?;
         let given = request
             .headers()
             .get_all(COOKIE)
@@ -447,18 +410,8 @@ impl DotCore {
             .filter_map(|value| value.to_str().ok())
             .find_map(|value| cookie(value, "inbox_session"))
             .unwrap_or_default();
-        if given.is_empty() {
+        if given.is_empty() || self.session.is_empty() || !same(&self.session, &given) {
             return Err(refusal(403, NO_SESSION));
-        }
-        let mut token = self.hub_session(public, hub_port, false).await;
-        if token.as_deref().is_some_and(|token| !same(token, &given)) {
-            // Agent Hub may have started again with a new token.
-            token = self.hub_session(public, hub_port, true).await;
-        }
-        match token {
-            None => return Err(refusal(502, HUB_DOWN)),
-            Some(token) if !same(&token, &given) => return Err(refusal(403, NO_SESSION)),
-            Some(_) => {}
         }
         if request.method() == Method::POST {
             let origin = request.headers().get(ORIGIN).and_then(|o| o.to_str().ok());
@@ -478,10 +431,9 @@ impl DotCore {
         &self,
         request: &Request<Incoming>,
         public: u16,
-        hub_port: u16,
         refused: &str,
     ) -> Result<(), Refusal> {
-        loopback_host(request, public, hub_port)?;
+        loopback_host(request, public)?;
         let given = request
             .headers()
             .get("x-mossline-native")
@@ -493,7 +445,7 @@ impl DotCore {
         }
     }
 
-    /// Adds Dot's entries to Agent Hub's `/api/status` reply. Anything but a JSON 200 passes
+    /// Adds Dot's entries to the `/api/status` reply. Anything but a JSON 200 passes
     /// through as it came.
     pub async fn with_statuses(&self, response: Response<Body>) -> Response<Body> {
         let json = response
@@ -506,7 +458,7 @@ impl DotCore {
         }
         let (mut parts, body) = response.into_parts();
         let Ok(collected) = Limited::new(body, STATUS_LIMIT).collect().await else {
-            return boxed(error_reply(refusal(502, HUB_DOWN)));
+            return boxed(error_reply(refusal(502, NOT_RESPONDING)));
         };
         let raw = collected.to_bytes();
         let parsed: Option<Value> = serde_json::from_slice(&raw).ok();
@@ -531,16 +483,10 @@ impl DotCore {
     }
 
     /// Answers a claimed route other than [`Claim::Status`].
-    pub async fn answer(
-        &self,
-        request: Request<Incoming>,
-        claim: Claim,
-        public: u16,
-        hub_port: u16,
-    ) -> Reply {
+    pub async fn answer(&self, request: Request<Incoming>, claim: Claim, public: u16) -> Reply {
         if let Claim::Native(step) = &claim {
             // The shell's sign-in steps carry the process secret instead of a session.
-            return match self.native(request, step, public, hub_port).await {
+            return match self.native(request, step, public).await {
                 Ok(body) => reply(200, &body),
                 Err(refused) => error_reply(refused),
             };
@@ -550,13 +496,13 @@ impl DotCore {
         // Hub served them: they are the ChatGPT app's own files, not the person's.
         match &claim {
             Claim::CharacterEntry => {
-                return match loopback_host(&request, public, hub_port) {
+                return match loopback_host(&request, public) {
                     Ok(()) => reply(200, &service.character_entry()),
                     Err(refused) => error_reply(refused),
                 };
             }
             Claim::EngineFile(rel) => {
-                return match loopback_host(&request, public, hub_port) {
+                return match loopback_host(&request, public) {
                     Err(refused) => error_reply(refused),
                     Ok(()) => match service.engine_file(rel) {
                         Some((kind, data)) => engine_file(kind, data),
@@ -566,7 +512,7 @@ impl DotCore {
             }
             _ => {}
         }
-        if let Err(refused) = self.admit(&request, public, hub_port).await {
+        if let Err(refused) = self.admit(&request, public).await {
             return error_reply(refused);
         }
         match claim {
@@ -588,7 +534,7 @@ impl DotCore {
                     None => error_reply(refusal(404, NO_KEPT)),
                 }
             }
-            Claim::Transcribe => return self.transcribe(request, hub_port).await,
+            Claim::Transcribe => return self.transcribe(request).await,
             _ => {}
         }
         match self.route(request, claim).await {
@@ -603,9 +549,8 @@ impl DotCore {
         request: Request<Incoming>,
         step: &str,
         public: u16,
-        hub_port: u16,
     ) -> Result<Value, Refusal> {
-        self.admit_native(&request, public, hub_port, NATIVE_ONLY)?;
+        self.admit_native(&request, public, NATIVE_ONLY)?;
         let service = &self.service;
         Ok(match step {
             "start" => service.begin_window(),
@@ -628,14 +573,10 @@ impl DotCore {
     }
 
     /// `POST /api/transcribe`: Agent Hub's checks and provider order. ChatGPT is asked here
-    /// with a Dot account, Grok with the core's own Grok, else Agent Hub's, which gets the
-    /// same body.
-    async fn transcribe(&self, request: Request<Incoming>, hub_port: u16) -> Reply {
-        let forwarded: Vec<_> = [HOST, COOKIE, ORIGIN, CONTENT_TYPE]
-            .into_iter()
-            .filter_map(|name| Some((name.clone(), request.headers().get(&name)?.clone())))
-            .collect();
-        let (raw, body) = match read_json(request, TRANSCRIBE_LIMIT).await {
+    /// with a Dot account, Grok with the core's own Grok; with neither the answer is the
+    /// 503 Agent Hub gave (D8).
+    async fn transcribe(&self, request: Request<Incoming>) -> Reply {
+        let (_, body) = match read_json(request, TRANSCRIBE_LIMIT).await {
             Ok(read) => read,
             Err(refused) => return error_reply(refused),
         };
@@ -673,43 +614,31 @@ impl DotCore {
                 Some(Err(error)) => Some(error),
                 None => None,
             };
-            let answer = self
-                .grok_transcribe(&forwarded, raw, hub_port, agent, pcm_text, language)
-                .await;
+            let answer = self.grok_transcribe(agent, pcm_text, language).await;
             return match (answer.status().as_u16(), error) {
                 (503, Some(error)) => error_reply(Refusal(503, error)),
                 _ => answer,
             };
         }
-        let answer = self
-            .grok_transcribe(&forwarded, raw, hub_port, agent, pcm_text, language)
-            .await;
+        let answer = self.grok_transcribe(agent, pcm_text, language).await;
         if answer.status().as_u16() != 503 {
             return answer;
         }
-        let hub_error = reply_error(&answer).await;
+        let grok_error = reply_error(&answer).await;
         match chatgpt().await {
             Some(Ok(found)) => reply(200, &found),
-            Some(Err(error)) if hub_error.as_deref().is_none_or(|e| e == NO_TRANSCRIBER) => {
+            Some(Err(error)) if grok_error.as_deref().is_none_or(|e| e == NO_TRANSCRIBER) => {
                 error_reply(Refusal(503, error))
             }
-            _ => answer_with(503, hub_error.unwrap_or_else(|| NO_TRANSCRIBER.into())),
+            _ => answer_with(503, grok_error.unwrap_or_else(|| NO_TRANSCRIBER.into())),
         }
     }
 
-    /// Grok's half of `/api/transcribe`: the core's Grok when it has one (Agent Hub's
-    /// `transcribe` for Grok), else the same request at Agent Hub.
-    async fn grok_transcribe(
-        &self,
-        headers: &[(hyper::header::HeaderName, HeaderValue)],
-        raw: Bytes,
-        hub_port: u16,
-        agent: &str,
-        pcm: &str,
-        language: &str,
-    ) -> Reply {
+    /// Grok's half of `/api/transcribe` (Agent Hub's `transcribe` for Grok): the core's Grok,
+    /// else the 503 for no transcriber. Only a core without `$HOME` has no Grok.
+    async fn grok_transcribe(&self, agent: &str, pcm: &str, language: &str) -> Reply {
         let Some(grok) = self.grok.get() else {
-            return self.hub_transcribe(headers, raw, hub_port).await;
+            return error_reply(refusal(503, NO_TRANSCRIBER));
         };
         if pcm.is_empty() {
             return error_reply(refusal(503, NO_TRANSCRIBER));
@@ -722,36 +651,6 @@ impl DotCore {
         match grok.transcribe(pcm, route, language).await {
             Ok(found) => reply(200, &found),
             Err(crate::grok::service::GrokError(text)) => error_reply(Refusal(503, text)),
-        }
-    }
-
-    /// The same request at Agent Hub, its reply read whole.
-    async fn hub_transcribe(
-        &self,
-        headers: &[(hyper::header::HeaderName, HeaderValue)],
-        raw: Bytes,
-        hub_port: u16,
-    ) -> Reply {
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri(format!("http://127.0.0.1:{hub_port}/api/transcribe"));
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        let Ok(request) = request.body(Full::new(raw)) else {
-            return error_reply(refusal(502, HUB_DOWN));
-        };
-        let asked = tokio::time::timeout(
-            Duration::from_secs(120),
-            self.hub_with_body.request(request),
-        );
-        let Ok(Ok(response)) = asked.await else {
-            return error_reply(refusal(502, HUB_DOWN));
-        };
-        let (parts, body) = response.into_parts();
-        match Limited::new(body, 1 << 20).collect().await {
-            Ok(collected) => Response::from_parts(parts, Full::new(collected.to_bytes())),
-            Err(_) => error_reply(refusal(502, HUB_DOWN)),
         }
     }
 
@@ -1443,135 +1342,41 @@ mod tests {
 
 #[cfg(test)]
 mod served {
-    //! The routes as the window meets them: through the core's own server, in front of a
-    //! stand-in Agent Hub, with ChatGPT faked.
+    //! The routes as the window meets them: through the core's own server, with ChatGPT
+    //! faked.
     use super::*;
     use crate::dot::fake::{Reply as Answer, Seen};
     use crate::dot::service::testing::{self, row, World};
     use crate::dot::service::{features, signin};
     use sha2::Digest;
     use signin::NO_LOCAL;
-    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     const TOKEN: &str = "session-token-1234";
     const NATIVE_KEY: &str = "native-key-0123456789abcdef";
-    const HUB_STATUS: &str = r#"{"statuses": {"instinct": {"label": "Connected", "detail": "", "ready": true}, "dot": {"label": "legacy"}}, "fo": null}"#;
-
-    /// A stand-in Agent Hub: `/api/session` sets the cookie, `/api/status` answers
-    /// [`HUB_STATUS`], anything else the 404 it gives for a Dot route. It keeps every
-    /// request line it is sent.
-    /// Request lines, and header lines, Agent Hub was sent.
-    type Log = Arc<Mutex<Vec<String>>>;
-
-    fn hub() -> (u16, Log, Log) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let headers = Arc::new(Mutex::new(Vec::new()));
-        let log = seen.clone();
-        let header_log = headers.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let log = log.clone();
-                let header_log = header_log.clone();
-                std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut first = String::new();
-                    reader.read_line(&mut first).unwrap();
-                    let mut length = 0;
-                    let mut host = String::new();
-                    loop {
-                        let mut line = String::new();
-                        reader.read_line(&mut line).unwrap();
-                        if line == "\r\n" || line.is_empty() {
-                            break;
-                        }
-                        header_log
-                            .lock()
-                            .unwrap()
-                            .push(line.trim().to_ascii_lowercase());
-                        if let Some(value) = line.to_ascii_lowercase().strip_prefix("host:") {
-                            host = value.trim().to_string();
-                        }
-                        if let Some(value) =
-                            line.to_ascii_lowercase().strip_prefix("content-length:")
-                        {
-                            length = value.trim().parse().unwrap_or(0);
-                        }
-                    }
-                    let mut body = vec![0; length];
-                    let _ = reader.read_exact(&mut body);
-                    log.lock().unwrap().push(first.trim().to_string());
-                    let (status, extra, body) = if !host.starts_with("127.0.0.1:") {
-                        (
-                            "403 Forbidden",
-                            String::new(),
-                            r#"{"error": "Open the inbox using its loopback URL."}"#.to_string(),
-                        )
-                    } else if first.starts_with("GET /api/session ") {
-                        ("200 OK", format!("Set-Cookie: inbox_session={TOKEN}; HttpOnly; SameSite=Lax; Path=/\r\n"), r#"{"service":"agent-hub"}"#.to_string())
-                    } else if first.starts_with("GET /api/status") {
-                        ("200 OK", String::new(), HUB_STATUS.to_string())
-                    } else if first.starts_with("POST /api/transcribe ") {
-                        // Agent Hub has Grok only.
-                        if String::from_utf8_lossy(&body).contains("\"pcmBase64\"") {
-                            (
-                                "200 OK",
-                                String::new(),
-                                r#"{"text": "from grok", "provider": "grok"}"#.to_string(),
-                            )
-                        } else {
-                            (
-                                "503 Service Unavailable",
-                                String::new(),
-                                format!(r#"{{"error": "{NO_TRANSCRIBER}"}}"#),
-                            )
-                        }
-                    } else {
-                        (
-                            "404 Not Found",
-                            String::new(),
-                            r#"{"error": "This inbox route does not exist."}"#.to_string(),
-                        )
-                    };
-                    let mut stream = stream;
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nX-Hub: yes\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                });
-            }
-        });
-        (port, seen, headers)
-    }
-
     struct Served {
         port: u16,
-        hub: Arc<Mutex<Vec<String>>>,
-        hub_headers: Arc<Mutex<Vec<String>>>,
         world: World,
         http: reqwest::Client,
     }
 
     fn serve(world: World) -> Served {
-        let (hub_port, hub, hub_headers) = hub();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let core = DotCore::new(
             world.service.clone(),
             vec!["http://127.0.0.1:1421".into()],
             Some(NATIVE_KEY.into()),
+            TOKEN.into(),
         );
         let slack = crate::slack::routes::idle(&core);
-        crate::core::start_with(listener, hub_port, core, None, None, None, slack).unwrap();
+        let base = crate::base::routes::idle(&core);
+        crate::core::start_with(listener, core, None, None, None, slack, base).unwrap();
         Served {
             port,
-            hub,
-            hub_headers,
             world,
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
         }
@@ -1712,13 +1517,7 @@ mod served {
             assert_eq!(portrait.headers["cache-control"], CHARACTER_CACHE);
             let nobody = on.get("/api/dot-characters/nobody.png").await;
             assert_eq!(nobody.error(), (404, NO_CHARACTER.into()));
-            // None of it went to Agent Hub beyond its session, or to ChatGPT.
-            assert!(on
-                .hub
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|line| line.starts_with("GET /api/session ")));
+            // None of it reached ChatGPT.
             assert!(on.world.fake.seen().is_empty());
         });
     }
@@ -1831,38 +1630,25 @@ mod served {
                 .get(&format!("/api/dot/updates?since={}", "a".repeat(513)))
                 .await;
             assert_eq!(long.error(), (400, BAD_UPDATES_CURSOR.into()));
-            // The session was asked of Agent Hub once, with the window's Host.
-            let asked: Vec<String> = on
-                .hub
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|l| l.contains("/api/session"))
-                .cloned()
-                .collect();
-            assert_eq!(asked.len(), 1, "{asked:?}");
-            // Routes the core does not serve stay with Agent Hub.
+            // A Dot path the core does not serve is the base's 404.
             let activity = on.get("/api/dot/activity").await;
             assert_eq!(
                 activity.error(),
                 (404, "This inbox route does not exist.".into())
             );
-            assert_eq!(activity.headers["x-hub"], "yes");
         });
     }
 
     #[test]
-    fn status_adds_every_dot_account_to_agent_hubs_reply() {
+    fn status_adds_every_dot_account_to_the_base() {
         let rt = runtime();
         rt.block_on(async {
             let on = serve(testing::world(true, |_| None));
             let second = testing::second_route(&on.world);
             let got = on.get("/api/status").await;
             assert_eq!(got.status, 200);
-            assert_eq!(got.headers["x-hub"], "yes");
             let body = got.json();
-            assert_eq!(body["fo"], Value::Null);
-            assert_eq!(body["statuses"]["instinct"]["label"], "Connected");
+            assert_eq!(body["beeper"], "unauthorized");
             assert_eq!(body["statuses"]["dot"]["label"], "Connected");
             assert_eq!(body["statuses"]["dot"]["dotNumber"], 1);
             assert_eq!(body["statuses"][&second]["dotNumber"], 2);
@@ -1870,7 +1656,7 @@ mod served {
                 body["statuses"][&second]["dotProfile"]["accountLabel"],
                 "Account 2"
             );
-            // A refusal from Agent Hub passes through untouched.
+            // A refusal is the whole reply.
             let refused = on
                 .send(
                     on.http
@@ -2297,8 +2083,7 @@ mod served {
             assert_eq!(wrong_host.error(), (403, WRONG_HOST.into()));
             let closed = on.native("window/closed", json!({})).await;
             assert_eq!((closed.status, closed.json()), (200, json!({"ok": true})));
-            // The shell's steps never asked Agent Hub, and nothing reached ChatGPT.
-            assert!(on.hub.lock().unwrap().is_empty());
+            // Nothing reached ChatGPT.
             assert!(on.world.fake.seen().is_empty());
         });
     }
@@ -3128,7 +2913,7 @@ mod served {
     }
 
     #[test]
-    fn transcription_asks_chatgpt_first_then_agent_hub() {
+    fn transcription_asks_chatgpt_first_then_grok() {
         let rt = runtime();
         rt.block_on(async {
             let answers = Arc::new(Mutex::new(Answer::json(
@@ -3178,24 +2963,23 @@ mod served {
                 )
                 .await;
             assert_eq!(other.json()["provider"], "chatgpt");
-            // ChatGPT failing: Agent Hub (Grok) is asked, and its 503 carries ChatGPT's reason.
+            // ChatGPT failing and no Grok here: the 503 carries ChatGPT's reason. Agent Hub
+            // is never asked (D8).
             *answers.lock().unwrap() = Answer::json(500, json!({}));
             let failed = on
                 .post("/api/transcribe", json!({"agent": "dot", "wavBase64": wav}))
                 .await;
             assert_eq!(failed.status, 503);
             assert_ne!(failed.error().1, NO_TRANSCRIBER);
-            let grok = on
+            // Only Grok's audio, and no Grok: Agent Hub's 503 for no transcriber.
+            let pcm_only = on
                 .post(
                     "/api/transcribe",
-                    json!({"agent": "dot", "wavBase64": wav, "pcmBase64": "AAAA"}),
+                    json!({"agent": "dot", "pcmBase64": "AAAA"}),
                 )
                 .await;
-            assert_eq!(
-                grok.json(),
-                json!({"text": "from grok", "provider": "grok"})
-            );
-            // A Grok agent asks Agent Hub first.
+            assert_eq!(pcm_only.error(), (503, NO_TRANSCRIBER.into()));
+            // A Grok agent asks Grok first; without one, ChatGPT answers.
             *answers.lock().unwrap() = Answer::json(200, json!({"text": "dot words"}));
             let grok_first = on
                 .post(
@@ -3203,7 +2987,14 @@ mod served {
                     json!({"agent": "grok", "wavBase64": wav, "pcmBase64": "AAAA"}),
                 )
                 .await;
-            assert_eq!(grok_first.json()["provider"], "grok");
+            assert_eq!(grok_first.json()["provider"], "chatgpt");
+            let grok_only = on
+                .post(
+                    "/api/transcribe",
+                    json!({"agent": "grok", "pcmBase64": "AAAA"}),
+                )
+                .await;
+            assert_eq!(grok_only.error(), (503, NO_TRANSCRIBER.into()));
             let fallback = on
                 .post(
                     "/api/transcribe",
@@ -3214,14 +3005,6 @@ mod served {
                 fallback.json(),
                 json!({"text": "dot words", "provider": "chatgpt"})
             );
-            let hub_calls = on
-                .hub
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|l| l.starts_with("POST /api/transcribe"))
-                .count();
-            assert_eq!(hub_calls, 4);
             assert!(grok_route("grok-0123abcd-0123-4567-89ab-0123456789ab"));
             assert!(!grok_route("grok-0123ABCD-0123-4567-89ab-0123456789ab"));
         });
@@ -3243,11 +3026,12 @@ mod served {
     }
 
     #[test]
-    fn a_bug_report_names_the_cores_ready_dots_to_agent_hub() {
+    fn a_bug_report_counts_the_cores_ready_dots() {
         let rt = runtime();
         rt.block_on(async {
             let on = serve(testing::world(true, |_| None));
             on.get("/api/status").await;
+            // The count is the core's own; a header Agent Hub once read changes nothing.
             let report = on
                 .send(
                     on.http
@@ -3256,27 +3040,8 @@ mod served {
                         .header("cookie", format!("inbox_session={TOKEN}")),
                 )
                 .await;
-            assert_eq!(report.status, 404);
-            let seen = on.hub_headers.lock().unwrap().clone();
-            let sent: Vec<&String> = seen
-                .iter()
-                .filter(|h| h.starts_with("x-clovy-dot-ready:"))
-                .collect();
-            assert_eq!(sent, vec!["x-clovy-dot-ready: 2"]);
-            // Other routes never carry it.
-            on.hub_headers.lock().unwrap().clear();
-            on.send(
-                on.http
-                    .get(on.url("/api/other"))
-                    .header("x-clovy-dot-ready", "9"),
-            )
-            .await;
-            assert!(!on
-                .hub_headers
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|h| h.starts_with("x-clovy-dot-ready")));
+            assert_eq!(report.status, 200);
+            assert_eq!(report.json()["agents"], json!(["Dot ×2"]));
         });
     }
 }

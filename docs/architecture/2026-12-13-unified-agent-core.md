@@ -401,3 +401,12 @@ uncommitted sits under `desktop/src/<stage>/`; gate it before committing.
    whether "Open at login" is on by default.
 3. Whether to start with stage 0 (background + store) or with the size win
    (the Dot spike).
+- Stage 6, batch 1: the core answers every request itself and forwards nothing to
+  Agent Hub (new `desktop/src/base/`: session token, bug report, static `dist/`,
+  `clovy.log` with a panic hook, status base, events, microphone access, the
+  transcribe 503). Gate: 451 Rust tests, clippy and fmt clean, Python OK, vitest
+  only the 3 known failures. Checked in the dev app: window loads with every agent,
+  status merges Dot, Grok, Fo, Slack and iMessage, `/api/events` streams, removed
+  routes are 404, bug report preview matches Agent Hub's (no home path), `clovy.log`
+  is 0600. Agent Hub still starts but nothing talks to it. Next: batch 2, delete
+  Agent Hub, Python and the shell's hub code, then the packaged check and release.
