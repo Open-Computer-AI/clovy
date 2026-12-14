@@ -606,7 +606,7 @@ impl ChatGpt {
         cursor: Cursor<'_>,
         limit: usize,
     ) -> Result<Page, Error> {
-        let mut query = format!("limit={}", limit.clamp(1, 100));
+        let mut query = format!("limit={}", limit.clamp(1, super::history::PAGE));
         let (name, at) = match cursor {
             Cursor::Newest => ("", ""),
             Cursor::Before(at) => ("before", at),
@@ -1040,30 +1040,41 @@ fn unescape_path(text: &str) -> Vec<u8> {
     out
 }
 
+/// The host of an `https` URL with no user, password or explicit port, lowercased, as
+/// a real URL parser reads it (so `https://a.oaiusercontent.com@evil` and friends are
+/// judged by the host they actually reach).
+fn plain_https_host(url: &str) -> Option<String> {
+    if !url.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return None;
+    }
+    // `domain()` is None for IP addresses, which are never a picture host.
+    parsed.domain().map(str::to_ascii_lowercase)
+}
+
 /// `https` on ChatGPT's picture hosts (`*.oaiusercontent.com`, `*.oaistatic.com`,
 /// `cdn.openai.com`), with no user, password or port.
 pub fn avatar_host(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host.contains(['@', ':']) || !url.bytes().all(|b| b.is_ascii_graphic()) {
-        return false;
-    }
-    let host = host.to_ascii_lowercase();
-    host == "cdn.openai.com" || AVATAR_HOSTS.iter().any(|suffix| host.ends_with(suffix))
+    plain_https_host(url).is_some_and(|host| {
+        host == "cdn.openai.com"
+            || AVATAR_HOSTS
+                .iter()
+                .any(|suffix| host.len() > suffix.len() && host.ends_with(suffix))
+    })
 }
 
 /// `https://<anything>.oaiusercontent.com/...` with no user, password or port.
 fn signed_storage(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !host.contains(['@', ':'])
-        && host.len() > ".oaiusercontent.com".len()
-        && host.to_ascii_lowercase().ends_with(".oaiusercontent.com")
-        && url.bytes().all(|b| b.is_ascii_graphic())
+    plain_https_host(url).is_some_and(|host| {
+        host.len() > ".oaiusercontent.com".len() && host.ends_with(".oaiusercontent.com")
+    })
 }
 
 /// `verify` + `members`: the one Dot and the one human, who must be the signed-in user.
@@ -1358,6 +1369,35 @@ mod tests {
     }
 
     #[test]
+    fn picture_hosts_are_judged_by_the_host_a_url_really_reaches() {
+        for good in [
+            "https://cdn.openai.com/a.png",
+            "https://files.oaiusercontent.com/x?sig=1",
+            "https://persistent.oaistatic.com/p.png",
+        ] {
+            assert!(avatar_host(good), "{good}");
+        }
+        for bad in [
+            "http://cdn.openai.com/a.png",
+            "https://files.oaiusercontent.com@evil.example/x",
+            "https://user:pw@files.oaiusercontent.com/x",
+            "https://evil.example/#.oaiusercontent.com",
+            "https://evil.example?.oaiusercontent.com",
+            "https://evil.example\\.oaiusercontent.com/x",
+            "https://files.oaiusercontent.com:8443/x",
+            "https://.oaiusercontent.com/x",
+            "https://oaiusercontent.com/x",
+            "https://127.0.0.1/x",
+            "https://evil.example/x.oaiusercontent.com",
+        ] {
+            assert!(!avatar_host(bad), "{bad}");
+            assert!(!signed_storage(bad), "{bad}");
+        }
+        assert!(signed_storage("https://files.oaiusercontent.com/x"));
+        assert!(!signed_storage("https://cdn.openai.com/a.png"));
+    }
+
+    #[test]
     fn messages_reads_a_page_from_a_cursor() {
         let target = Mutex::new(Vec::new());
         let seen_targets = Arc::new(target);
@@ -1393,7 +1433,7 @@ mod tests {
                 "/backend-api/messaging/rooms/room-1/messages?limit=32&before=m%2F1",
                 "/backend-api/messaging/rooms/room-1/messages?limit=32",
                 "/backend-api/messaging/rooms/room-1/messages?limit=5&around=m-1",
-                "/backend-api/messaging/rooms/room-1/messages?limit=100&after=m-1",
+                "/backend-api/messaging/rooms/room-1/messages?limit=32&after=m-1",
             ]
         );
         let long = "x".repeat(513);

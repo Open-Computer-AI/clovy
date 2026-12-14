@@ -623,10 +623,14 @@ impl Service {
                 profile = Some(result);
             }
         }
+        // Ask `still` (which takes the state lock) before taking the looks lock:
+        // elsewhere state is locked first, so holding looks here while taking state
+        // could deadlock.
+        let current = found.filter(|(login, key, _)| self.still(route, login, key));
         let mut looks = lock(&self.looks);
         looks.fetching.remove(route);
-        if let Some((login, key, _)) = found {
-            if self.still(route, &login, &key) {
+        if let Some((login, key, _)) = current {
+            {
                 looks
                     .appearance
                     .insert(route.into(), (login.clone(), key.clone(), appearance));

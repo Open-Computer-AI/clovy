@@ -30,7 +30,8 @@ pub const FILE_LIMIT: usize = 50 << 20;
 const ARCHIVE_VERSION: i64 = 2;
 /// The live window holds the newest this many messages.
 const LIVE_LIMIT: usize = 100;
-const LIVE_PAGES: usize = 3;
+/// ChatGPT pages hold at most `history::PAGE` (32) messages; a larger limit is a 422.
+const LIVE_PAGES: usize = 4;
 const VERIFY_EVERY: Duration = Duration::from_secs(300);
 const RECHECK_FAILED: Duration = Duration::from_secs(60);
 /// How long the first check of a room may hold up `/api/status`.
@@ -960,14 +961,14 @@ impl Service {
         for _ in 0..LIVE_PAGES {
             let page = if cursor.is_empty() {
                 client
-                    .messages(&room.messaging, Cursor::Newest, LIVE_LIMIT)
+                    .messages(&room.messaging, Cursor::Newest, history::PAGE)
                     .await?
             } else {
                 client
-                    .messages(&room.messaging, Cursor::Before(&cursor), LIVE_LIMIT)
+                    .messages(&room.messaging, Cursor::Before(&cursor), history::PAGE)
                     .await?
             };
-            let full = page.items.len() >= LIVE_LIMIT;
+            let full = page.items.len() >= history::PAGE;
             let reached = page
                 .items
                 .iter()
@@ -1011,12 +1012,14 @@ impl Service {
             conv.generation
         };
         let client = self.client(&login);
-        let rows = self
-            .live_rows(&client, &room)
-            .await
-            .map_err(|_| refuse(REFRESH_FAILED))?;
-        let mut messages =
-            history::project_live(&room.state, &rows).map_err(|_| refuse(REFRESH_FAILED))?;
+        let rows = self.live_rows(&client, &room).await.map_err(|error| {
+            eprintln!("dot: live messages for {route} could not be read: {error}");
+            refuse(REFRESH_FAILED)
+        })?;
+        let mut messages = history::project_live(&room.state, &rows).map_err(|error| {
+            eprintln!("dot: live messages for {route} could not be shown: {error:?}");
+            refuse(REFRESH_FAILED)
+        })?;
         if messages.len() > LIVE_LIMIT {
             messages.drain(..messages.len() - LIVE_LIMIT);
         }
@@ -2152,7 +2155,7 @@ mod tests {
             .fake
             .seen()
             .iter()
-            .any(|s| s.target == "/backend-api/messaging/rooms/room-A/messages?limit=100"));
+            .any(|s| s.target == "/backend-api/messaging/rooms/room-A/messages?limit=32"));
         // Without a live socket every read asks ChatGPT again.
         rt.block_on(world.service.messages("dot")).unwrap();
         assert_eq!(reads(&world), 2);
