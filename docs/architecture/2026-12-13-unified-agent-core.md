@@ -250,6 +250,10 @@ works around ChatGPT's anti-abuse checks (the web client's Sentinel headers,
 the iOS app attestation). If a call starts to require them, that feature
 stops and the user decides.
 
+**Resuming.** Each stage's port contract, with the rulings made for it, is in
+`docs/architecture/ports/`. Work in progress that a stopped session left
+uncommitted sits under `desktop/src/<stage>/`; gate it before committing.
+
 **Progress log** (one line per finished stage, with the commit):
 
 - Stage 0 slices 1 to 3: done (`0186e3da`, `55c660a5`, `193b52a5`,
