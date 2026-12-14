@@ -135,6 +135,8 @@ async function run() {
   const hubArgs = browser
     ? ["--port", "4391"]
     : ["--port", String(hubPort), "--public-port", "4391"];
+  // CLOVY_FO_CORE=1 moves Fo's account chats into Clovy's core, so Agent Hub has none.
+  if (!browser && process.env.CLOVY_FO_CORE === "1") hubArgs.push("--no-fo");
   const serve = managed(
     python,
     ["-B", service, ...hubArgs, "--frontend-origin", site, "--mac-messages"],

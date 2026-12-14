@@ -755,6 +755,7 @@ mod tests {
             hub_port,
             dot,
             Some(grok),
+            None,
             crate::slack::SlackCore::idle(),
         )
         .unwrap();

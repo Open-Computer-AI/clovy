@@ -156,6 +156,35 @@ class InboxTests(unittest.TestCase):
             handler.route()
         self.assertEqual(response.call_args.args[0], 200)
 
+    def test_no_fo_leaves_fo_account_routes_to_clovys_core_and_keeps_imessage_fo(self):
+        inbox = Inbox('http://127.0.0.1:4391', internal_host='127.0.0.1:4393',
+                      native_key='native', no_fo=True)
+        handler = Handler.__new__(Handler)
+        handler.server = type('Server', (), {'inbox': inbox})()
+        for command, path in [('GET', '/api/fo/history'), ('POST', '/api/fo/chats'),
+                              ('POST', '/api/fo/chats/fo-Ab_c-1/pin'), ('POST', '/api/fo/route'),
+                              ('POST', '/api/fo/signout'), ('POST', '/api/fo/accounts/primary/remove'),
+                              ('GET', '/api/fo/inspector'), ('POST', '/api/fo/native/start'),
+                              ('POST', '/api/fo/native/finish'), ('GET', '/api/messages/fo-Ab_c-1'),
+                              ('POST', '/api/messages/fo-Ab_c-1')]:
+            with self.subTest(path=path):
+                handler.command, handler.path = command, path
+                handler.headers = {'Host': '127.0.0.1:4393', 'X-Mossline-Native': 'native',
+                                   'Cookie': f'inbox_session={inbox.session}', 'Origin': 'http://127.0.0.1:4391'}
+                with patch.object(handler, 'json') as reply:
+                    handler.route()
+                self.assertEqual(reply.call_args.args, ({'error': 'This inbox route does not exist.'}, 404))
+        # The iMessage Fo is still served here.
+        inbox.mac_messages = MagicMock()
+        inbox.mac_messages.history.return_value = [{'id': '1', 'text': 'Hi', 'self': True, 'timestamp': None}]
+        handler.command, handler.path = 'GET', '/api/messages/fo'
+        with patch.object(handler, 'json') as reply:
+            handler.route()
+        self.assertEqual(reply.call_args.args[0][0]['text'], 'Hi')
+        # /api/bridges has no Fo entry (it only ever reported an error).
+        with_fo = Inbox('http://127.0.0.1:4391', fo=MagicMock())
+        self.assertNotIn('fo', with_fo.hub.snapshot()['bridges'])
+
     def test_every_dot_route_and_status_is_left_to_clovys_core(self):
         inbox = Inbox('http://127.0.0.1:4391', internal_host='127.0.0.1:4393',
                       native_key='native')

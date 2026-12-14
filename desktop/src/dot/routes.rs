@@ -472,6 +472,27 @@ impl DotCore {
         Ok(())
     }
 
+    /// The rules of a sign-in step from the Tauri shell: the loopback Host, then the process
+    /// secret, refused with `refused`.
+    pub(crate) fn admit_native(
+        &self,
+        request: &Request<Incoming>,
+        public: u16,
+        hub_port: u16,
+        refused: &str,
+    ) -> Result<(), Refusal> {
+        loopback_host(request, public, hub_port)?;
+        let given = request
+            .headers()
+            .get("x-mossline-native")
+            .and_then(|key| key.to_str().ok())
+            .unwrap_or("");
+        match &self.native_key {
+            Some(key) if same(key, given) => Ok(()),
+            _ => Err(refusal(403, refused)),
+        }
+    }
+
     /// Adds Dot's entries to Agent Hub's `/api/status` reply. Anything but a JSON 200 passes
     /// through as it came.
     pub async fn with_statuses(&self, response: Response<Body>) -> Response<Body> {
@@ -584,16 +605,7 @@ impl DotCore {
         public: u16,
         hub_port: u16,
     ) -> Result<Value, Refusal> {
-        loopback_host(&request, public, hub_port)?;
-        let given = request
-            .headers()
-            .get("x-mossline-native")
-            .and_then(|key| key.to_str().ok())
-            .unwrap_or("");
-        match &self.native_key {
-            Some(key) if same(key, given) => {}
-            _ => return Err(refusal(403, NATIVE_ONLY)),
-        }
+        self.admit_native(&request, public, hub_port, NATIVE_ONLY)?;
         let service = &self.service;
         Ok(match step {
             "start" => service.begin_window(),
@@ -1558,6 +1570,7 @@ mod served {
             listener,
             hub_port,
             core,
+            None,
             None,
             crate::slack::SlackCore::idle(),
         )

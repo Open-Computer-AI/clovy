@@ -20,6 +20,7 @@ pub(crate) type Body = BoxBody<Bytes, hyper::Error>;
 type HubClient = Client<HttpConnector, Incoming>;
 
 use crate::dot::routes::{self, DotCore};
+use crate::fo::routes::FoCore;
 use crate::grok::{self, routes::GrokCore};
 use crate::slack::SlackCore;
 
@@ -107,14 +108,15 @@ pub fn watch_messages() {
     );
 }
 
-/// Serves the window on `listener`, answering Dot's and Grok's routes with `dot` and `grok`,
-/// Slack's live socket for Agent Hub with `slack`, and passing what Rust doesn't answer to
-/// Agent Hub on `hub_port`.
+/// Serves the window on `listener`, answering Dot's, Grok's and the Fo account's routes with
+/// `dot`, `grok` and `fo`, Slack's live socket for Agent Hub with `slack`, and passing what
+/// Rust doesn't answer to Agent Hub on `hub_port`.
 pub fn start_with(
     listener: TcpListener,
     hub_port: u16,
     dot: Arc<DotCore>,
     grok: Option<Arc<GrokCore>>,
+    fo: Option<Arc<FoCore>>,
     slack: Arc<SlackCore>,
 ) -> std::io::Result<()> {
     let public = listener.local_addr()?.port();
@@ -131,16 +133,17 @@ pub fn start_with(
             let client = client.clone();
             let dot = dot.clone();
             let grok = grok.clone();
+            let fo = fo.clone();
             let slack = slack.clone();
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |request| {
                     handle(
                         request,
                         client.clone(),
-                        public,
-                        hub_port,
+                        (public, hub_port),
                         dot.clone(),
                         grok.clone(),
+                        fo.clone(),
                         slack.clone(),
                     )
                 });
@@ -157,14 +160,17 @@ pub fn start_with(
 const READY_DOTS: &str = "x-clovy-dot-ready";
 /// How many of the core's Grok bots are ready, likewise.
 const READY_GROKS: &str = "x-clovy-grok-ready";
+/// How many of the core's Fo account chats are ready, likewise.
+const READY_FOS: &str = "x-clovy-fo-ready";
 
+/// Answers one request; `ports` are the window's and Agent Hub's.
 async fn handle(
     request: Request<Incoming>,
     client: HubClient,
-    public: u16,
-    hub_port: u16,
+    (public, hub_port): (u16, u16),
     dot: Arc<DotCore>,
     grok: Option<Arc<GrokCore>>,
+    fo: Option<Arc<FoCore>>,
     slack: Arc<SlackCore>,
 ) -> Result<Response<Body>, Infallible> {
     if trace() {
@@ -183,11 +189,12 @@ async fn handle(
             return Ok(routes::boxed(reply));
         }
     }
-    // Agent Hub counts the core's Dots and Grok bots in a bug report by these headers,
-    // which only the core may set.
+    // Agent Hub counts the core's Dots, Grok bots and Fo chats in a bug report by these
+    // headers, which only the core may set.
     let mut request = request;
     request.headers_mut().remove(READY_DOTS);
     request.headers_mut().remove(READY_GROKS);
+    request.headers_mut().remove(READY_FOS);
     if matches!(
         request.uri().path(),
         "/api/report-bug" | "/api/report-bug/details"
@@ -202,6 +209,12 @@ async fn handle(
                 .headers_mut()
                 .insert(READY_GROKS, HeaderValue::from(ready));
         }
+        if let Some(fo) = &fo {
+            let ready = fo.ready_count().min(64);
+            request
+                .headers_mut()
+                .insert(READY_FOS, HeaderValue::from(ready));
+        }
     }
     if let Some(grok) = &grok {
         let kind = request
@@ -214,6 +227,18 @@ async fn handle(
             return Ok(routes::boxed(reply));
         }
     }
+    if let Some(fo) = &fo {
+        let kind = request
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|t| t.to_str().ok())
+            .unwrap_or("");
+        if let Some(claim) = crate::fo::routes::claim(request.method(), request.uri().path(), kind)
+        {
+            let reply = fo.answer(request, claim, public, hub_port).await;
+            return Ok(routes::boxed(reply));
+        }
+    }
     match routes::claim(request.method(), request.uri().path()) {
         None => Ok(forward(request, &client, hub_port).await),
         Some(routes::Claim::Status) => {
@@ -223,8 +248,12 @@ async fn handle(
                 .is_some_and(|query| routes::query_value(Some(query), "refresh") == "1");
             let response = forward(request, &client, hub_port).await;
             let response = dot.with_statuses(response).await;
-            match &grok {
-                Some(grok) => Ok(grok.with_statuses(response, force).await),
+            let response = match &grok {
+                Some(grok) => grok.with_statuses(response, force).await,
+                None => response,
+            };
+            match &fo {
+                Some(fo) => Ok(fo.with_statuses(response).await),
                 None => Ok(response),
             }
         }
@@ -393,7 +422,15 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let world = crate::dot::service::testing::world(false, |_| None);
         let dot = crate::dot::routes::DotCore::new(world.service.clone(), Vec::new(), None);
-        super::start_with(listener, hub, dot, None, crate::slack::SlackCore::idle()).unwrap();
+        super::start_with(
+            listener,
+            hub,
+            dot,
+            None,
+            None,
+            crate::slack::SlackCore::idle(),
+        )
+        .unwrap();
         port
     }
 

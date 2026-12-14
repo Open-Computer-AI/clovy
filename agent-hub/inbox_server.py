@@ -46,6 +46,9 @@ FULL_DISK_ACCESS = 'x-apple.systempreferences:com.apple.preference.security?Priv
 MICROPHONE_ACCESS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'
 FO_PIN = re.compile(r'/api/fo/chats/fo-([A-Za-z0-9_-]{1,200})/pin')
 FO_REMOVE_ACCOUNT = re.compile(r'/api/fo/accounts/(primary|acct-[a-f0-9]{12})/remove')
+# What `--no-fo` turns away: every route of Fo through a Fo account. Clovy's core answers
+# them before they reach this service; the iMessage Fo (`fo`) stays here.
+NO_FO_PATHS = re.compile(r'/api/(?:fo/.*|messages/fo-[A-Za-z0-9_-]{1,200})')
 class InboxError(Exception):
     def __init__(self, message, status=409):
         super().__init__(message)
@@ -115,8 +118,11 @@ STATIC_MIME = {
 
 class Inbox:
     def __init__(self, origin, frontend_origin=None, mac_messages=None, native_key=None, slack=None,
-                 fo=None, open_url=None, static_dir=None, internal_host=None):
+                 fo=None, open_url=None, static_dir=None, internal_host=None, no_fo=False):
         self.origin = origin
+        # Behind Clovy's core with CLOVY_FO_CORE=1 the core serves Fo's account chats: this
+        # service then has only the iMessage Fo.
+        self.no_fo = no_fo
         # Behind Clovy's core the window uses `origin`, and the core reaches this
         # service on its own private loopback address. Both are accepted.
         self.hosts = {urlsplit(origin).netloc, internal_host} - {None}
@@ -142,10 +148,6 @@ class Inbox:
         self.hub = BridgeHub()
         if fo:
             fo.on_change = self._on_fo_change
-            self.hub.register(
-                'fo', 'wajo-sse', ('chat', 'multi-thread', 'pinning'),
-                lambda: {'signedIn': bool(fo.status().get('signedIn'))},
-            )
         if slack:
             slack.on_change = lambda event: self.hub.events.publish('slack', {'thread': event.get('thread')})
             self.hub.register(
@@ -413,7 +415,8 @@ class Handler(BaseHTTPRequestHandler):
     def report_connections(self):
         """The connections a bug report counts. Clovy's core serves Dot and Grok, and names
         how many of its Dots and Grok bots are ready in X-Clovy-Dot-Ready and
-        X-Clovy-Grok-Ready; this service has neither."""
+        X-Clovy-Grok-Ready; this service has neither. With CLOVY_FO_CORE=1 it serves Fo's
+        account chats too, and names the ready ones in X-Clovy-Fo-Ready."""
         found = self.inbox.connections()
 
         def ready(header):
@@ -421,12 +424,17 @@ class Handler(BaseHTTPRequestHandler):
             return int(raw) if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 2 else 0
 
         dots, groks = ready('X-Clovy-Dot-Ready'), ready('X-Clovy-Grok-Ready')
+        fos = ready('X-Clovy-Fo-Ready')
+        core_fo = self.headers.get('X-Clovy-Fo-Ready') is not None
         statuses = {route: state for route, state in (found.get('statuses') or {}).items()
-                    if route.split('-', 1)[0] not in ('dot', 'grok')}
+                    if route.split('-', 1)[0] not in ('dot', 'grok')
+                    and not (core_fo and route.startswith('fo-'))}
         if 0 < dots <= 64:
             statuses.update({f'dot-core-{index}': {'ready': True} for index in range(dots)})
         if 0 < groks <= 64:
             statuses.update({f'grok-core-{index}': {'ready': True} for index in range(groks)})
+        if 0 < fos <= 64:
+            statuses.update({f'fo-core-{index}': {'ready': True} for index in range(fos)})
         return {**found, 'statuses': statuses}
 
     def do_GET(self):
@@ -442,6 +450,9 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if self.headers.get('Host') not in self.inbox.hosts:
             self.json({'error': 'Open the inbox using its loopback URL.'}, 403)
+            return
+        if self.inbox.no_fo and NO_FO_PATHS.fullmatch(url.path):
+            self.json({'error': 'This inbox route does not exist.'}, 404)
             return
         try:
             if self.command in ('GET', 'HEAD') and url.path == '/api/session':
@@ -760,6 +771,8 @@ def main():
     parser.add_argument('--frontend-origin', help='Allow writes from one additional loopback frontend origin.')
     parser.add_argument('--mac-messages', action='store_true', help='Use local Apple Messages for Instinct and Fo.')
     parser.add_argument('--static-dir', help='Serve a built frontend dist/ directory on the same origin.')
+    parser.add_argument('--no-fo', action='store_true',
+                        help="Leave Fo's account chats to Clovy's core; keep only the iMessage Fo.")
     parser.add_argument('--watch-stdin', action='store_true', help='Shut down when stdin reaches EOF (parent exited).')
     args = parser.parse_args()
     if args.frontend_origin and not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}', args.frontend_origin):
@@ -768,7 +781,7 @@ def main():
     # Clovy's core runs Slack's live socket; it serves the window on the public port.
     core = f'127.0.0.1:{args.public_port}' if args.public_port else None
     slack = SlackDirect(core=core, key=native_key) if native_key else None
-    fo = WajoFo() if native_key else None
+    fo = WajoFo() if native_key and not args.no_fo else None
     stopping = threading.Event()
     server_ref = [None]
 
@@ -791,6 +804,7 @@ def main():
             MacMessages() if args.mac_messages else None, native_key, slack, fo,
             static_dir=args.static_dir,
             internal_host=f'127.0.0.1:{server.server_port}' if args.public_port else None,
+            no_fo=args.no_fo,
         )
         server.inbox = inbox
         if slack:

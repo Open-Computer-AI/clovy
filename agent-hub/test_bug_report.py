@@ -234,6 +234,26 @@ class RouteTests(unittest.TestCase):
                 handler.route()
             self.assertEqual(reply.call_args.args[0]['agents'], agents, header)
 
+    def test_the_report_lists_fo_when_clovy_core_names_ready_fo_chats(self):
+        # With CLOVY_FO_CORE=1 the core serves Fo's account chats and names the ready ones;
+        # the iMessage Fo is still this service's own.
+        inbox = Inbox('http://127.0.0.1:4391')
+        found = {'statuses': {'fo-abc': {'ready': True}, 'instinct': {'ready': True}}}
+        for header, agents in (('2', ['Fo', 'Instinct (iMessage)']), ('0', ['Instinct (iMessage)']),
+                               ('x', ['Instinct (iMessage)']), (None, ['Fo', 'Instinct (iMessage)'])):
+            handler = self.handler(inbox, 'GET', '/api/report-bug/details')
+            if header is not None:
+                handler.headers['X-Clovy-Fo-Ready'] = header
+            with patch.object(handler, 'json') as reply, patch.object(Inbox, 'connections', return_value=found):
+                handler.route()
+            self.assertEqual(reply.call_args.args[0]['agents'], agents, header)
+        imessage = {'statuses': {'fo': {'ready': True}}}
+        handler = self.handler(inbox, 'GET', '/api/report-bug/details')
+        handler.headers['X-Clovy-Fo-Ready'] = '0'
+        with patch.object(handler, 'json') as reply, patch.object(Inbox, 'connections', return_value=imessage):
+            handler.route()
+        self.assertEqual(reply.call_args.args[0]['agents'], ['Fo'])
+
     def test_only_the_cores_header_counts_dots(self):
         # A Dot entry from anywhere else is not counted: the core's header is the only source.
         inbox = Inbox('http://127.0.0.1:4391')
