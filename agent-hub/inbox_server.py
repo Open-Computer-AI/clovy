@@ -892,6 +892,21 @@ class Handler(BaseHTTPRequestHandler):
     def json(self, data, code=200):
         self.respond(code, 'application/json; charset=utf-8', json.dumps(data).encode())
 
+    def report_connections(self):
+        """The connections a bug report counts. With --no-dot, Clovy's core serves Dot and
+        names how many of its Dots are ready in X-Clovy-Dot-Ready; Agent Hub has none."""
+        found = self.inbox.connections()
+        if not self.inbox.no_dot:
+            return found
+        raw = self.headers.get('X-Clovy-Dot-Ready', '')
+        ready = int(raw) if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 2 else 0
+        if not 0 < ready <= 64:
+            return found
+        statuses = {route: state for route, state in (found.get('statuses') or {}).items()
+                    if route.split('-', 1)[0] != 'dot'}
+        statuses.update({f'dot-core-{index}': {'ready': True} for index in range(ready)})
+        return {**found, 'statuses': statuses}
+
     def do_GET(self):
         self.route()
 
@@ -1151,7 +1166,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.command == 'GET' and url.path == '/api/report-bug/details':
                 query = parse_qs(url.query)
-                self.json(bug_report.details(self.inbox.connections(), bug_report.log_path(),
+                self.json(bug_report.details(self.report_connections(), bug_report.log_path(),
                                              query.get('version', [''])[0], query.get('commit', [''])[0]))
                 return
             if self.command == 'POST' and url.path == '/api/report-bug':
@@ -1163,7 +1178,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise InboxError('Pick an agent from the list.', 400)
                 info = None
                 if body.get('details') is True:
-                    info = bug_report.details(self.inbox.connections(), bug_report.log_path(),
+                    info = bug_report.details(self.report_connections(), bug_report.log_path(),
                                               str(body.get('version', '')), str(body.get('commit', '')))
                 self.inbox.open_url(bug_report.issue_url(text[:20000], agent, info))
                 self.json({'opened': True})

@@ -22,6 +22,9 @@ use super::chatgpt::{self, ChatGpt, Cursor, Error};
 use super::history;
 use super::live::{self, Dial, Signal, Sink, Timing};
 
+pub mod features;
+pub mod signin;
+
 pub const ATTACHMENT_LIMIT: usize = 20 << 20;
 pub const FILE_LIMIT: usize = 50 << 20;
 const ARCHIVE_VERSION: i64 = 2;
@@ -106,7 +109,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(crate) fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -144,6 +147,10 @@ pub struct Config {
     /// The socket addresses; `None` asks ChatGPT.
     pub dial: Option<Arc<dyn Dial>>,
     pub retry_delay: Duration,
+    /// ChatGPT's `webview.asar`, for its characters; `None` finds the installed app.
+    pub asar: Option<PathBuf>,
+    /// One second of a device-code poll interval.
+    pub poll_unit: Duration,
 }
 
 impl Config {
@@ -156,6 +163,8 @@ impl Config {
             typing_hold: Duration::from_secs(3),
             dial: None,
             retry_delay: Duration::from_secs(1),
+            asar: None,
+            poll_unit: Duration::from_secs(1),
         }
     }
 }
@@ -167,6 +176,11 @@ struct Room {
     state: Value,
     human: String,
     name: String,
+    /// The Dot's profile id (`/tbo/<dot>`).
+    dot: String,
+    /// Its picture as ChatGPT lists the Dot's member, and what identifies it.
+    avatar_url: String,
+    avatar_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +247,11 @@ pub struct Service {
     archive_lock: tokio::sync::Mutex<()>,
     boot: String,
     me: Weak<Service>,
+    characters: super::characters::Characters,
+    looks: Mutex<features::Looks>,
+    sign_in: Mutex<signin::SignIn>,
+    /// Held while `clovy-kept-characters.json` or `links.json` is rewritten.
+    kept_lock: Mutex<()>,
 }
 
 /// Passes an account's socket signals to the service, if it is still there.
@@ -375,9 +394,14 @@ impl Service {
         config: Config,
         on_status: Box<dyn Fn() + Send + Sync>,
     ) -> Arc<Self> {
+        let characters = super::characters::Characters::new(config.asar.clone());
         Arc::new_cyclic(|me| Self {
             accounts,
             http,
+            characters,
+            looks: Mutex::new(features::Looks::default()),
+            sign_in: Mutex::new(signin::SignIn::default()),
+            kept_lock: Mutex::new(()),
             config,
             on_status,
             state: Mutex::new(State::default()),
@@ -688,7 +712,7 @@ impl Service {
                     .and_then(Value::as_str)
                     .unwrap_or(&room)
                     .to_string();
-                let name = verified
+                let member = verified
                     .room
                     .get("members")
                     .and_then(Value::as_array)
@@ -698,15 +722,31 @@ impl Service {
                                 == Some(verified.dot_member.as_str())
                         })
                     })
-                    .and_then(|member| member.get("name"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let name = member
+                    .get("name")
                     .and_then(Value::as_str)
                     .map(|name| history::strip(name).to_string())
                     .unwrap_or_default();
+                let dot = verified
+                    .state
+                    .pointer("/profile/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let good = Room {
                     messaging,
                     state: verified.state,
                     human: verified.human_member,
                     name,
+                    dot,
+                    avatar_url: member
+                        .get("avatar_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    avatar_id: features::avatar_id(&member),
                 };
                 (Check::Ok, Some(good))
             }
@@ -863,9 +903,20 @@ impl Service {
                 {
                     profile.insert("name".into(), json!(name));
                 }
+                if let Some(key) = conv
+                    .good
+                    .as_ref()
+                    .and_then(|good| Self::avatar_key(conv, good))
+                {
+                    profile.insert("avatar".into(), json!(format!("/api/{route}/avatar/{key}")));
+                }
+                if let Some(Some(appearance)) = self.appearance_of(route, conv) {
+                    profile.insert("appearance".into(), appearance);
+                }
                 item.insert("dotProfile".into(), Value::Object(profile));
-                // The cloud computer, its working status and the inspector are not ported yet.
-                item.insert("dotComputer".into(), json!(false));
+                // `computer_available`: the room is checked and names its Dot's profile.
+                let computer = conv.good.as_ref().is_some_and(|good| !good.dot.is_empty());
+                item.insert("dotComputer".into(), json!(computer));
                 item.insert("dotLive".into(), json!(true));
                 item.insert("attachmentLimit".into(), json!(ATTACHMENT_LIMIT));
                 if let Some(key) = archive_key(conv) {
@@ -884,7 +935,20 @@ impl Service {
             found.insert(route.clone(), Value::Object(item));
         }
         state.labels = self.labels(&state);
+        let (look, appearance) = self.looks_due(&state);
+        drop(state);
+        self.start_looks(look, appearance);
         found
+    }
+
+    /// How many Dots are ready, from what the core already knows (for bug reports).
+    pub fn ready_count(&self) -> usize {
+        let state = lock(&self.state);
+        state
+            .convs
+            .values()
+            .filter(|conv| self.label_of(conv).2)
+            .count()
     }
 
     // Live messages.
@@ -1441,6 +1505,8 @@ impl Service {
         let accounts = self.accounts.clone();
         let forget = login.clone();
         let _ = tokio::task::spawn_blocking(move || accounts.remove(&forget)).await;
+        self.drop_link(&login);
+        self.forget_looks(route);
         {
             let mut state = lock(&self.state);
             state.convs.remove(route);
@@ -1694,7 +1760,7 @@ pub mod testing {
     use super::*;
     use crate::dot::accounts::{test_client, Account, Endpoints, Kind, Ran, Vault};
     use crate::dot::fake::{token, Fake, MemorySecrets, Reply, Seen};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
     pub const NOW: i64 = 1_800_000_000;
     pub const LINKED: &str = "2026-12-01T10:00:00Z";
@@ -1729,6 +1795,8 @@ pub mod testing {
         pub published: Arc<AtomicUsize>,
         pub logins: Vec<String>,
         pub accounts: Arc<Accounts>,
+        /// The accounts' clock, Unix seconds; starts at [`NOW`].
+        pub clock: Arc<AtomicI64>,
     }
 
     impl Drop for World {
@@ -1783,15 +1851,17 @@ pub mod testing {
         let dir =
             std::env::temp_dir().join(format!("clovy-dot-service-{}", accounts::random_hex(8)));
         std::fs::create_dir_all(&dir).unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let now = clock.clone();
         let accounts = Arc::new(Accounts::new(
             Vault::new(Arc::new(MemorySecrets::default())),
             test_client(),
             Endpoints {
                 auth: fake.origin.clone(),
                 chatgpt: fake.origin.clone(),
-                codex_auth: PathBuf::new(),
+                codex_auth: dir.join("codex-auth.json"),
             },
-            Arc::new(|| NOW),
+            Arc::new(move || now.load(Ordering::SeqCst)),
         ));
         let mut logins = Vec::new();
         let people: &[(&str, &str)] = if two {
@@ -1817,6 +1887,8 @@ pub mod testing {
             typing_hold: Duration::from_millis(300),
             dial: None,
             retry_delay: Duration::from_millis(10),
+            asar: Some(dir.join("webview.asar")),
+            poll_unit: Duration::from_millis(10),
         };
         let service = Service::new(
             accounts.clone(),
@@ -1835,6 +1907,7 @@ pub mod testing {
             published,
             logins,
             accounts,
+            clock,
         }
     }
 
@@ -1890,7 +1963,7 @@ mod tests {
         assert_eq!(
             found["dot"],
             json!({"label": "Connected", "detail": SYNCING, "ready": true, "dotNumber": 1,
-                   "canRemove": true, "dotProfile": {"name": "Dotty"}, "dotComputer": false,
+                   "canRemove": true, "dotProfile": {"name": "Dotty"}, "dotComputer": true,
                    "dotLive": true, "attachmentLimit": 20971520, "older": true,
                    "archiveKey": key})
         );
@@ -1908,6 +1981,21 @@ mod tests {
             serde_json::from_slice(&std::fs::read(world.dir.join("primary-account.json")).unwrap())
                 .unwrap();
         assert_eq!(primary, json!({"id": world.logins[0]}));
+        // Each Dot's character is read once, in the background.
+        let profiles = || {
+            world
+                .fake
+                .seen()
+                .iter()
+                .filter(|seen| seen.path().starts_with("/backend-api/tbo/aeon-"))
+                .count()
+        };
+        let waited = Instant::now();
+        while profiles() < 2 && waited.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(profiles(), 2);
+        std::thread::sleep(Duration::from_millis(50));
         // Checked once: a second status asks ChatGPT nothing.
         let before = world.fake.seen().len();
         rt.block_on(world.service.statuses());
@@ -2106,6 +2194,8 @@ mod tests {
                         typing_hold: Duration::from_millis(300),
                         dial: None,
                         retry_delay: Duration::from_millis(10),
+                        asar: None,
+                        poll_unit: Duration::from_millis(10),
                     }
                 },
                 Box::new(|| {}),

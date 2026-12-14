@@ -43,7 +43,7 @@ impl Seen {
 pub struct Reply {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    pub body: Vec<u8>,
 }
 
 impl Reply {
@@ -51,7 +51,16 @@ impl Reply {
         Self {
             status,
             headers: vec![("Content-Type".into(), "application/json".into())],
-            body: body.to_string(),
+            body: body.to_string().into_bytes(),
+        }
+    }
+
+    /// Any bytes with their content type.
+    pub fn bytes(status: u16, kind: &str, body: &[u8]) -> Self {
+        Self {
+            status,
+            headers: vec![("Content-Type".into(), kind.into())],
+            body: body.to_vec(),
         }
     }
 
@@ -125,7 +134,7 @@ impl Fake {
                     head.push_str("\r\n");
                     let mut stream = stream;
                     let _ = stream.write_all(head.as_bytes());
-                    let _ = stream.write_all(reply.body.as_bytes());
+                    let _ = stream.write_all(&reply.body);
                     let _ = stream.flush();
                 });
             }

@@ -59,6 +59,8 @@ pub enum Error {
     Unconfirmed,
     BadCursor,
     BadText,
+    /// Something Clovy checked on ChatGPT's answer was wrong; the text says what.
+    Failed(String),
 }
 
 impl fmt::Display for Error {
@@ -79,6 +81,7 @@ impl fmt::Display for Error {
             Self::Unconfirmed => f.write_str(UNCONFIRMED),
             Self::BadCursor => f.write_str(BAD_CURSOR),
             Self::BadText => f.write_str(BAD_TEXT),
+            Self::Failed(text) => f.write_str(text),
         }
     }
 }
@@ -96,7 +99,8 @@ impl Error {
             | Self::Upstream { .. }
             | Self::Transport
             | Self::Unexpected
-            | Self::TooLarge => 502,
+            | Self::TooLarge
+            | Self::Failed(_) => 502,
         }
     }
 }
@@ -137,7 +141,8 @@ pub struct Sent {
     pub request_id: String,
 }
 
-/// A request body: JSON, or bytes with their own content type (a multipart upload).
+/// A request body: JSON, bytes with their own content type (a multipart upload), or a
+/// WebRTC session description.
 #[derive(Clone, Copy)]
 pub enum Body<'a> {
     Json(&'a Value),
@@ -145,6 +150,146 @@ pub enum Body<'a> {
         content_type: &'a str,
         bytes: &'a [u8],
     },
+    Sdp(&'a str),
+}
+
+/// What a call answered: its headers and body.
+pub struct Answer {
+    pub headers: reqwest::header::HeaderMap,
+    pub bytes: Vec<u8>,
+}
+
+impl Answer {
+    fn header(&self, name: &str) -> &str {
+        self.headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+    }
+
+    /// `get_content_type()`: the media type, lowercased, without parameters.
+    pub fn content_type(&self) -> String {
+        let kind = self
+            .header("content-type")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if kind.contains('/') {
+            kind
+        } else {
+            "text/plain".into()
+        }
+    }
+}
+
+/// The largest session description ChatGPT may answer.
+pub const MAX_SDP: usize = 64 << 10;
+/// Where Dot's avatar pictures may be downloaded from.
+const AVATAR_HOSTS: [&str; 2] = [".oaiusercontent.com", ".oaistatic.com"];
+pub const AVATAR_LIMIT: usize = 4 << 20;
+
+/// A multipart form as `Multipart` in `dot_chatgpt.py` writes it.
+pub struct Multipart {
+    boundary: String,
+    data: Vec<u8>,
+}
+
+impl Default for Multipart {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Multipart {
+    pub fn new() -> Self {
+        Self {
+            boundary: super::accounts::random_hex(16),
+            data: Vec::new(),
+        }
+    }
+
+    pub fn file(&mut self, name: &str, filename: &str, kind: &str, bytes: &[u8]) {
+        self.data.extend(
+            format!(
+                "--{}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {kind}\r\n\r\n",
+                self.boundary
+            )
+            .as_bytes(),
+        );
+        self.data.extend_from_slice(bytes);
+        self.data.extend_from_slice(b"\r\n");
+    }
+
+    pub fn field(&mut self, name: &str, value: &str) {
+        self.data.extend(
+            format!(
+                "--{}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n",
+                self.boundary
+            )
+            .as_bytes(),
+        );
+    }
+
+    /// The body and its content type.
+    pub fn close(mut self) -> (String, Vec<u8>) {
+        self.data
+            .extend(format!("--{}--\r\n", self.boundary).as_bytes());
+        (
+            format!("multipart/form-data; boundary={}", self.boundary),
+            self.data,
+        )
+    }
+}
+
+/// A new Dot room, found with `GET /tbo/primary` and checked with ChatGPT.
+#[derive(Debug, Clone)]
+pub struct Discovered {
+    /// The key the room is saved under: its messaging room id.
+    pub room: String,
+    /// The saved state: `profile`, `dot_member`, `human_member`, `linked`, `baseline`.
+    pub state: Value,
+}
+
+/// `voice_call`: what starting a call answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub answer: String,
+    pub call_id: String,
+    pub attachment_owner: String,
+}
+
+/// `CALL_ID`: `rtc_[A-Za-z0-9_-]{8,180}`, the whole text.
+pub fn call_id(text: &str) -> bool {
+    text.strip_prefix("rtc_").is_some_and(|rest| {
+        (8..=180).contains(&rest.len())
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
+}
+
+/// Unix seconds as RFC 3339 UTC, the way the bridge wrote `linked`.
+pub fn rfc3339(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let rest = seconds.rem_euclid(86_400);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
 }
 
 /// A file ChatGPT keeps for a room: what `GET /messaging/rooms/<room>/files/<id>` says.
@@ -234,8 +379,18 @@ impl ChatGpt {
         &self.login
     }
 
+    /// The origin of ChatGPT's realtime routes: the backend without `/backend-api`.
+    fn realtime(&self) -> &str {
+        self.base.strip_suffix("/backend-api").unwrap_or(&self.base)
+    }
+
     /// `do`: one more try, after a second, for a read that met a 502 to 504.
-    async fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, Error> {
+    pub async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, Error> {
         let raw = self
             .call_raw(method, path, body.map(Body::Json), MAX_RESPONSE)
             .await?;
@@ -250,38 +405,63 @@ impl ChatGpt {
         body: Option<Body<'_>>,
         limit: usize,
     ) -> Result<Vec<u8>, Error> {
-        match self.attempt(&method, path, body, limit).await {
+        let url = format!("{}{path}", self.base);
+        Ok(self.call_at(method, &url, body, limit).await?.bytes)
+    }
+
+    /// `call_raw` at any URL, answering the headers too.
+    async fn call_at(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<Body<'_>>,
+        limit: usize,
+    ) -> Result<Answer, Error> {
+        match self.attempt(&method, url, body, limit).await {
             Err(Error::Upstream {
                 status: 502..=504, ..
             }) if method == Method::GET => {
                 tokio::time::sleep(self.retry_delay).await;
-                self.attempt(&method, path, body, limit).await
+                self.attempt(&method, url, body, limit).await
             }
             other => other,
         }
+    }
+
+    /// A call whose answer is not read (`expect=None`).
+    pub async fn call_empty(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(), Error> {
+        let url = format!("{}{path}", self.base);
+        self.call_at(method, &url, body.map(Body::Json), MAX_RESPONSE)
+            .await
+            .map(|_| ())
     }
 
     /// `attempt`: on a 401, renew once and try once more.
     async fn attempt(
         &self,
         method: &Method,
-        path: &str,
+        url: &str,
         body: Option<Body<'_>>,
         limit: usize,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Answer, Error> {
         let credentials = self
             .accounts
             .credentials(&self.login)
             .await
             .map_err(Error::SignIn)?;
-        match self.request(&credentials, method, path, body, limit).await {
+        match self.request(&credentials, method, url, body, limit).await {
             Err(Error::Upstream { status: 401, .. }) => {
                 let renewed = self
                     .accounts
                     .renew_rejected(&self.login, &credentials.access_token)
                     .await
                     .map_err(Error::SignIn)?;
-                self.request(&renewed, method, path, body, limit).await
+                self.request(&renewed, method, url, body, limit).await
             }
             other => other,
         }
@@ -291,13 +471,13 @@ impl ChatGpt {
         &self,
         credentials: &Credentials,
         method: &Method,
-        path: &str,
+        url: &str,
         body: Option<Body<'_>>,
         limit: usize,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Answer, Error> {
         let mut request = self
             .http
-            .request(method.clone(), format!("{}{path}", self.base))
+            .request(method.clone(), url)
             .header(
                 AUTHORIZATION,
                 format!("Bearer {}", credentials.access_token),
@@ -320,6 +500,11 @@ impl ChatGpt {
                     .header(CONTENT_TYPE, content_type)
                     .body(bytes.to_vec());
             }
+            Some(Body::Sdp(text)) => {
+                request = request
+                    .header(CONTENT_TYPE, "application/sdp")
+                    .body(text.to_string());
+            }
             None => {}
         }
         let response = request.send().await.map_err(|_| Error::Transport)?;
@@ -331,12 +516,14 @@ impl ChatGpt {
                 detail: detail(&raw, credentials),
             });
         }
-        read_limited(response, limit)
+        let headers = response.headers().clone();
+        let bytes = read_limited(response, limit)
             .await
             .map_err(|failure| match failure {
                 ReadFailure::TooLarge => Error::TooLarge,
                 ReadFailure::Transport => Error::Transport,
-            })
+            })?;
+        Ok(Answer { headers, bytes })
     }
 
     /// `GET /tbo/primary`: the account's Dot.
@@ -622,6 +809,249 @@ impl ChatGpt {
         }
         Ok(url.into())
     }
+
+    /// The account's Dot as ChatGPT has it now, for a new sign-in: `GET /tbo/primary`, then
+    /// its room, checked as `verify` checks a saved one. `linked` is `now` and `baseline` the
+    /// newest message then, so the chat shows what arrives from here on and history the rest.
+    pub async fn discover(&self, now: i64) -> Result<Discovered, Error> {
+        // No primary Dot, or one without a room, means none is selected.
+        let profile = self.primary().await.map_err(|error| match error {
+            Error::Unexpected | Error::Upstream { status: 404, .. } => Error::NotFound,
+            other => other,
+        })?;
+        let path = format!("/messaging/rooms/{}", escape(&profile.messaging_room_id));
+        let room = self.call(Method::GET, &path, None).await?;
+        let credentials = self
+            .accounts
+            .credentials(&self.login)
+            .await
+            .map_err(Error::SignIn)?;
+        let (dot, human) = members(&room, &profile.id, &profile.messaging_room_id, &credentials)
+            .ok_or(Error::Unverified)?;
+        let newest = self
+            .messages(&profile.messaging_room_id, Cursor::Newest, 1)
+            .await?;
+        let baseline = newest
+            .items
+            .iter()
+            .max_by_key(|row| history::created_key(row))
+            .map(|row| text(row, "id").to_string())
+            .unwrap_or_default();
+        Ok(Discovered {
+            room: profile.messaging_room_id.clone(),
+            state: json!({
+                "profile": {"id": profile.id, "messaging_room_id": profile.messaging_room_id},
+                "dot_member": dot,
+                "human_member": human,
+                "linked": rfc3339(now),
+                "baseline": baseline,
+            }),
+        })
+    }
+
+    /// `POST /transcribe`: ChatGPT's own speech to text, as `DotChatGPT.transcribe` asks it.
+    pub async fn transcribe(&self, wav: &[u8], language: &str) -> Result<String, Error> {
+        let mut form = Multipart::new();
+        form.file("file", "speech.wav", "audio/wav", wav);
+        if !language.is_empty() {
+            form.field("language", &language.chars().take(16).collect::<String>());
+        }
+        let answer = self.post_form("/transcribe", form).await?;
+        match answer.get("text") {
+            Some(Value::String(text)) => Ok(text.trim().to_string()),
+            _ => Err(Error::Failed("ChatGPT did not return a transcript.".into())),
+        }
+    }
+
+    /// A multipart POST answered with JSON.
+    pub async fn post_form(&self, path: &str, form: Multipart) -> Result<Value, Error> {
+        let (content_type, bytes) = form.close();
+        let body = Body::Raw {
+            content_type: &content_type,
+            bytes: &bytes,
+        };
+        let raw = self
+            .call_raw(Method::POST, path, Some(body), MAX_RESPONSE)
+            .await?;
+        serde_json::from_slice(&raw).map_err(|_| Error::Unexpected)
+    }
+
+    /// `POST /realtime/cua`: the cloud browser's video answer to a view-only `offer`
+    /// (`screen_answer`).
+    pub async fn browser_answer(
+        &self,
+        dot: &str,
+        thread: &str,
+        offer: &str,
+    ) -> Result<String, Error> {
+        let url = format!(
+            "{}/realtime/cua?aeon_id={}&source=aeon&thread_id={}",
+            self.realtime(),
+            escape(dot),
+            escape(thread)
+        );
+        let answer = match self
+            .call_at(Method::POST, &url, Some(Body::Sdp(offer)), MAX_SDP)
+            .await
+        {
+            Err(Error::TooLarge) => return Err(Error::Failed("invalid Dot screen answer".into())),
+            other => other?,
+        };
+        if answer.content_type() != "application/sdp" {
+            return Err(Error::Failed("unexpected Dot screen response type".into()));
+        }
+        if !answer.bytes.starts_with(b"v=0") {
+            return Err(Error::Failed("invalid Dot screen answer".into()));
+        }
+        Ok(String::from_utf8_lossy(&answer.bytes).into_owned())
+    }
+
+    /// `POST /tbo/<dot>/voice/calls`: a new call for a two-way audio `offer` (`voice_call`).
+    pub async fn voice_start(&self, path: &str, offer: &str) -> Result<Call, Error> {
+        let url = format!("{}{path}", self.base);
+        let body = json!({"sdp": offer});
+        let invalid = |kind: &str| Error::Failed(format!("invalid Dot voice answer ({kind})"));
+        let answer = match self
+            .call_at(Method::POST, &url, Some(Body::Json(&body)), MAX_SDP)
+            .await
+        {
+            Err(Error::TooLarge) => return Err(invalid("application/octet-stream")),
+            other => other?,
+        };
+        let kind = answer.content_type();
+        let text = String::from_utf8(answer.bytes.clone()).map_err(|_| invalid(&kind))?;
+        if !history::strip(&text).starts_with("v=0") {
+            return Err(invalid(&kind));
+        }
+        let call_id = call_location(answer.header("location"))?;
+        let owner = answer.header("openai-voice-attachment-owner");
+        Ok(Call {
+            answer: text,
+            call_id,
+            attachment_owner: if owner.is_empty() { "client" } else { owner }.into(),
+        })
+    }
+
+    /// `picture`: Dot's avatar from ChatGPT's picture storage, with no sign-in.
+    pub async fn picture(&self, url: &str) -> Result<(&'static str, Vec<u8>), Error> {
+        if !avatar_host(url) {
+            return Err(Error::Failed(
+                "Dot avatar uses an unsupported storage origin".into(),
+            ));
+        }
+        let failed = || Error::Failed("Dot avatar download failed".into());
+        let response = self
+            .http
+            .get(url)
+            .header(USER_AGENT, AGENT)
+            .send()
+            .await
+            .map_err(|_| failed())?;
+        if !response.status().is_success() {
+            return Err(failed());
+        }
+        let data = read_limited(response, AVATAR_LIMIT)
+            .await
+            .map_err(|failure| match failure {
+                ReadFailure::TooLarge => {
+                    Error::Failed("Dot avatar exceeds the supported download size".into())
+                }
+                ReadFailure::Transport => failed(),
+            })?;
+        match super::picture::image_kind(&data) {
+            Some((kind, width, height))
+                if (1..=4096).contains(&width) && (1..=4096).contains(&height) =>
+            {
+                Ok((kind, data))
+            }
+            _ => Err(Error::Failed(
+                "Dot avatar must be a supported raster image no larger than 4096 pixels".into(),
+            )),
+        }
+    }
+}
+
+/// The `Location` of a new call: `/v1/realtime/calls/<call id>`, on ChatGPT's or OpenAI's
+/// API host or none, with no query, fragment or user.
+fn call_location(location: &str) -> Result<String, Error> {
+    let (rest, fragment) = location.split_once('#').unwrap_or((location, ""));
+    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+    if !query.is_empty() || !fragment.is_empty() {
+        return Err(Error::Failed("invalid Dot voice call location".into()));
+    }
+    let after_scheme = match rest.split_once("://") {
+        Some((scheme, after))
+            if !scheme.is_empty()
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
+        {
+            Some(after)
+        }
+        _ => rest.strip_prefix("//"),
+    };
+    let path = match after_scheme {
+        Some(after) => {
+            let (host, path) = match after.find('/') {
+                Some(at) => (&after[..at], &after[at..]),
+                None => (after, ""),
+            };
+            if host.contains('@') {
+                return Err(Error::Failed("invalid Dot voice call location".into()));
+            }
+            let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+            let name = name.to_ascii_lowercase();
+            if !host.is_empty() && name != "chatgpt.com" && name != "api.openai.com" {
+                return Err(Error::Failed("unexpected Dot voice call origin".into()));
+            }
+            path
+        }
+        None => rest,
+    };
+    let call = path
+        .strip_prefix("/v1/realtime/calls/")
+        .ok_or_else(|| Error::Failed("unexpected Dot voice call path".into()))?;
+    let call = String::from_utf8_lossy(&unescape_path(call)).into_owned();
+    if !call_id(&call) {
+        return Err(Error::Failed("invalid Dot voice call ID".into()));
+    }
+    Ok(call)
+}
+
+fn unescape_path(text: &str) -> Vec<u8> {
+    let raw = text.as_bytes();
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < raw.len() {
+        if raw[at] == b'%' {
+            if let (Some(h), Some(l)) = (
+                raw.get(at + 1).copied().and_then(hex),
+                raw.get(at + 2).copied().and_then(hex),
+            ) {
+                out.push(h << 4 | l);
+                at += 3;
+                continue;
+            }
+        }
+        out.push(raw[at]);
+        at += 1;
+    }
+    out
+}
+
+/// `https` on ChatGPT's picture hosts (`*.oaiusercontent.com`, `*.oaistatic.com`,
+/// `cdn.openai.com`), with no user, password or port.
+pub fn avatar_host(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.contains(['@', ':']) || !url.bytes().all(|b| b.is_ascii_graphic()) {
+        return false;
+    }
+    let host = host.to_ascii_lowercase();
+    host == "cdn.openai.com" || AVATAR_HOSTS.iter().any(|suffix| host.ends_with(suffix))
 }
 
 /// `https://<anything>.oaiusercontent.com/...` with no user, password or port.

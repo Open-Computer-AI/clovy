@@ -140,6 +140,9 @@ pub fn start_with(
     Ok(())
 }
 
+/// How many of the core's Dots are ready, for Agent Hub's bug report.
+const READY_DOTS: &str = "x-clovy-dot-ready";
+
 async fn handle(
     request: Request<Incoming>,
     client: HubClient,
@@ -153,6 +156,21 @@ async fn handle(
     }
     if let Some(response) = answer(&request, public) {
         return Ok(response);
+    }
+    // Agent Hub counts the core's Dots in a bug report by this header, which only the
+    // core may set.
+    let mut request = request;
+    request.headers_mut().remove(READY_DOTS);
+    if let Some(dot) = &dot {
+        if matches!(
+            request.uri().path(),
+            "/api/report-bug" | "/api/report-bug/details"
+        ) {
+            let ready = dot.ready_count().min(64);
+            request
+                .headers_mut()
+                .insert(READY_DOTS, HeaderValue::from(ready));
+        }
     }
     if let Some(dot) = dot {
         match routes::claim(request.method(), request.uri().path()) {

@@ -1737,6 +1737,173 @@ impl Accounts {
     }
 }
 
+// Codex's device-code sign-in (`CodexOAuth.device_start`, `device_poll`, `exchange`).
+
+pub const DEVICE_PAGE: &str = "https://auth.openai.com/codex/device";
+pub const DEVICE_REDIRECT: &str = "https://auth.openai.com/deviceauth/callback";
+pub const DEVICE_OFF: &str =
+    "Turn on device code sign-in for Codex in ChatGPT security settings, or sign in another way.";
+
+/// A code OpenAI handed out for the person to approve on its device page.
+#[derive(Clone)]
+pub struct DeviceCode {
+    pub device_auth_id: String,
+    pub user_code: String,
+    /// Seconds between polls.
+    pub interval: u64,
+}
+
+/// What OpenAI answers once the person approved the code.
+pub struct Grant {
+    code: String,
+    verifier: String,
+}
+
+fn field<'a>(answer: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    answer
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+/// `max(1, int(answer.get('interval') or 5))`, with 5 for anything `int` refuses.
+fn interval(value: Option<&Value>) -> u64 {
+    match value {
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(f) if f != 0.0 => (f.trunc() as i64).max(1) as u64,
+            _ => 5,
+        },
+        Some(Value::String(text)) if !text.is_empty() => text
+            .trim()
+            .parse::<i64>()
+            .map_or(5, |found| found.max(1) as u64),
+        Some(Value::Bool(true)) => 1,
+        _ => 5,
+    }
+}
+
+impl Accounts {
+    /// The clock the accounts use, Unix seconds.
+    pub fn now(&self) -> i64 {
+        (self.clock)()
+    }
+
+    /// Codex's `auth.json` on this Mac.
+    pub fn codex_auth(&self) -> &Path {
+        &self.endpoints.codex_auth
+    }
+
+    async fn post_auth(
+        &self,
+        path: &str,
+        body: &Value,
+    ) -> Result<(u16, Map<String, Value>), &'static str> {
+        let sent = self
+            .http
+            .post(format!("{}{path}", self.endpoints.auth))
+            .header(reqwest::header::USER_AGENT, SAFARI)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_string())
+            .send()
+            .await;
+        let (status, _, answer) = Self::answer(sent).await.map_err(|_| NETWORK)?;
+        Ok((status, answer))
+    }
+
+    /// `device_start`: a new code for the person to approve.
+    pub async fn device_start(&self) -> Result<DeviceCode, &'static str> {
+        let (status, answer) = self
+            .post_auth(
+                "/api/accounts/deviceauth/usercode",
+                &json!({ "client_id": CLIENT_ID }),
+            )
+            .await?;
+        if status >= 500 {
+            return Err(NETWORK);
+        }
+        let code = field(&answer, "user_code").or_else(|| field(&answer, "usercode"));
+        let (Some(code), Some(id), 200) = (code, field(&answer, "device_auth_id"), status) else {
+            return Err(DEVICE_OFF);
+        };
+        Ok(DeviceCode {
+            device_auth_id: id.into(),
+            user_code: code.into(),
+            interval: interval(answer.get("interval")),
+        })
+    }
+
+    /// `device_poll`: the grant once the person approved, or None while still waiting.
+    pub async fn device_poll(&self, code: &DeviceCode) -> Result<Option<Grant>, &'static str> {
+        let body = json!({"device_auth_id": code.device_auth_id, "user_code": code.user_code});
+        let (status, answer) = self
+            .post_auth("/api/accounts/deviceauth/token", &body)
+            .await?;
+        if status == 403 || status == 404 {
+            return Ok(None);
+        }
+        if status >= 500 {
+            return Err(NETWORK);
+        }
+        match (
+            status,
+            field(&answer, "authorization_code"),
+            field(&answer, "code_verifier"),
+        ) {
+            (200, Some(code), Some(verifier)) => Ok(Some(Grant {
+                code: code.into(),
+                verifier: verifier.into(),
+            })),
+            _ => Err(REFUSED),
+        }
+    }
+
+    /// `exchange`: the grant for tokens, as a device account (not saved yet).
+    pub async fn exchange(&self, grant: &Grant) -> Result<Account, &'static str> {
+        let sent = self
+            .http
+            .post(format!("{}/oauth/token", self.endpoints.auth))
+            .header(reqwest::header::USER_AGENT, SAFARI)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(form(&[
+                ("grant_type", "authorization_code"),
+                ("code", &grant.code),
+                ("redirect_uri", DEVICE_REDIRECT),
+                ("client_id", CLIENT_ID),
+                ("code_verifier", &grant.verifier),
+            ]))
+            .send()
+            .await;
+        let (status, _, answer) = Self::answer(sent).await.map_err(|_| NETWORK)?;
+        let code = match answer.get("error") {
+            Some(Value::Object(error)) => error
+                .get("code")
+                .filter(|c| c.as_str().is_some_and(|c| !c.is_empty()))
+                .or(error.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            Some(Value::String(code)) => code,
+            _ => "",
+        };
+        if status == 401 || (status == 400 && REVOKED_CODES.contains(&code)) {
+            return Err(ENDED);
+        }
+        if status >= 500 || status == 429 {
+            return Err(NETWORK);
+        }
+        let access = field(&answer, "access_token").unwrap_or("");
+        if status != 200 || login_id(access).is_none() {
+            return Err(REFUSED);
+        }
+        let refresh = field(&answer, "refresh_token").ok_or(REFUSED)?;
+        Account::new(Kind::Device, access, Some(refresh.into())).ok_or(REFUSED)
+    }
+}
+
 /// A token that can stand as a cookie value as it is.
 fn cookie_safe(token: &str) -> bool {
     !token.is_empty()

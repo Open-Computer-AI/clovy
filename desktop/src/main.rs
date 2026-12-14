@@ -88,8 +88,9 @@ fn dot_dir() -> Option<std::path::PathBuf> {
 }
 
 /// The core's Dot service, when the switch is on: it imports Agent Hub's Dot
-/// sign-ins once, then owns them.
-fn dot_core() -> Option<std::sync::Arc<dot::routes::DotCore>> {
+/// sign-ins once, then owns them. `native_key` is the process secret the
+/// shell's sign-in steps carry.
+fn dot_core(native_key: Option<String>) -> Option<std::sync::Arc<dot::routes::DotCore>> {
     use dot::accounts::{self, Accounts, Endpoints, Vault};
     if !dot_core_on() {
         return None;
@@ -124,7 +125,7 @@ fn dot_core() -> Option<std::sync::Arc<dot::routes::DotCore>> {
         .into_iter()
         .collect();
     tauri::async_runtime::spawn(service.clone().boot());
-    Some(dot::routes::DotCore::new(service, origins))
+    Some(dot::routes::DotCore::new(service, origins, native_key))
 }
 
 /// In development the dev script runs Agent Hub on its own port and names
@@ -141,7 +142,9 @@ fn start_dev_core() -> Result<(), String> {
     };
     let listener = TcpListener::bind(("127.0.0.1", window))
         .map_err(|e| format!("Could not open Clovy's port {window}: {e}"))?;
-    core::start_with(listener, hub, dot_core())
+    // The dev script gives Agent Hub and the shell the same process secret.
+    let native_key = active_hub().map(|(_, key)| key);
+    core::start_with(listener, hub, dot_core(native_key))
         .map_err(|e| format!("Could not start Clovy's core: {e}"))
 }
 
@@ -318,7 +321,7 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
     if let Ok(mut slot) = HUB_CHILD.lock() {
         *slot = Some(child);
     }
-    core::start_with(window, hub_port, dot_core())
+    core::start_with(window, hub_port, dot_core(Some(key.clone())))
         .map_err(|e| format!("Could not start Clovy's core: {e}"))?;
     let _ = HUB_CONFIG.set(HubConfig { port, key });
     wait_for_hub(port)?;

@@ -52,6 +52,27 @@ const BAD_UPDATES_CURSOR: &str = "The Dot live sync cursor is invalid.";
 const BAD_CARD: &str = "That answer is not one Clovy can send.";
 const ONE_ENTRY: &str = "Choose one file to open.";
 const HUB_DOWN: &str = "Clovy's local service is not responding.";
+const NATIVE_ONLY: &str = "Start Dot sign-in from the desktop app.";
+const NO_AVATAR: &str = "The Dot avatar is unavailable.";
+const NO_KEPT: &str = "Your own character is not available.";
+const BAD_AUDIO: &str = "The audio payload could not be decoded.";
+const NO_AUDIO: &str = "No audio was recorded.";
+const LONG_AUDIO: &str = "The recording is too long. Try a shorter clip.";
+const NO_TRANSCRIBER: &str = "Connect a Dot (ChatGPT) or Grok account to transcribe speech.";
+/// `/api/transcribe` takes up to 16 MiB of JSON.
+const TRANSCRIBE_LIMIT: usize = 16 << 20;
+/// The sign-in steps the Tauri shell sends with the process secret.
+const NATIVE: [&str; 9] = [
+    "start",
+    "finish",
+    "local",
+    "import",
+    "device/start",
+    "device/status",
+    "device/cancel",
+    "device/open",
+    "window/closed",
+];
 
 /// A route the core answers for Dot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +87,19 @@ pub enum Claim {
     Card(String),
     File(String),
     Remove(String),
+    /// `POST /api/dot/native/<step>`: a sign-in step from the Tauri shell.
+    Native(String),
+    Inspector(String),
+    Wake(String),
+    Pause(String),
+    WorkingStatus(String),
+    Computer(String),
+    Voice(String, String),
+    Profile(String),
+    KeptCharacter(String),
+    Avatar(String, String),
+    /// `POST /api/transcribe`: ChatGPT first, then Agent Hub (which has Grok).
+    Transcribe,
 }
 
 /// Which of the core's Dot routes `method path` is, if any.
@@ -77,6 +111,15 @@ pub fn claim(method: &Method, path: &str) -> Option<Claim> {
     }
     if path == "/api/dot/updates" {
         return get.then_some(Claim::Updates);
+    }
+    if path == "/api/transcribe" {
+        return post.then_some(Claim::Transcribe);
+    }
+    if let Some(step) = path
+        .strip_prefix("/api/dot/native/")
+        .filter(|step| NATIVE.contains(step))
+    {
+        return post.then(|| Claim::Native(step.into()));
     }
     if let Some(route) = path.strip_prefix("/api/messages/").filter(|r| is_route(r)) {
         return match (get, post) {
@@ -97,11 +140,26 @@ pub fn claim(method: &Method, path: &str) -> Option<Claim> {
         return None;
     }
     let route = route.to_string();
+    if let Some(key) = action.strip_prefix("avatar/") {
+        let hex = key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        return (get && hex).then(|| Claim::Avatar(route, key.into()));
+    }
+    if let Some(step) = action.strip_prefix("voice/") {
+        let known = matches!(step, "start" | "attach" | "stop");
+        return (post && known).then(|| Claim::Voice(route, step.into()));
+    }
     match (action, get, post) {
         ("archive", true, _) => Some(Claim::Archive(route)),
         ("older", true, _) => Some(Claim::Older(route)),
         ("card", _, true) => Some(Claim::Card(route)),
         ("file", _, true) => Some(Claim::File(route)),
+        ("inspector", true, _) => Some(Claim::Inspector(route)),
+        ("computer/wake", _, true) => Some(Claim::Wake(route)),
+        ("pause", _, true) => Some(Claim::Pause(route)),
+        ("working-status", true, _) => Some(Claim::WorkingStatus(route)),
+        ("computer", _, true) => Some(Claim::Computer(route)),
+        ("profile", true, _) | ("profile", _, true) => Some(Claim::Profile(route)),
+        ("kept-character", true, _) => Some(Claim::KeptCharacter(route)),
         _ => None,
     }
 }
@@ -145,6 +203,16 @@ pub fn reply(status: u16, body: &Value) -> Reply {
 
 fn error_reply(Refusal(status, text): Refusal) -> Reply {
     reply(status, &json!({ "error": text }))
+}
+
+/// A picture, with the headers Agent Hub's `respond` adds.
+fn picture(kind: &'static str, image: Vec<u8>) -> Reply {
+    let mut response = reply(200, &Value::Null);
+    *response.body_mut() = Full::new(Bytes::from(image));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(kind));
+    response
 }
 
 /// `parse_qs(query).get(name, [''])[0]`.
@@ -205,6 +273,7 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 type Hub = Client<HttpConnector, Empty<Bytes>>;
+type HubWithBody = Client<HttpConnector, Full<Bytes>>;
 
 /// The core's Dot routes, over a [`Service`].
 pub struct DotCore {
@@ -212,16 +281,25 @@ pub struct DotCore {
     /// Write origins besides the window's own: the dev frontend.
     origins: Vec<String>,
     hub: Hub,
+    hub_with_body: HubWithBody,
     session: tokio::sync::Mutex<(Option<String>, Option<Instant>)>,
+    /// The process secret the Tauri shell sends as `X-Mossline-Native`.
+    native_key: Option<String>,
 }
 
 impl DotCore {
-    pub fn new(service: Arc<Service>, origins: Vec<String>) -> Arc<Self> {
+    pub fn new(
+        service: Arc<Service>,
+        origins: Vec<String>,
+        native_key: Option<String>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             service,
             origins,
             hub: Client::builder(TokioExecutor::new()).build_http(),
+            hub_with_body: Client::builder(TokioExecutor::new()).build_http(),
             session: tokio::sync::Mutex::new((None, None)),
+            native_key: native_key.filter(|key| !key.is_empty()),
         })
     }
 
@@ -336,6 +414,11 @@ impl DotCore {
         Response::from_parts(parts, full(Bytes::from(found.to_string())))
     }
 
+    /// How many Dots are ready now.
+    pub fn ready_count(&self) -> usize {
+        self.service.ready_count()
+    }
+
     /// Answers a claimed route other than [`Claim::Status`].
     pub async fn answer(
         &self,
@@ -344,12 +427,177 @@ impl DotCore {
         public: u16,
         hub_port: u16,
     ) -> Reply {
+        if let Claim::Native(step) = &claim {
+            // The shell's sign-in steps carry the process secret instead of a session.
+            return match self.native(request, step, public, hub_port).await {
+                Ok(body) => reply(200, &body),
+                Err(refused) => error_reply(refused),
+            };
+        }
         if let Err(refused) = self.admit(&request, public, hub_port).await {
             return error_reply(refused);
+        }
+        let service = &self.service;
+        match claim {
+            Claim::Avatar(route, key) => {
+                return match service.avatar(&route, &key).await {
+                    Some((kind, image)) => picture(kind, image),
+                    None => error_reply(refusal(404, NO_AVATAR)),
+                }
+            }
+            Claim::KeptCharacter(route) => {
+                return match service.kept_picture(&route) {
+                    Some((kind, image)) => picture(kind, image),
+                    None => error_reply(refusal(404, NO_KEPT)),
+                }
+            }
+            Claim::Transcribe => return self.transcribe(request, hub_port).await,
+            _ => {}
         }
         match self.route(request, claim).await {
             Ok(body) => reply(200, &body),
             Err(refused) => error_reply(refused),
+        }
+    }
+
+    /// `/api/dot/native/<step>`: the loopback Host, then the process secret.
+    async fn native(
+        &self,
+        request: Request<Incoming>,
+        step: &str,
+        public: u16,
+        hub_port: u16,
+    ) -> Result<Value, Refusal> {
+        let host = request.headers().get(HOST).and_then(|h| h.to_str().ok());
+        let hosts = [
+            format!("127.0.0.1:{public}"),
+            format!("127.0.0.1:{hub_port}"),
+        ];
+        if !host.is_some_and(|host| hosts.iter().any(|h| h == host)) {
+            return Err(refusal(403, WRONG_HOST));
+        }
+        let given = request
+            .headers()
+            .get("x-mossline-native")
+            .and_then(|key| key.to_str().ok())
+            .unwrap_or("");
+        match &self.native_key {
+            Some(key) if same(key, given) => {}
+            _ => return Err(refusal(403, NATIVE_ONLY)),
+        }
+        let service = &self.service;
+        Ok(match step {
+            "start" => service.begin_window(),
+            "finish" => {
+                let body = read_body(request).await?;
+                let none = Value::Null;
+                let access = body.get("accessToken").unwrap_or(&none);
+                let session = body.get("sessionToken").unwrap_or(&none);
+                service.finish_window(access, session).await?
+            }
+            "local" => service.local(),
+            "import" => service.import_local().await?,
+            "device/start" => service.device_start().await?,
+            "device/status" => service.device_status(),
+            "device/open" => service.device_open().await,
+            "device/cancel" => service.device_cancel(),
+            "window/closed" => service.window_closed(),
+            _ => return Err(refusal(404, "This inbox route does not exist.")),
+        })
+    }
+
+    /// `POST /api/transcribe`: Agent Hub's checks and provider order. ChatGPT is asked here
+    /// with a Dot account; Grok still lives in Agent Hub, which gets the same body.
+    async fn transcribe(&self, request: Request<Incoming>, hub_port: u16) -> Reply {
+        let forwarded: Vec<_> = [HOST, COOKIE, ORIGIN, CONTENT_TYPE]
+            .into_iter()
+            .filter_map(|name| Some((name.clone(), request.headers().get(&name)?.clone())))
+            .collect();
+        let (raw, body) = match read_json(request, TRANSCRIBE_LIMIT).await {
+            Ok(read) => read,
+            Err(refused) => return error_reply(refused),
+        };
+        let text = |key: &str| body.get(key).and_then(Value::as_str);
+        let agent = text("agent").unwrap_or("");
+        let language = text("language").unwrap_or("en");
+        let wav_text = text("wavBase64").unwrap_or("");
+        let pcm_text = text("pcmBase64").unwrap_or("");
+        let mut wav = Vec::new();
+        if !wav_text.is_empty() {
+            use base64::Engine;
+            match base64::engine::general_purpose::STANDARD.decode(wav_text) {
+                Ok(decoded) => wav = decoded,
+                Err(_) => return error_reply(refusal(400, BAD_AUDIO)),
+            }
+        }
+        if wav.is_empty() && pcm_text.is_empty() {
+            return error_reply(refusal(400, NO_AUDIO));
+        }
+        if wav.len() > 12 << 20 || pcm_text.len() > 16 << 20 {
+            return error_reply(refusal(413, LONG_AUDIO));
+        }
+        let grok = agent == "grok" || grok_route(agent);
+        let route = is_route(agent).then_some(agent);
+        let (service, wav) = (&self.service, &wav);
+        let chatgpt = move || async move {
+            if wav.is_empty() {
+                return None;
+            }
+            Some(service.transcribe(route, wav, language).await)
+        };
+        if !grok {
+            let error = match chatgpt().await {
+                Some(Ok(found)) => return reply(200, &found),
+                Some(Err(error)) => Some(error),
+                None => None,
+            };
+            let answer = self.hub_transcribe(&forwarded, raw, hub_port).await;
+            return match (answer.status().as_u16(), error) {
+                (503, Some(error)) => error_reply(Refusal(503, error)),
+                _ => answer,
+            };
+        }
+        let answer = self.hub_transcribe(&forwarded, raw, hub_port).await;
+        if answer.status().as_u16() != 503 {
+            return answer;
+        }
+        let hub_error = reply_error(&answer).await;
+        match chatgpt().await {
+            Some(Ok(found)) => reply(200, &found),
+            Some(Err(error)) if hub_error.as_deref().is_none_or(|e| e == NO_TRANSCRIBER) => {
+                error_reply(Refusal(503, error))
+            }
+            _ => answer_with(503, hub_error.unwrap_or_else(|| NO_TRANSCRIBER.into())),
+        }
+    }
+
+    /// The same request at Agent Hub, its reply read whole.
+    async fn hub_transcribe(
+        &self,
+        headers: &[(hyper::header::HeaderName, HeaderValue)],
+        raw: Bytes,
+        hub_port: u16,
+    ) -> Reply {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://127.0.0.1:{hub_port}/api/transcribe"));
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let Ok(request) = request.body(Full::new(raw)) else {
+            return error_reply(refusal(502, HUB_DOWN));
+        };
+        let asked = tokio::time::timeout(
+            Duration::from_secs(120),
+            self.hub_with_body.request(request),
+        );
+        let Ok(Ok(response)) = asked.await else {
+            return error_reply(refusal(502, HUB_DOWN));
+        };
+        let (parts, body) = response.into_parts();
+        match Limited::new(body, 1 << 20).collect().await {
+            Ok(collected) => Response::from_parts(parts, Full::new(collected.to_bytes())),
+            Err(_) => error_reply(refusal(502, HUB_DOWN)),
         }
     }
 
@@ -423,8 +671,76 @@ impl DotCore {
                 read_body(request).await?;
                 Ok(service.remove(&route).await?)
             }
+            Claim::Inspector(route) => Ok(service.inspector(&route).await),
+            Claim::Wake(route) => {
+                read_body(request).await?;
+                Ok(service.wake(&route).await)
+            }
+            Claim::Pause(route) => {
+                let body = read_body(request).await?;
+                let paused = truthy(body.get("paused"));
+                Ok(service.set_paused(&route, paused).await?)
+            }
+            Claim::WorkingStatus(route) => Ok(service.working_status(&route).await),
+            Claim::Computer(route) => {
+                let body = read_body(request).await?;
+                Ok(service.computer(&route, body.get("offer")).await?)
+            }
+            Claim::Voice(route, step) => {
+                let body = read_body(request).await?;
+                Ok(service.voice(&route, &step, &body).await?)
+            }
+            Claim::Profile(route) => {
+                if request.method() == Method::POST {
+                    let body = read_body(request).await?;
+                    Ok(service.editable_profile(&route, Some(&body)).await?)
+                } else {
+                    Ok(service.editable_profile(&route, None).await?)
+                }
+            }
+            Claim::Native(_) | Claim::KeptCharacter(_) | Claim::Avatar(..) | Claim::Transcribe => {
+                Err(refusal(404, "This inbox route does not exist."))
+            }
         }
     }
+}
+
+/// `bool(value)`.
+fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_none_or(|f| f != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+/// `GROK_ROUTE`: `grok-` and a UUID in lowercase hex.
+fn grok_route(agent: &str) -> bool {
+    let Some(id) = agent.strip_prefix("grok-") else {
+        return false;
+    };
+    let parts: Vec<&str> = id.split('-').collect();
+    parts.len() == 5
+        && parts.iter().zip([8, 4, 4, 4, 12]).all(|(part, size)| {
+            part.len() == size && part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// The `error` text of a JSON reply.
+async fn reply_error(answer: &Reply) -> Option<String> {
+    let bytes = answer.body().clone().collect().await.ok()?.to_bytes();
+    let parsed: Value = serde_json::from_slice(&bytes).ok()?;
+    parsed
+        .get("error")
+        .and_then(Value::as_str)
+        .map(String::from)
+}
+
+fn answer_with(status: u16, text: String) -> Reply {
+    error_reply(Refusal(status, text))
 }
 
 fn content_type(request: &Request<Incoming>) -> String {
@@ -453,6 +769,14 @@ async fn read_exact(body: Incoming, size: usize) -> Option<Bytes> {
 
 /// `read_body`: a JSON object of 1 to 70,000 bytes sent as `application/json`.
 async fn read_body(request: Request<Incoming>) -> Result<Map<String, Value>, Refusal> {
+    read_json(request, JSON_LIMIT).await.map(|(_, body)| body)
+}
+
+/// `read_body(max_bytes=limit)`, with the bytes read.
+async fn read_json(
+    request: Request<Incoming>,
+    limit: usize,
+) -> Result<(Bytes, Map<String, Value>), Refusal> {
     let size = match content_length(&request) {
         None => 0,
         Some(Ok(size)) => size,
@@ -465,14 +789,14 @@ async fn read_body(request: Request<Incoming>) -> Result<Map<String, Value>, Ref
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if !(1..=JSON_LIMIT).contains(&size) || main != "application/json" {
+    if !(1..=limit).contains(&size) || main != "application/json" {
         return Err(refusal(400, SMALL_JSON));
     }
     let raw = read_exact(request.into_body(), size)
         .await
         .ok_or_else(|| refusal(400, BAD_JSON))?;
     match serde_json::from_slice::<Value>(&raw) {
-        Ok(Value::Object(body)) => Ok(body),
+        Ok(Value::Object(body)) => Ok((raw, body)),
         Ok(_) => Err(refusal(400, NOT_OBJECT)),
         Err(_) => Err(refusal(400, BAD_JSON)),
     }
@@ -821,22 +1145,94 @@ mod tests {
         );
         assert_eq!(
             claim(&post, &format!("/api/dot/accounts/{other}/remove")),
-            Some(Claim::Remove(other))
+            Some(Claim::Remove(other.clone()))
         );
+        let avatar = "ab".repeat(32);
+        let claimed = [
+            (
+                &get,
+                "/api/dot/profile".to_string(),
+                Claim::Profile("dot".into()),
+            ),
+            (
+                &post,
+                format!("/api/{other}/profile"),
+                Claim::Profile(other.clone()),
+            ),
+            (
+                &get,
+                "/api/dot/inspector".into(),
+                Claim::Inspector("dot".into()),
+            ),
+            (
+                &post,
+                "/api/dot/computer".into(),
+                Claim::Computer("dot".into()),
+            ),
+            (
+                &post,
+                "/api/dot/computer/wake".into(),
+                Claim::Wake("dot".into()),
+            ),
+            (&post, "/api/dot/pause".into(), Claim::Pause("dot".into())),
+            (
+                &get,
+                "/api/dot/working-status".into(),
+                Claim::WorkingStatus("dot".into()),
+            ),
+            (
+                &post,
+                "/api/dot/voice/start".into(),
+                Claim::Voice("dot".into(), "start".into()),
+            ),
+            (
+                &post,
+                "/api/dot/voice/attach".into(),
+                Claim::Voice("dot".into(), "attach".into()),
+            ),
+            (
+                &post,
+                "/api/dot/voice/stop".into(),
+                Claim::Voice("dot".into(), "stop".into()),
+            ),
+            (
+                &get,
+                "/api/dot/kept-character".into(),
+                Claim::KeptCharacter("dot".into()),
+            ),
+            (
+                &get,
+                format!("/api/dot/avatar/{avatar}"),
+                Claim::Avatar("dot".into(), avatar.clone()),
+            ),
+            (&post, "/api/transcribe".into(), Claim::Transcribe),
+        ];
+        for (method, path, wanted) in claimed {
+            assert_eq!(claim(method, &path), Some(wanted), "{method} {path}");
+        }
+        for step in NATIVE {
+            let path = format!("/api/dot/native/{step}");
+            assert_eq!(claim(&post, &path), Some(Claim::Native(step.into())));
+            assert_eq!(claim(&get, &path), None);
+        }
+        let upper = format!("/api/dot/avatar/{}", "AB".repeat(32));
+        let short = format!("/api/dot/avatar/{}", "ab".repeat(31));
         for (method, path) in [
             (&get, "/api/messages/instinct"),
             (&get, "/api/messages/dot-1234"),
-            (&get, "/api/dot/profile"),
-            (&get, "/api/dot/inspector"),
-            (&post, "/api/dot/computer"),
-            (&post, "/api/dot/pause"),
-            (&get, "/api/dot/working-status"),
-            (&post, "/api/dot/voice/start"),
-            (&get, "/api/dot/kept-character"),
-            (&post, "/api/dot/native/start"),
+            (&post, "/api/dot/inspector"),
+            (&get, "/api/dot/computer"),
+            (&get, "/api/dot/voice/start"),
+            (&post, "/api/dot/voice/hold"),
+            (&get, upper.as_str()),
+            (&get, short.as_str()),
+            (&get, "/api/transcribe"),
+            (&post, "/api/dot/native/other"),
+            (&post, "/api/dot/activity"),
+            (&get, "/api/dot/activity"),
             (&post, "/api/dot/sign-in/device/start"),
             (&get, "/api/dot-character/entry"),
-            (&post, "/api/transcribe"),
+            (&get, "/api/dot-characters/alfred/image"),
             (&post, "/api/status"),
             (&get, "/api/dot/card"),
             (&post, "/api/dot/archive"),
@@ -869,25 +1265,35 @@ mod served {
     use super::*;
     use crate::dot::fake::{Reply as Answer, Seen};
     use crate::dot::service::testing::{self, row, World};
+    use crate::dot::service::{features, signin};
     use sha2::Digest;
+    use signin::NO_LOCAL;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     const TOKEN: &str = "session-token-1234";
+    const NATIVE_KEY: &str = "native-key-0123456789abcdef";
     const HUB_STATUS: &str = r#"{"statuses": {"instinct": {"label": "Connected", "detail": "", "ready": true}, "dot": {"label": "legacy"}}, "fo": null}"#;
 
     /// A stand-in Agent Hub: `/api/session` sets the cookie, `/api/status` answers
     /// [`HUB_STATUS`], anything else the 404 it gives under `--no-dot`. It keeps every
     /// request line it is sent.
-    fn hub() -> (u16, Arc<Mutex<Vec<String>>>) {
+    /// Request lines, and header lines, Agent Hub was sent.
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    fn hub() -> (u16, Log, Log) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let headers = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
+        let header_log = headers.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let log = log.clone();
+                let header_log = header_log.clone();
                 std::thread::spawn(move || {
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut first = String::new();
@@ -900,6 +1306,10 @@ mod served {
                         if line == "\r\n" || line.is_empty() {
                             break;
                         }
+                        header_log
+                            .lock()
+                            .unwrap()
+                            .push(line.trim().to_ascii_lowercase());
                         if let Some(value) = line.to_ascii_lowercase().strip_prefix("host:") {
                             host = value.trim().to_string();
                         }
@@ -922,6 +1332,21 @@ mod served {
                         ("200 OK", format!("Set-Cookie: inbox_session={TOKEN}; HttpOnly; SameSite=Lax; Path=/\r\n"), r#"{"service":"agent-hub"}"#.to_string())
                     } else if first.starts_with("GET /api/status") {
                         ("200 OK", String::new(), HUB_STATUS.to_string())
+                    } else if first.starts_with("POST /api/transcribe ") {
+                        // Agent Hub under --no-dot: Grok only.
+                        if String::from_utf8_lossy(&body).contains("\"pcmBase64\"") {
+                            (
+                                "200 OK",
+                                String::new(),
+                                r#"{"text": "from grok", "provider": "grok"}"#.to_string(),
+                            )
+                        } else {
+                            (
+                                "503 Service Unavailable",
+                                String::new(),
+                                format!(r#"{{"error": "{NO_TRANSCRIBER}"}}"#),
+                            )
+                        }
                     } else {
                         (
                             "404 Not Found",
@@ -938,26 +1363,33 @@ mod served {
                 });
             }
         });
-        (port, seen)
+        (port, seen, headers)
     }
 
     struct Served {
         port: u16,
         hub: Arc<Mutex<Vec<String>>>,
+        hub_headers: Arc<Mutex<Vec<String>>>,
         world: World,
         http: reqwest::Client,
     }
 
     fn serve(world: World, dot: bool) -> Served {
-        let (hub_port, hub) = hub();
+        let (hub_port, hub, hub_headers) = hub();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let core =
-            dot.then(|| DotCore::new(world.service.clone(), vec!["http://127.0.0.1:1421".into()]));
+        let core = dot.then(|| {
+            DotCore::new(
+                world.service.clone(),
+                vec!["http://127.0.0.1:1421".into()],
+                Some(NATIVE_KEY.into()),
+            )
+        });
         crate::core::start_with(listener, hub_port, core).unwrap();
         Served {
             port,
             hub,
+            hub_headers,
             world,
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
         }
@@ -1034,7 +1466,7 @@ mod served {
         let rt = runtime();
         rt.block_on(async {
             let off = serve(testing::world(false, |_| None), false);
-            let (hub_port, _) = hub();
+            let (hub_port, _, _) = hub();
             let direct = reqwest::Client::builder().no_proxy().build().unwrap();
             for (method, path) in [
                 ("GET", "/api/status"),
@@ -1178,13 +1610,13 @@ mod served {
                 .cloned()
                 .collect();
             assert_eq!(asked.len(), 1, "{asked:?}");
-            // Routes not ported stay with Agent Hub.
-            let profile = on.get("/api/dot/profile").await;
+            // Routes the core does not serve stay with Agent Hub.
+            let activity = on.get("/api/dot/activity").await;
             assert_eq!(
-                profile.error(),
+                activity.error(),
                 (404, "This inbox route does not exist.".into())
             );
-            assert_eq!(profile.headers["x-hub"], "yes");
+            assert_eq!(activity.headers["x-hub"], "yes");
         });
     }
 
@@ -1441,7 +1873,7 @@ mod served {
                         "download_url": format!("http://{origin}/backend-api/estuary/content?id={id}")})));
                 }
                 if path == "/backend-api/estuary/content" {
-                    return Some(Answer { status: 200, headers: vec![], body: "%PDF-1.7 bytes".into() });
+                    return Some(Answer { status: 200, headers: vec![], body: b"%PDF-1.7 bytes".to_vec() });
                 }
                 None
             }), true);
@@ -1521,6 +1953,1115 @@ mod served {
             );
             let status = on.get("/api/status").await.json();
             assert!(status["statuses"].get(&second).is_none());
+        });
+    }
+
+    // Sign-in, as the Tauri shell sends it.
+
+    impl Served {
+        async fn native(&self, step: &str, body: Value) -> Got {
+            self.native_with(step, body, Some(NATIVE_KEY)).await
+        }
+
+        async fn native_with(&self, step: &str, body: Value, key: Option<&str>) -> Got {
+            let mut request = self
+                .http
+                .post(self.url(&format!("/api/dot/native/{step}")))
+                .header("content-type", "application/json")
+                .body(body.to_string());
+            if let Some(key) = key {
+                request = request.header("x-mossline-native", key);
+            }
+            self.send(request).await
+        }
+
+        async fn wait_device(&self, until: &str) -> Value {
+            let started = Instant::now();
+            loop {
+                let status = self.native("device/status", json!({})).await.json();
+                if status["state"] == until || started.elapsed() > Duration::from_secs(5) {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    /// A third ChatGPT account, `C` (user `W`), whose Dot is `aeon-C` in room `room-C`.
+    fn third_access() -> String {
+        crate::dot::fake::token("C", "W", testing::NOW + 300_000, "C")
+    }
+
+    fn third_login() -> String {
+        crate::dot::accounts::login_id(&third_access()).unwrap()
+    }
+
+    /// ChatGPT for account `C`: its primary Dot (when `has_dot`) and that Dot's room.
+    fn third_dot(seen: &Seen, has_dot: bool) -> Option<Answer> {
+        let mine = seen
+            .header("authorization")
+            .is_some_and(|auth| auth.contains(&third_access()));
+        match seen.path() {
+            "/backend-api/tbo/primary" if mine && has_dot => Some(Answer::json(
+                200,
+                json!({"profile": {"id": "aeon-C", "messaging_room_id": "room-C",
+                                   "active_root_thread_id": "thread-C"}}),
+            )),
+            "/backend-api/tbo/primary" if mine => {
+                Some(Answer::json(404, json!({"detail": "none"})))
+            }
+            "/backend-api/messaging/rooms/room-C" => {
+                Some(Answer::json(200, testing::room_answer("C", "W")))
+            }
+            "/backend-api/messaging/rooms/room-C/messages" => Some(Answer::json(
+                200,
+                json!({"items": [testing::row("m-2", "2026-12-01T10:00:02Z", "dot-C", json!({"text": "b"})),
+                                 testing::row("m-1", "2026-12-01T10:00:01Z", "dot-C", json!({"text": "a"}))]}),
+            )),
+            _ => None,
+        }
+    }
+
+    fn write_codex_auth(world: &World, access: &str) {
+        let encode = |value: Value| {
+            use base64::Engine;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+        };
+        let id_token = format!(
+            "{}.{}.sig",
+            encode(json!({"alg": "none"})),
+            encode(json!({"email": "c@example.com"}))
+        );
+        let auth = json!({"auth_mode": "chatgpt", "tokens": {
+            "access_token": access, "id_token": id_token,
+            "oauth_provenance": {"client_id": crate::dot::accounts::CLIENT_ID}}});
+        std::fs::write(world.dir.join("codex-auth.json"), auth.to_string()).unwrap();
+    }
+
+    fn links(world: &World) -> Value {
+        std::fs::read(world.dir.join("links.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or(json!({}))
+    }
+
+    #[test]
+    fn test_dot_sign_in_native_routes_require_the_process_secret() {
+        let rt = runtime();
+        rt.block_on(async {
+            let on = serve(testing::world(false, |_| None), true);
+            for step in NATIVE {
+                for key in [None, Some("wrong"), Some("")] {
+                    let got = on.native_with(step, json!({}), key).await;
+                    assert_eq!(got.error(), (403, NATIVE_ONLY.into()), "{step} {key:?}");
+                }
+            }
+            // A page's own session and origin do not stand in for the secret.
+            let page = on.post("/api/dot/native/local", json!({})).await;
+            assert_eq!(page.error(), (403, NATIVE_ONLY.into()));
+            let wrong_host = on
+                .send(
+                    on.http
+                        .post(on.url("/api/dot/native/window/closed"))
+                        .header("host", "localhost:9")
+                        .header("x-mossline-native", NATIVE_KEY)
+                        .header("content-type", "application/json")
+                        .body("{}"),
+                )
+                .await;
+            assert_eq!(wrong_host.error(), (403, WRONG_HOST.into()));
+            let closed = on.native("window/closed", json!({})).await;
+            assert_eq!((closed.status, closed.json()), (200, json!({"ok": true})));
+            // The shell's steps never asked Agent Hub, and nothing reached ChatGPT.
+            assert!(on.hub.lock().unwrap().is_empty());
+            assert!(on.world.fake.seen().is_empty());
+        });
+    }
+
+    #[test]
+    fn local_offers_only_a_sign_in_that_is_not_linked() {
+        let rt = runtime();
+        rt.block_on(async {
+            let on = serve(testing::world(false, |_| None), true);
+            assert_eq!(on.native("local", json!({})).await.json(), json!({}));
+            write_codex_auth(&on.world, &third_access());
+            assert_eq!(
+                on.native("local", json!({})).await.json(),
+                json!({"email": "c@example.com", "linked": false})
+            );
+            let linked = crate::dot::fake::token("A", "U", testing::NOW + 300_000, "A2");
+            write_codex_auth(&on.world, &linked);
+            assert_eq!(
+                on.native("local", json!({})).await.json(),
+                json!({"email": "c@example.com", "linked": true})
+            );
+            // A token that runs out within a day is not offered.
+            let short = crate::dot::fake::token("C", "W", testing::NOW + 3_600, "C");
+            write_codex_auth(&on.world, &short);
+            assert_eq!(on.native("local", json!({})).await.json(), json!({}));
+        });
+    }
+
+    #[test]
+    fn import_signs_in_with_the_mac_and_records_it() {
+        let rt = runtime();
+        rt.block_on(async {
+            let on = serve(testing::world(false, |seen| third_dot(seen, true)), true);
+            let refused = on.native("import", json!({})).await;
+            assert_eq!(refused.error(), (400, NO_LOCAL.into()));
+            write_codex_auth(&on.world, &third_access());
+            let got = on.native("import", json!({})).await;
+            assert_eq!(
+                (got.status, got.json()),
+                (200, json!({"loginId": third_login(), "added": true}))
+            );
+            let account = on.world.accounts.account(&third_login()).unwrap();
+            assert_eq!(account.kind, crate::dot::accounts::Kind::Mac);
+            let room = &account.rooms["room-C"];
+            assert_eq!(
+                room["profile"],
+                json!({"id": "aeon-C", "messaging_room_id": "room-C"})
+            );
+            assert_eq!(room["dot_member"], "dot-C");
+            assert_eq!(room["human_member"], "W");
+            assert_eq!(room["baseline"], "m-2");
+            assert_eq!(room["linked"], crate::dot::chatgpt::rfc3339(testing::NOW));
+            assert_eq!(
+                links(&on.world),
+                json!({ third_login(): {"source": "mac", "linkedAt": testing::NOW} })
+            );
+            let route = crate::dot::service::route_of(&third_login(), Some(&on.world.logins[0]));
+            let status = on.get("/api/status").await.json();
+            assert_eq!(status["statuses"][&route]["dotNumber"], json!(2));
+            // Linking it again keeps the account and says it is not new.
+            let again = on.native("import", json!({})).await;
+            assert_eq!(again.json()["added"], json!(false));
+            // Forgetting it drops its link record.
+            let removed = on
+                .post(&format!("/api/dot/accounts/{route}/remove"), json!({}))
+                .await;
+            assert_eq!(removed.status, 200);
+            assert_eq!(links(&on.world), json!({}));
+        });
+    }
+
+    /// OpenAI's device-code steps: codes `CODE-1`, `CODE-2`, ...; the grant once
+    /// `approved` is set; and `C`'s tokens for it.
+    struct Device {
+        codes: AtomicUsize,
+        polls: AtomicUsize,
+        approved: std::sync::atomic::AtomicBool,
+        start: Mutex<Option<Answer>>,
+        grant: Mutex<Option<Answer>>,
+    }
+
+    fn device() -> Arc<Device> {
+        Arc::new(Device {
+            codes: AtomicUsize::new(0),
+            polls: AtomicUsize::new(0),
+            approved: std::sync::atomic::AtomicBool::new(false),
+            start: Mutex::new(None),
+            grant: Mutex::new(None),
+        })
+    }
+
+    fn device_answer(device: &Device, seen: &Seen, has_dot: bool) -> Option<Answer> {
+        match seen.path() {
+            "/api/accounts/deviceauth/usercode" => {
+                if let Some(answer) = device.start.lock().unwrap().clone() {
+                    return Some(answer);
+                }
+                let n = device.codes.fetch_add(1, Ordering::SeqCst) + 1;
+                Some(Answer::json(
+                    200,
+                    json!({"device_auth_id": format!("dev-{n}"), "user_code": format!("CODE-{n}"), "interval": "1"}),
+                ))
+            }
+            "/api/accounts/deviceauth/token" => {
+                device.polls.fetch_add(1, Ordering::SeqCst);
+                if let Some(answer) = device.grant.lock().unwrap().clone() {
+                    return Some(answer);
+                }
+                if !device.approved.load(Ordering::SeqCst) {
+                    return Some(Answer::json(403, json!({"error": "pending"})));
+                }
+                Some(Answer::json(
+                    200,
+                    json!({"authorization_code": "auth-code", "code_verifier": "verifier"}),
+                ))
+            }
+            "/oauth/token" => Some(Answer::json(
+                200,
+                json!({"access_token": third_access(), "refresh_token": "refresh-C"}),
+            )),
+            _ => third_dot(seen, has_dot),
+        }
+    }
+
+    fn device_world(has_dot: bool) -> (Served, Arc<Device>) {
+        let steps = device();
+        let answer = steps.clone();
+        let world = testing::world(false, move |seen| device_answer(&answer, seen, has_dot));
+        (serve(world, true), steps)
+    }
+
+    #[test]
+    fn device_sign_in_runs_end_to_end() {
+        let rt = runtime();
+        rt.block_on(async {
+            let (on, steps) = device_world(true);
+            assert_eq!(
+                on.native("device/status", json!({})).await.json(),
+                json!({"state": "idle"})
+            );
+            let started = on.native("device/start", json!({})).await;
+            assert_eq!(
+                (started.status, started.json()),
+                (
+                    200,
+                    json!({"code": "CODE-1", "url": crate::dot::accounts::DEVICE_PAGE})
+                )
+            );
+            let opener = if cfg!(target_os = "macos") {
+                "/usr/bin/open"
+            } else {
+                "xdg-open"
+            };
+            assert_eq!(
+                *on.world.ran.0.lock().unwrap(),
+                vec![vec![
+                    opener.to_string(),
+                    crate::dot::accounts::DEVICE_PAGE.to_string()
+                ]]
+            );
+            assert_eq!(
+                on.native("device/status", json!({})).await.json(),
+                json!({"state": "pending", "code": "CODE-1"})
+            );
+            let opened = on.native("device/open", json!({})).await.json();
+            assert_eq!(opened["state"], "pending");
+            assert_eq!(on.world.ran.0.lock().unwrap().len(), 2);
+            steps.approved.store(true, Ordering::SeqCst);
+            assert_eq!(
+                on.wait_device("linked").await,
+                json!({"state": "linked", "added": true})
+            );
+            let account = on.world.accounts.account(&third_login()).unwrap();
+            assert_eq!(account.kind, crate::dot::accounts::Kind::Device);
+            assert_eq!(links(&on.world)[third_login()]["source"], "device");
+            // The code was sent as OpenAI's device page expects it.
+            let exchanged = on
+                .world
+                .fake
+                .seen()
+                .into_iter()
+                .find(|seen| seen.path() == "/oauth/token")
+                .unwrap();
+            assert!(exchanged.body.contains("grant_type=authorization_code"));
+            assert!(exchanged.body.contains("code=auth-code"));
+            assert!(exchanged.body.contains("code_verifier=verifier"));
+            // Open does nothing once it is linked.
+            assert_eq!(
+                on.native("device/open", json!({})).await.json()["state"],
+                "linked"
+            );
+            assert_eq!(on.world.ran.0.lock().unwrap().len(), 2);
+        });
+    }
+
+    #[test]
+    fn a_device_sign_in_whose_dot_cannot_be_found_is_not_kept() {
+        let rt = runtime();
+        rt.block_on(async {
+            let (on, steps) = device_world(false);
+            steps.approved.store(true, Ordering::SeqCst);
+            on.native("device/start", json!({})).await;
+            assert_eq!(
+                on.wait_device("failed").await,
+                json!({"state": "failed", "detail": crate::dot::service::signin::NO_DOT})
+            );
+            assert!(!on.world.accounts.logins().unwrap().contains(&third_login()));
+            assert_eq!(links(&on.world), json!({}));
+        });
+    }
+
+    #[test]
+    fn a_second_start_replaces_the_first_and_cancel_stops_polling() {
+        let rt = runtime();
+        rt.block_on(async {
+            let (on, steps) = device_world(true);
+            on.native("device/start", json!({})).await;
+            let second = on.native("device/start", json!({})).await.json();
+            assert_eq!(second["code"], "CODE-2");
+            assert_eq!(
+                on.native("device/status", json!({})).await.json(),
+                json!({"state": "pending", "code": "CODE-2"})
+            );
+            assert_eq!(
+                on.native("device/cancel", json!({})).await.json(),
+                json!({"state": "idle"})
+            );
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let polls = steps.polls.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(steps.polls.load(Ordering::SeqCst), polls);
+            // Open only reopens a code still waiting.
+            let ran = on.world.ran.0.lock().unwrap().len();
+            assert_eq!(
+                on.native("device/open", json!({})).await.json(),
+                json!({"state": "idle"})
+            );
+            assert_eq!(on.world.ran.0.lock().unwrap().len(), ran);
+            // Approving after a cancel links nothing.
+            steps.approved.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert!(!on.world.accounts.logins().unwrap().contains(&third_login()));
+        });
+    }
+
+    #[test]
+    fn a_device_code_expires_after_15_minutes() {
+        let rt = runtime();
+        rt.block_on(async {
+            let (on, _) = device_world(true);
+            on.native("device/start", json!({})).await;
+            on.world.clock.fetch_add(15 * 60 - 1, Ordering::SeqCst);
+            assert_eq!(
+                on.native("device/status", json!({})).await.json()["state"],
+                "pending"
+            );
+            on.world.clock.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                on.native("device/status", json!({})).await.json(),
+                json!({"state": "expired"})
+            );
+            assert_eq!(
+                on.native("device/open", json!({})).await.json(),
+                json!({"state": "expired"})
+            );
+        });
+    }
+
+    #[test]
+    fn device_failures_are_said_in_python_words() {
+        let rt = runtime();
+        rt.block_on(async {
+            let (on, steps) = device_world(true);
+            *steps.start.lock().unwrap() = Some(Answer::json(400, json!({"error": "off"})));
+            let off = on.native("device/start", json!({})).await;
+            assert_eq!(off.error(), (400, crate::dot::accounts::DEVICE_OFF.into()));
+            *steps.start.lock().unwrap() = Some(Answer::json(502, json!({})));
+            let down = on.native("device/start", json!({})).await;
+            assert_eq!(down.error(), (400, crate::dot::accounts::NETWORK.into()));
+            *steps.start.lock().unwrap() = None;
+            *steps.grant.lock().unwrap() = Some(Answer::json(400, json!({"error": "bad"})));
+            on.native("device/start", json!({})).await;
+            assert_eq!(
+                on.wait_device("failed").await,
+                json!({"state": "failed", "detail": crate::dot::accounts::REFUSED})
+            );
+        });
+    }
+
+    #[test]
+    fn the_chatgpt_window_holds_off_other_sign_ins_and_links_a_web_account() {
+        let rt = runtime();
+        rt.block_on(async {
+            let on = serve(testing::world(false, |seen| third_dot(seen, true)), true);
+            write_codex_auth(&on.world, &third_access());
+            let no_window = on
+                .native(
+                    "finish",
+                    json!({"accessToken": third_access(), "sessionToken": "sess"}),
+                )
+                .await;
+            assert_eq!(no_window.error(), (409, signin::START_AGAIN.into()));
+            assert_eq!(
+                on.native("start", json!({})).await.json(),
+                json!({"ok": true})
+            );
+            let held = on.native("import", json!({})).await;
+            assert_eq!(held.error(), (409, signin::WINDOW.into()));
+            let held = on.native("device/start", json!({})).await;
+            assert_eq!(held.error(), (409, signin::WINDOW.into()));
+            for bad in [
+                json!({}),
+                json!({"accessToken": 5, "sessionToken": "s"}),
+                json!({"accessToken": third_access(), "sessionToken": ""}),
+                json!({"accessToken": "x".repeat(24_000), "sessionToken": "s"}),
+            ] {
+                let got = on.native("finish", bad).await;
+                assert_eq!(got.error(), (409, signin::NOT_RENEWABLE.into()));
+            }
+            // A token that is not ChatGPT's keeps the window's sign-in open.
+            let wrong = on
+                .native(
+                    "finish",
+                    json!({"accessToken": "not-a-token", "sessionToken": "sess"}),
+                )
+                .await;
+            assert_eq!(wrong.error(), (409, signin::NOT_RENEWABLE.into()));
+            let finished = on
+                .native(
+                    "finish",
+                    json!({"accessToken": third_access(), "sessionToken": "sess"}),
+                )
+                .await;
+            assert_eq!(
+                (finished.status, finished.json()),
+                (200, json!({"ok": true}))
+            );
+            let account = on.world.accounts.account(&third_login()).unwrap();
+            assert_eq!(account.kind, crate::dot::accounts::Kind::Web);
+            // The window's sign-ins are not recorded as Mac or device links.
+            assert_eq!(links(&on.world), json!({}));
+            // The window is no longer open.
+            let again = on.native("import", json!({})).await;
+            assert_eq!(again.json()["added"], json!(false));
+            // Closing a window ends its hold too.
+            on.native("start", json!({})).await;
+            on.native("window/closed", json!({})).await;
+            assert_eq!(on.native("import", json!({})).await.status, 200);
+            // The hold lasts 15 minutes.
+            on.native("start", json!({})).await;
+            on.world.clock.fetch_add(15 * 60, Ordering::SeqCst);
+            assert_eq!(on.native("import", json!({})).await.status, 200);
+        });
+    }
+
+    /// ChatGPT for account `A` when it signs in again: its Dot, and a refusal to renew.
+    fn first_again(seen: &Seen) -> Option<Answer> {
+        match seen.path() {
+            "/oauth/token" => Some(Answer::json(401, json!({"error": "invalid_grant"}))),
+            "/backend-api/tbo/primary" => Some(Answer::json(
+                200,
+                json!({"profile": {"id": "aeon-A", "messaging_room_id": "room-A"}}),
+            )),
+            "/backend-api/messaging/rooms/room-A/messages" => {
+                Some(Answer::json(200, json!({"items": []})))
+            }
+            _ => None,
+        }
+    }
+
+    fn first_access() -> String {
+        crate::dot::fake::token("A", "U", testing::NOW + 36_000, "A")
+    }
+
+    #[test]
+    fn a_new_sign_in_clears_an_account_that_needed_signing_in() {
+        let rt = runtime();
+        rt.block_on(async {
+            let on = serve(testing::world(false, first_again), true);
+            let login = on.world.logins[0].clone();
+            let _ = on
+                .world
+                .accounts
+                .renew_rejected(&login, &first_access())
+                .await;
+            assert_eq!(
+                on.world.accounts.status(&login).unwrap(),
+                crate::dot::accounts::Status::NeedsSignIn
+            );
+            // Offered again, though it is linked.
+            let again = crate::dot::fake::token("A", "U", testing::NOW + 300_000, "A2");
+            write_codex_auth(&on.world, &again);
+            assert_eq!(
+                on.native("local", json!({})).await.json()["linked"],
+                json!(false)
+            );
+            let got = on.native("import", json!({})).await;
+            assert_eq!(
+                (got.status, got.json()),
+                (200, json!({"loginId": login, "added": false}))
+            );
+            assert_eq!(
+                on.world.accounts.status(&login).unwrap(),
+                crate::dot::accounts::Status::SignedIn
+            );
+            assert_eq!(
+                on.native("local", json!({})).await.json()["linked"],
+                json!(true)
+            );
+            // Its room and what it already knew are kept.
+            let account = on.world.accounts.account(&login).unwrap();
+            assert_eq!(account.rooms.len(), 1);
+            assert_eq!(account.rooms["room-A"]["baseline"], "base-A");
+        });
+    }
+
+    // Dot's computer, calls, profile and pictures.
+
+    const VIEW_OFFER: &str = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n";
+    const CALL_OFFER_SDP: &str = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n";
+
+    fn primary_a(thread: &str, dot: &str) -> Answer {
+        Answer::json(
+            200,
+            json!({"profile": {"id": dot, "messaging_room_id": "room-A", "active_root_thread_id": thread}}),
+        )
+    }
+
+    #[test]
+    fn working_status_inspector_wake_and_pause_answer_the_contracts_shapes() {
+        let rt = runtime();
+        rt.block_on(async {
+            let patched = Arc::new(Mutex::new(Vec::new()));
+            let log = patched.clone();
+            let on = serve(
+                testing::world(false, move |seen| {
+                    let tbo = "/backend-api/tbo/aeon-A";
+                    let path = seen.path();
+                    Some(match (seen.method.as_str(), path.strip_prefix(tbo)?) {
+                        ("GET", "/activity/header") => Answer::json(200, json!({"text": " Browsing ", "short_text": "  ",
+                            "should_shimmer_dot_name": true, "revision": 3})),
+                        ("GET", "/environment/status") => Answer::json(200, json!({"status": "offline"})),
+                        ("POST", "/environment/wake") => Answer::json(200, json!({})),
+                        ("GET", "") => Answer::json(200, json!({"name": "Dot A", "is_paused": 1,
+                            "devices": [{"id": "d1", "hostname": "Mac", "connected": true}, {"name": "Pi"}, "junk"]})),
+                        ("GET", "/activity") => Answer::json(500, json!({})),
+                        ("GET", "/tasks") => Answer::json(200, json!({"runs": [{"task_id": 7, "summary": "Book",
+                            "state": "Done", "created_at": "2026-12-01"}, {}]})),
+                        ("POST", "/pause") => Answer::json(200, json!({})),
+                        ("POST", "/resume") => Answer::json(404, json!({})),
+                        ("PATCH", "") => {
+                            log.lock().unwrap().push(seen.body.clone());
+                            Answer::json(200, json!({}))
+                        }
+                        _ => return None,
+                    })
+                }),
+                true,
+            );
+            assert_eq!(
+                on.get("/api/dot/working-status").await.json(),
+                json!({"text": "Browsing", "shimmer": true, "revision": 3})
+            );
+            let inspector = on.get("/api/dot/inspector").await.json();
+            assert_eq!(
+                inspector,
+                json!({"computerStatus": "offline", "paused": true,
+                       "activityItems": [
+                           {"id": "7", "title": "Book", "status": "Done", "detail": "", "at": "2026-12-01"},
+                           {"id": "1", "title": "Task", "status": "Completed", "detail": "", "at": ""}],
+                       "devices": [{"id": "d1", "name": "Mac", "status": "Connected"},
+                                   {"id": "1", "name": "Pi", "status": "No access"}],
+                       "profile": {"name": "Dot A", "instructions": ""}})
+            );
+            assert_eq!(on.post("/api/dot/computer/wake", json!({})).await.json(), json!({"status": "waking"}));
+            assert_eq!(on.post("/api/dot/pause", json!({"paused": true})).await.json(), json!({"paused": true}));
+            assert_eq!(on.post("/api/dot/pause", json!({"paused": false})).await.json(), json!({"paused": false}));
+            assert_eq!(*patched.lock().unwrap(), vec![r#"{"is_paused":false}"#.to_string()]);
+            // A route with no Dot.
+            let none = format!("dot-{}", "0".repeat(24));
+            assert_eq!(on.get(&format!("/api/{none}/working-status")).await.json(), json!({}));
+            assert_eq!(
+                on.get(&format!("/api/{none}/inspector")).await.json(),
+                json!({"computerStatus": "unavailable", "activityItems": [], "paused": false,
+                       "devices": [], "profile": {}})
+            );
+            assert_eq!(
+                on.post(&format!("/api/{none}/computer/wake"), json!({})).await.json(),
+                json!({"status": "unavailable"})
+            );
+            assert_eq!(
+                on.post(&format!("/api/{none}/pause"), json!({"paused": true})).await.error(),
+                (409, features::CONNECT_PAUSE.into())
+            );
+        });
+    }
+
+    #[test]
+    fn failed_pause_and_status_reads_fall_back_as_python_does() {
+        let rt = runtime();
+        rt.block_on(async {
+            let on = serve(testing::world(false, |_| None), true);
+            assert_eq!(on.get("/api/dot/working-status").await.json(), json!({}));
+            assert_eq!(
+                on.post("/api/dot/computer/wake", json!({})).await.json(),
+                json!({"status": "unknown"})
+            );
+            assert_eq!(
+                on.get("/api/dot/inspector").await.json()["computerStatus"],
+                "unknown"
+            );
+            assert_eq!(
+                on.post("/api/dot/pause", json!({"paused": true}))
+                    .await
+                    .error(),
+                (409, features::PAUSE_FAILED.into())
+            );
+        });
+    }
+
+    #[test]
+    fn the_cloud_browser_takes_a_view_only_offer_for_the_same_dot() {
+        let rt = runtime();
+        rt.block_on(async {
+            let primary = Arc::new(Mutex::new(primary_a("thread-1", "aeon-A")));
+            let viewer = Arc::new(Mutex::new(Answer::bytes(
+                200,
+                "application/sdp",
+                b"v=0\r\nanswer\r\n",
+            )));
+            let statuses = Arc::new(AtomicUsize::new(0));
+            let (p, v, count) = (primary.clone(), viewer.clone(), statuses.clone());
+            let on = serve(
+                testing::world(false, move |seen| match seen.path() {
+                    "/backend-api/tbo/primary" => Some(p.lock().unwrap().clone()),
+                    "/backend-api/tbo/aeon-A/environment/status" => {
+                        let n = count.fetch_add(1, Ordering::SeqCst);
+                        let state = if n == 0 {
+                            "offline"
+                        } else if n == 1 {
+                            "starting"
+                        } else {
+                            "connected"
+                        };
+                        Some(Answer::json(200, json!({"status": state})))
+                    }
+                    "/backend-api/tbo/aeon-A/environment/wake" => {
+                        Some(Answer::json(200, json!({})))
+                    }
+                    "/realtime/cua" => Some(v.lock().unwrap().clone()),
+                    _ => None,
+                }),
+                true,
+            );
+            for (body, text) in [
+                (json!({}), features::BROWSER_OFFER),
+                (json!({"offer": 5}), features::BROWSER_OFFER),
+                (json!({"offer": "v=1"}), features::BROWSER_OFFER),
+                (
+                    json!({"offer": VIEW_OFFER.replace("a=inactive", "a=sendrecv")}),
+                    features::BROWSER_FAILED,
+                ),
+            ] {
+                assert_eq!(
+                    on.post("/api/dot/computer", body).await.error(),
+                    (409, text.into())
+                );
+            }
+            let got = on
+                .post("/api/dot/computer", json!({"offer": VIEW_OFFER}))
+                .await;
+            assert_eq!(
+                (got.status, got.json()),
+                (200, json!({"answer": "v=0\r\nanswer\r\n"}))
+            );
+            let asked = on
+                .world
+                .fake
+                .seen()
+                .into_iter()
+                .find(|s| s.path() == "/realtime/cua")
+                .unwrap();
+            assert_eq!(
+                asked.target,
+                "/realtime/cua?aeon_id=aeon-A&source=aeon&thread_id=thread-1"
+            );
+            assert_eq!(asked.header("content-type"), Some("application/sdp"));
+            assert_eq!(asked.body, VIEW_OFFER);
+            assert!(statuses.load(Ordering::SeqCst) >= 3);
+            *viewer.lock().unwrap() = Answer::json(403, json!({"detail": "no"}));
+            assert_eq!(
+                on.post("/api/dot/computer", json!({"offer": VIEW_OFFER}))
+                    .await
+                    .error(),
+                (
+                    409,
+                    "ChatGPT rejected the Dot viewer request (HTTP 403).".into()
+                )
+            );
+            *viewer.lock().unwrap() = Answer::bytes(200, "text/plain", b"v=0\r\n");
+            assert_eq!(
+                on.post("/api/dot/computer", json!({"offer": VIEW_OFFER}))
+                    .await
+                    .error(),
+                (409, features::BROWSER_FAILED.into())
+            );
+            // ChatGPT's primary Dot is another one now.
+            *primary.lock().unwrap() = primary_a("thread-1", "aeon-Z");
+            assert_eq!(
+                on.post("/api/dot/computer", json!({"offer": VIEW_OFFER}))
+                    .await
+                    .error(),
+                (409, features::BROWSER_FAILED.into())
+            );
+            let none = format!("dot-{}", "0".repeat(24));
+            assert_eq!(
+                on.post(
+                    &format!("/api/{none}/computer"),
+                    json!({"offer": VIEW_OFFER})
+                )
+                .await
+                .error(),
+                (409, features::CONNECT_BROWSER.into())
+            );
+        });
+    }
+
+    #[test]
+    fn voice_calls_start_attach_and_stop_with_checked_ids() {
+        let rt = runtime();
+        rt.block_on(async {
+            let started = Arc::new(Mutex::new(
+                Answer::bytes(201, "application/sdp", b"v=0\r\ncall\r\n")
+                    .header("location", "/v1/realtime/calls/rtc_abcdef123")
+                    .header("openai-voice-attachment-owner", "server"),
+            ));
+            let s = started.clone();
+            let on = serve(
+                testing::world(false, move |seen| match seen.path() {
+                    "/backend-api/tbo/primary" => Some(primary_a("thread-1", "aeon-A")),
+                    "/backend-api/tbo/aeon-A/voice/calls" => Some(s.lock().unwrap().clone()),
+                    "/backend-api/tbo/aeon-A/voice/calls/rtc_abcdef123/attach" => Some(Answer::json(200, json!({}))),
+                    "/backend-api/tbo/aeon-A/voice/calls/rtc_abcdef123/stop" => Some(Answer::json(200, json!({}))),
+                    "/backend-api/tbo/aeon-A/voice/calls/rtc_gonegone1/stop" => {
+                        Some(Answer::json(409, json!({"detail": "Call  ended <already>"})))
+                    }
+                    _ => None,
+                }),
+                true,
+            );
+            for (step, body, text) in [
+                ("start", json!({}), features::CALL_OFFER),
+                ("start", json!({"offer": "v=1"}), features::CALL_OFFER),
+                ("attach", json!({}), features::BAD_CALL),
+                ("attach", json!({"callId": "rtc_short"}), features::BAD_CALL),
+                ("stop", json!({"callId": "rtc_abcdef123", "durationMs": -1}), features::BAD_CALL),
+                ("stop", json!({"callId": "rtc_abcdef123", "durationMs": "5"}), features::BAD_CALL),
+            ] {
+                let got = on.post(&format!("/api/dot/voice/{step}"), body).await;
+                assert_eq!(got.error(), (409, text.into()), "{step}");
+            }
+            let one_way = on
+                .post("/api/dot/voice/start", json!({"offer": CALL_OFFER_SDP.replace("sendrecv", "recvonly")}))
+                .await;
+            assert_eq!(
+                one_way.error(),
+                (409, "ChatGPT could not connect the call (a two-way audio offer is required).".into())
+            );
+            let got = on.post("/api/dot/voice/start", json!({"offer": CALL_OFFER_SDP})).await;
+            assert_eq!(
+                (got.status, got.json()),
+                (200, json!({"answer": "v=0\r\ncall\r\n", "callId": "rtc_abcdef123", "attachmentOwner": "server"}))
+            );
+            let sent = on.world.fake.seen().into_iter().find(|s| s.path().ends_with("/voice/calls")).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&sent.body).unwrap(), json!({"sdp": CALL_OFFER_SDP}));
+            let attached = on.post("/api/dot/voice/attach", json!({"callId": "rtc_abcdef123"})).await;
+            assert_eq!((attached.status, attached.json()), (200, json!({"ok": true})));
+            let stopped = on
+                .post("/api/dot/voice/stop", json!({"callId": "rtc_abcdef123", "durationMs": 1500}))
+                .await;
+            assert_eq!(stopped.json(), json!({"ok": true}));
+            let stop = on.world.fake.seen().into_iter().find(|s| s.path().ends_with("/stop")).unwrap();
+            assert_eq!(stop.body, r#"{"client_duration_ms":1500}"#);
+            let gone = on.post("/api/dot/voice/stop", json!({"callId": "rtc_gonegone1"})).await;
+            assert_eq!(
+                gone.error(),
+                (409, "ChatGPT could not connect the call (HTTP 409: Call ended already).".into())
+            );
+            *started.lock().unwrap() = Answer::bytes(201, "application/sdp", b"v=0\r\n")
+                .header("location", "https://evil.example/v1/realtime/calls/rtc_abcdef123");
+            let bad = on.post("/api/dot/voice/start", json!({"offer": CALL_OFFER_SDP})).await;
+            assert_eq!(
+                bad.error(),
+                (409, "ChatGPT could not connect the call (unexpected Dot voice call origin).".into())
+            );
+        });
+    }
+
+    fn snapshot() -> Vec<u8> {
+        crate::dot::picture::encode_png(512, &vec![200; 512 * 512 * 4])
+    }
+
+    fn look(shape: &str) -> Value {
+        json!({"schemaVersion": 1, "shape": shape, "hereCharacter": {"id": "alfred"}})
+    }
+
+    #[test]
+    fn the_profile_reads_and_changes_dots_name_and_preset_character() {
+        let rt = runtime();
+        rt.block_on(async {
+            let current = Arc::new(Mutex::new(json!({"display_name": "Dotty", "avatar": "cowboy", "avatar_type": "default"})));
+            let changes = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let (c, log) = (current.clone(), changes.clone());
+            let world = testing::world(false, move |seen| match (seen.method.as_str(), seen.path()) {
+                ("GET", "/backend-api/tbo/aeon-A") => Some(Answer::json(200, c.lock().unwrap().clone())),
+                ("PATCH", "/backend-api/tbo/aeon-A") => {
+                    let change: Value = serde_json::from_str(&seen.body).unwrap();
+                    log.lock().unwrap().push(change.clone());
+                    let mut now = c.lock().unwrap();
+                    for (key, value) in change.as_object().unwrap() {
+                        now[key] = value.clone();
+                    }
+                    Some(Answer::json(200, now.clone()))
+                }
+                ("POST", "/backend-api/cloud-aeons/avatar-snapshots") => {
+                    Some(Answer::json(200, json!({"snapshot": {"id": "snap-1"}})))
+                }
+                _ => None,
+            });
+            let catalog = crate::dot::characters::testing::catalog_bytes(
+                json!([{"id": "alfred", "title": "Alfred", "appearance": look("blob")}]),
+                json!(["alfred"]),
+            );
+            let portrait = snapshot();
+            crate::dot::characters::testing::asar(
+                &world.dir.join("webview.asar"),
+                &[
+                    ("webview/assets/orbit-character-abc123/runtime/orbit-characters.data", &catalog),
+                    ("webview/assets/alfred.0123456789.png", &portrait),
+                ],
+            );
+            let on = serve(world, true);
+            let read = on.get("/api/dot/profile").await;
+            assert_eq!(
+                (read.status, read.json()),
+                (200, json!({"name": "Dotty", "avatar": "cowboy", "avatars": ["sunglasses", "bow-tie",
+                    "balancing-ball", "cowboy", "beanie", "mustache", "pirate", "feather", "monocle",
+                    "party-hat", "bowler", "headphones"], "rendered": false, "character": null,
+                    "characters": [{"id": "alfred", "title": "Alfred"}], "kept": false,
+                    "appearance": null, "keptAppearance": null, "locked": false}))
+            );
+            for (body, text) in [
+                (json!({}), features::NAME_OR_CHARACTER.to_string()),
+                (json!({"name": 5}), features::NAME_OR_CHARACTER.into()),
+                (json!({"name": null, "character": null}), features::NAME_OR_CHARACTER.into()),
+                (json!({"name": "x".repeat(41)}), "Use a name of 1 to 40 characters.".into()),
+                (json!({"character": "nobody"}), features::NO_PRESET.into()),
+                (json!({"character": "kept"}), features::KEPT_GONE.into()),
+            ] {
+                assert_eq!(on.post("/api/dot/profile", body).await.error(), (409, text));
+            }
+            let renamed = on.post("/api/dot/profile", json!({"name": "  New   name "})).await;
+            assert_eq!(renamed.json()["name"], "New name");
+            let dressed = on.post("/api/dot/profile", json!({"character": "alfred"})).await.json();
+            assert_eq!(dressed["character"], "alfred");
+            assert_eq!(dressed["rendered"], true);
+            assert_eq!(dressed["appearance"], look("blob"));
+            assert_eq!(dressed["locked"], false);
+            let sent = changes.lock().unwrap().clone();
+            assert_eq!(sent[0], json!({"display_name": "New name"}));
+            assert_eq!(sent[1]["avatar_type"], "rendered-interactive");
+            assert_eq!(
+                sent[1]["avatar_manifest"],
+                json!({"schema_version": 1, "resource_bundle_id": "b0c8e5cd46036005caeb910fb296863b7f9d79761438d95e0828e06522dcc614",
+                       "appearance": look("blob"), "snapshot": {"id": "snap-1"}})
+            );
+            let upload = on.world.fake.seen().into_iter()
+                .find(|s| s.path() == "/backend-api/cloud-aeons/avatar-snapshots").unwrap();
+            assert!(upload
+                .header("content-type")
+                .is_some_and(|kind| kind.starts_with("multipart/form-data; boundary=")));
+            // The same character again changes nothing.
+            on.post("/api/dot/profile", json!({"character": "alfred"})).await;
+            assert_eq!(changes.lock().unwrap().len(), 2);
+            // The status now carries the character ChatGPT draws.
+            let status = on.get("/api/status").await.json();
+            assert_eq!(status["statuses"]["dot"]["dotProfile"]["appearance"], look("blob"));
+            // The person's own design is never replaced without a copy to put back.
+            *current.lock().unwrap() = json!({"display_name": "Dotty", "avatar_type": "rendered-interactive",
+                "avatar_manifest": {"appearance": look("own")}});
+            let mine = on.post("/api/dot/profile", json!({"character": "alfred"})).await;
+            assert_eq!(mine.error(), (409, features::CANNOT_KEEP.into()));
+            assert_eq!(changes.lock().unwrap().len(), 2);
+            // A rename still works on a design Clovy cannot keep, which shows as locked.
+            let renamed = on.post("/api/dot/profile", json!({"name": "Mine"})).await.json();
+            assert_eq!(renamed["name"], "Mine");
+            assert_eq!(
+                (renamed["locked"].clone(), renamed["character"].clone(), renamed["kept"].clone()),
+                (json!(true), Value::Null, json!(false))
+            );
+            let none = format!("dot-{}", "0".repeat(24));
+            assert_eq!(
+                on.get(&format!("/api/{none}/profile")).await.error(),
+                (409, features::CONNECT_EDIT.into())
+            );
+        });
+    }
+
+    #[test]
+    fn pictures_need_the_current_key_and_a_kept_character() {
+        let rt = runtime();
+        rt.block_on(async {
+            let on = serve(testing::world(false, |_| None), true);
+            let avatar = on.get(&format!("/api/dot/avatar/{}", "ab".repeat(32))).await;
+            assert_eq!(avatar.error(), (404, NO_AVATAR.into()));
+            let kept = on.get("/api/dot/kept-character").await;
+            assert_eq!(kept.error(), (404, NO_KEPT.into()));
+            // A kept character, in Agent Hub's file and under its key.
+            let key = crate::dot::service::sha256_hex(&format!("{}\0!matrix-A:mossline.localhost", on.world.logins[0]));
+            let png = snapshot();
+            let encoded = {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.encode(&png)
+            };
+            let kept_file = json!({ key: {"appearance": look("own"), "bundle": "", "type": "image/png",
+                "picture": encoded}});
+            std::fs::write(on.world.dir.join("clovy-kept-characters.json"), kept_file.to_string()).unwrap();
+            let kept = on.get("/api/dot/kept-character").await;
+            assert_eq!(kept.status, 200);
+            assert_eq!(kept.headers["content-type"], "image/png");
+            assert_eq!(kept.headers["cache-control"], "no-store");
+            assert_eq!(kept.body, png);
+        });
+    }
+
+    #[test]
+    fn transcription_asks_chatgpt_first_then_agent_hub() {
+        let rt = runtime();
+        rt.block_on(async {
+            let answers = Arc::new(Mutex::new(Answer::json(
+                200,
+                json!({"text": "  hello there "}),
+            )));
+            let a = answers.clone();
+            let on = serve(
+                testing::world(false, move |seen| {
+                    (seen.path() == "/backend-api/transcribe").then(|| a.lock().unwrap().clone())
+                }),
+                true,
+            );
+            use base64::Engine;
+            let wav = base64::engine::general_purpose::STANDARD.encode(b"RIFF....WAVE");
+            for (body, status, text) in [
+                (json!({"agent": "dot"}), 400, NO_AUDIO),
+                (json!({"wavBase64": "@@@"}), 400, BAD_AUDIO),
+                (json!({"wavBase64": ""}), 400, NO_AUDIO),
+            ] {
+                assert_eq!(
+                    on.post("/api/transcribe", body).await.error(),
+                    (status, text.into())
+                );
+            }
+            let got = on
+                .post(
+                    "/api/transcribe",
+                    json!({"agent": "dot", "wavBase64": wav, "language": "fr"}),
+                )
+                .await;
+            assert_eq!(
+                (got.status, got.json()),
+                (200, json!({"text": "hello there", "provider": "chatgpt"}))
+            );
+            let sent = on
+                .world
+                .fake
+                .seen()
+                .into_iter()
+                .find(|s| s.path() == "/backend-api/transcribe")
+                .unwrap();
+            assert!(sent.body.contains("filename=\"speech.wav\""));
+            assert!(sent.body.contains("name=\"language\"\r\n\r\nfr"));
+            // Another agent is transcribed with the first Dot account too.
+            let other = on
+                .post(
+                    "/api/transcribe",
+                    json!({"agent": "instinct", "wavBase64": wav}),
+                )
+                .await;
+            assert_eq!(other.json()["provider"], "chatgpt");
+            // ChatGPT failing: Agent Hub (Grok) is asked, and its 503 carries ChatGPT's reason.
+            *answers.lock().unwrap() = Answer::json(500, json!({}));
+            let failed = on
+                .post("/api/transcribe", json!({"agent": "dot", "wavBase64": wav}))
+                .await;
+            assert_eq!(failed.status, 503);
+            assert_ne!(failed.error().1, NO_TRANSCRIBER);
+            let grok = on
+                .post(
+                    "/api/transcribe",
+                    json!({"agent": "dot", "wavBase64": wav, "pcmBase64": "AAAA"}),
+                )
+                .await;
+            assert_eq!(
+                grok.json(),
+                json!({"text": "from grok", "provider": "grok"})
+            );
+            // A Grok agent asks Agent Hub first.
+            *answers.lock().unwrap() = Answer::json(200, json!({"text": "dot words"}));
+            let grok_first = on
+                .post(
+                    "/api/transcribe",
+                    json!({"agent": "grok", "wavBase64": wav, "pcmBase64": "AAAA"}),
+                )
+                .await;
+            assert_eq!(grok_first.json()["provider"], "grok");
+            let fallback = on
+                .post(
+                    "/api/transcribe",
+                    json!({"agent": "grok", "wavBase64": wav}),
+                )
+                .await;
+            assert_eq!(
+                fallback.json(),
+                json!({"text": "dot words", "provider": "chatgpt"})
+            );
+            let hub_calls = on
+                .hub
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.starts_with("POST /api/transcribe"))
+                .count();
+            assert_eq!(hub_calls, 4);
+            assert!(grok_route("grok-0123abcd-0123-4567-89ab-0123456789ab"));
+            assert!(!grok_route("grok-0123ABCD-0123-4567-89ab-0123456789ab"));
+        });
+    }
+
+    #[test]
+    fn transcription_without_a_dot_account_says_so() {
+        let rt = runtime();
+        rt.block_on(async {
+            let on = serve(testing::world(false, |_| None), true);
+            on.post("/api/dot/accounts/dot/remove", json!({})).await;
+            use base64::Engine;
+            let wav = base64::engine::general_purpose::STANDARD.encode(b"RIFF");
+            let got = on
+                .post("/api/transcribe", json!({"agent": "dot", "wavBase64": wav}))
+                .await;
+            assert_eq!(got.error(), (503, features::NEEDS_ACCOUNT.into()));
+        });
+    }
+
+    #[test]
+    fn a_bug_report_names_the_cores_ready_dots_to_agent_hub() {
+        let rt = runtime();
+        rt.block_on(async {
+            let on = serve(testing::world(true, |_| None), true);
+            on.get("/api/status").await;
+            let report = on
+                .send(
+                    on.http
+                        .get(on.url("/api/report-bug/details"))
+                        .header("x-clovy-dot-ready", "9")
+                        .header("cookie", format!("inbox_session={TOKEN}")),
+                )
+                .await;
+            assert_eq!(report.status, 404);
+            let seen = on.hub_headers.lock().unwrap().clone();
+            let sent: Vec<&String> = seen
+                .iter()
+                .filter(|h| h.starts_with("x-clovy-dot-ready:"))
+                .collect();
+            assert_eq!(sent, vec!["x-clovy-dot-ready: 2"]);
+            // Other routes never carry it.
+            on.hub_headers.lock().unwrap().clear();
+            on.send(
+                on.http
+                    .get(on.url("/api/other"))
+                    .header("x-clovy-dot-ready", "9"),
+            )
+            .await;
+            assert!(!on
+                .hub_headers
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|h| h.starts_with("x-clovy-dot-ready")));
         });
     }
 }
