@@ -1,11 +1,11 @@
-//! Dot's chats, served by the core itself when `CLOVY_DOT_CORE=1`: one entry per signed-in
+//! Dot's chats, served by the core itself: one entry per signed-in
 //! ChatGPT account, its Dot room from the account's saved room state, its live messages
 //! from ChatGPT's messages endpoint, its older pages and on-disk archive, its open questions,
 //! its files, and the long-poll the window waits on for changes.
 //!
-//! Ports the account, archive, card and file rules of `DotMatrix`/`DotConversation` in
-//! `agent-hub/dot_matrix.py` and `open_private_file` in `agent-hub/local_files.py`; those
-//! are the reference. What Python read from Matrix comes from ChatGPT here, with the same
+//! Ports the account, archive, card and file rules of the Python Dot service and `DotConversation` in
+//! the removed `agent-hub/dot_matrix.py` and `open_private_file` in `agent-hub/local_files.py`; those
+//! were the reference. What Python read from Matrix comes from ChatGPT here, with the same
 //! history mapper for live and older messages, so ids are `dot-history:<chatgpt id>` in both.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};

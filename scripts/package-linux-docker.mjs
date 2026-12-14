@@ -127,7 +127,6 @@ async function main() {
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \\
     ca-certificates curl git xz-utils build-essential pkg-config file patchelf \\
-    golang-go libsqlite3-dev \\
     libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \\
     librsvg2-dev libssl-dev libxdo-dev libsoup-3.0-dev \\
     && rm -rf /var/lib/apt/lists/*
@@ -138,12 +137,12 @@ ENV PATH="/root/.local/bin:/root/.cargo/bin:\${PATH}"
 RUN npm install -g @tauri-apps/cli@^2.10
 RUN rustc -vV && cargo --version && tauri --version && node --version
 
-# Build standalone portable Linux runtime (Python 3.13 + Matrix Synapse + fallback node)
+# Build standalone portable Linux runtime (Python 3.13 for Agent Hub + fallback node)
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 RUN uv python install 3.13 \\
     && PY_BIN="$(uv python find 3.13)" \\
     && PY_HOME="$(dirname "$(dirname "$(readlink -f "$PY_BIN")")")" \\
-    && mkdir -p /opt/clovy-runtime/python /opt/clovy-runtime/synapse/bin /opt/clovy-runtime/synapse/lib/python3.13 /opt/clovy-runtime/bin \\
+    && mkdir -p /opt/clovy-runtime/python /opt/clovy-runtime/bin \\
     && cp -a "$PY_HOME/bin" "$PY_HOME/lib" /opt/clovy-runtime/python/ \\
     && rm -rf /opt/clovy-runtime/python/lib/python3.13/test \\
               /opt/clovy-runtime/python/lib/python3.13/idlelib \\
@@ -151,23 +150,9 @@ RUN uv python install 3.13 \\
               /opt/clovy-runtime/python/lib/python3.13/ensurepip \\
               /opt/clovy-runtime/python/lib/python3.13/turtledemo \\
     && find /opt/clovy-runtime/python -name __pycache__ -type d -exec rm -rf {} + \\
-    && uv venv --python 3.13 /tmp/synapse-venv \\
-    && uv pip install --python /tmp/synapse-venv/bin/python matrix-synapse \\
-    && cp -a /tmp/synapse-venv/lib/python3.13/site-packages /opt/clovy-runtime/synapse/lib/python3.13/site-packages \\
-    && find /opt/clovy-runtime/synapse -name __pycache__ -type d -exec rm -rf {} + \\
-    && rm -rf /tmp/synapse-venv \\
-    && printf '#!/bin/sh\\nDIR="$(cd "$(dirname "$0")" && pwd)"\\nPY_HOME="$(cd "$DIR/../../python" && pwd)"\\nSITE="$(cd "$DIR/../lib/python3.13/site-packages" && pwd)"\\nexport PYTHONHOME="$PY_HOME"\\nexport PYTHONPATH="$SITE\${PYTHONPATH:+:$PYTHONPATH}"\\nexec "$PY_HOME/bin/python3.13" "$@"\\n' > /opt/clovy-runtime/synapse/bin/python \\
-    && chmod 0755 /opt/clovy-runtime/synapse/bin/python \\
     && cp -f /usr/local/bin/node /opt/clovy-runtime/bin/node \\
     && chmod 0755 /opt/clovy-runtime/bin/node \\
-    && env -i PATH=/usr/bin:/bin /opt/clovy-runtime/python/bin/python3 --version \\
-    && env -i PATH=/usr/bin:/bin /opt/clovy-runtime/synapse/bin/python -c "import synapse.app.homeserver, sqlite3, ssl; print('LINUX_SYNAPSE_OK')"
-
-RUN GOTOOLCHAIN=auto git clone --depth 1 https://github.com/beeper/chatgpt-dots.git /tmp/chatgpt-dots \\
-    && cd /tmp/chatgpt-dots \\
-    && GOTOOLCHAIN=auto CGO_ENABLED=1 go build -o /opt/clovy-runtime/chatgpt-dots ./cmd/chatgpt-dots \\
-    && chmod 0755 /opt/clovy-runtime/chatgpt-dots \\
-    && rm -rf /tmp/chatgpt-dots
+    && env -i PATH=/usr/bin:/bin /opt/clovy-runtime/python/bin/python3 -c "import sqlite3, ssl; print('LINUX_PYTHON_OK')"
 
 WORKDIR /work
 `;

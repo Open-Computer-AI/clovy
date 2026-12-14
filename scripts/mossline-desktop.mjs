@@ -127,26 +127,17 @@ async function run() {
         // Clovy's core takes 4391 in front of Agent Hub on its own port.
         MOSS_HUB_PORT: "4391",
         MOSS_CORE_HUB_PORT: String(hubPort),
-        // With CLOVY_DOT_CORE=1 the core answers Dot and takes writes from Vite too.
+        // The core answers Dot and takes writes from Vite too.
         MOSS_FRONTEND_ORIGIN: site,
       };
-  // The core serves Dot itself only in the desktop app, never in the browser preview.
-  const dotCore = !browser && process.env.CLOVY_DOT_CORE === "1";
+  // Dot lives in Clovy's core, so the browser preview (Agent Hub alone) has no Dot.
   if (!browser) await checkPort(hubPort);
   const hubArgs = browser
     ? ["--port", "4391"]
     : ["--port", String(hubPort), "--public-port", "4391"];
   const serve = managed(
     python,
-    [
-      "-B",
-      service,
-      ...hubArgs,
-      "--frontend-origin",
-      site,
-      "--mac-messages",
-      ...(dotCore ? ["--no-dot"] : []),
-    ],
+    ["-B", service, ...hubArgs, "--frontend-origin", site, "--mac-messages"],
     env,
   );
   const preview = managed(process.execPath, [

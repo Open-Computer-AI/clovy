@@ -2,9 +2,9 @@
 //! device code. Each ends with an account in the core's vault and its Dot room found and
 //! checked with ChatGPT.
 //!
-//! Ports `DotSignIn` from `agent-hub/dot_signin.py` and the window half of `DotMatrix`
-//! (`begin_login`, `window_open`, `end_window`, `finish_login`) from
-//! `agent-hub/dot_matrix.py`. The bridge's own sign-in steps are replaced by
+//! Ports `DotSignIn` from the removed `agent-hub/dot_signin.py` and the window half of the Python Dot
+//! service (`begin_login`, `window_open`, `end_window`, `finish_login`) from
+//! the removed `agent-hub/dot_matrix.py`. The bridge's own sign-in steps are replaced by
 //! [`ChatGpt::discover`]; nothing else changed.
 
 use super::*;

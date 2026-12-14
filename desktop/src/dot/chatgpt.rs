@@ -1,7 +1,7 @@
 //! The ChatGPT backend-api calls the Dot core makes with an account's own sign-in.
 //!
 //! Ports the call semantics of `DotChatGPT.do`/`attempt`/`request` and the room checks of
-//! `session`/`verify`/`members` in `agent-hub/dot_chatgpt.py`. One difference: on a 401
+//! `session`/`verify`/`members` in the removed `agent-hub/dot_chatgpt.py`. One difference: on a 401
 //! Python re-read the bridge's sign-in; here the core renews it itself, through
 //! [`Accounts::renew_rejected`], once.
 //!

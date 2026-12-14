@@ -1,15 +1,15 @@
 //! The ChatGPT sign-ins the Dot core owns: one record per account, kept in Keychain, and
 //! renewed by the core alone.
 //!
-//! Ports `login_id` and `identity` from `agent-hub/dot_chatgpt.py`, and `Vault`, `read_local`,
-//! `Links` and `CodexOAuth.refresh` from `agent-hub/dot_signin.py`; those are the reference
+//! Ports `login_id` and `identity` from the removed `agent-hub/dot_chatgpt.py`, and `Vault`, `read_local`,
+//! `Links` and `CodexOAuth.refresh` from the removed `agent-hub/dot_signin.py`; those were the reference
 //! for the rules here. The website-session renewal (`/api/auth/session` with the session
 //! cookie) is new: Python never renewed a window sign-in, the bridge did.
 //!
-//! These run only when Clovy starts with `CLOVY_DOT_CORE=1`: Agent Hub then starts with
-//! `--no-dot`, and the core imports Agent Hub's sign-ins once and owns them from then on.
-//! OpenAI rotates a refresh token on use, so once the core has renewed one, Agent Hub's copy
-//! no longer works; switching back means signing in again there.
+//! The core imports the sign-ins of the old Dots bridge (Clovy 0.2.4 and earlier) once, from
+//! its files and Keychain items, and owns them from then on. The bridge never needs to run.
+//! OpenAI rotates a refresh token on use, so once the core has renewed one, the old copy no
+//! longer works.
 //!
 //! No token ever appears in an error, a log line or a `Debug` string.
 

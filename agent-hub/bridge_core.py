@@ -1,6 +1,6 @@
 """Unified bridge runtime for Clovy's Agent Hub.
 
-Consolidates shared bridge infrastructure across Dot, Grok, Fo, Slack, and
+Consolidates shared bridge infrastructure across Grok, Fo, Slack, and
 iMessage/Beeper into one stdlib-only core:
 - HttpPool: thread-safe HTTP/HTTPS keep-alive connection pool with redirect
   blocking, response size caps, and reuse telemetry.
@@ -11,7 +11,8 @@ iMessage/Beeper into one stdlib-only core:
 - NodeBridgeWorker: persistent multiplexed JSON-RPC supervisor for the single
   warm Node.js bridge worker (bridge_worker.mjs), eliminating per-request V8
   cold starts for Grok and Slack.
-- Shared atomic private file I/O, bounded reads, NoRedirect, and process reaping.
+- Clovy's data folders, shared atomic private file I/O, bounded reads, NoRedirect, and
+  process reaping.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from pathlib import Path
 import select
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -70,6 +72,44 @@ def write_private(path: Path, text: str, mode: int = 0o600):
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
+        raise
+
+
+def _support_dir():
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library/Application Support/Mossline'
+    xdg = os.environ.get('XDG_DATA_HOME', '').strip()
+    return (Path(xdg) if xdg else Path.home() / '.local/share') / 'mossline'
+
+
+def _runtime_dir():
+    override = os.environ.get('MOSS_RUNTIME_DIR', '').strip()
+    if override:
+        return Path(override)
+    return SUPPORT / 'runtime'
+
+
+# Clovy's data folder, and the folder of runtimes it ships (grokbot).
+SUPPORT = _support_dir()
+RUNTIME = _runtime_dir()
+
+
+def write_private_json(path, data, *, compact=False):
+    """Atomically write `data` as a JSON file only this user can read."""
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent)
+    temporary = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            if compact:
+                json.dump(data, out, separators=(',', ':'), ensure_ascii=False)
+            else:
+                json.dump(data, out, indent=2)
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
         raise
 
 

@@ -20,7 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, build_opener
 
-from dot_matrix import SUPPORT, NoRedirect, write_private
+from bridge_core import SUPPORT, NoRedirect, write_private_json as write_private
 
 
 LOGIN = 'https://login.wajo.ai'

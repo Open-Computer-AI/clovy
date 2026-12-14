@@ -26,7 +26,7 @@
 - **Live animated avatars** — Interactive 3D ChatGPT Dot characters (with preset character picker, idle animations, working reactions, and cursor gaze) and live Grok Bot SVG avatars.
 - **Rich attachments & file opening** — Send and receive files (`.xlsx`, `.csv`, `.pdf`, images, code, etc.) across Dot, Grok, and iMessage with one-click local download & open.
 - **Guided first-run onboarding** — Connects your accounts cleanly on a fresh machine without terminal setup.
-- **100% standalone desktop installers** — Bundles the native Tauri shell, React frontend, Python Agent Hub backend, portable Python 3.13, Matrix Synapse, `chatgpt-dots`, `grokbot`, and fallback Node.js 22.
+- **100% standalone desktop installers** — Bundles the native Tauri shell, React frontend, Python Agent Hub backend, portable Python 3.13, `grokbot`, and fallback Node.js 22. ChatGPT Dots are served by the Rust core itself, with no extra runtime.
 
 ---
 
@@ -111,7 +111,7 @@ node scripts/package-linux-docker.mjs amd64
 node scripts/package-linux-docker.mjs arm64
 ```
 
-Outputs to `.mossline/release/linux-amd64/` and `.mossline/release/linux-arm64/`. Each build compiles and bundles native Linux Python 3.13, Matrix Synapse, `chatgpt-dots`, `grokbot`, and fallback Node.js 22.
+Outputs to `.mossline/release/linux-amd64/` and `.mossline/release/linux-arm64/`. Each build compiles and bundles native Linux Python 3.13, `grokbot`, and fallback Node.js 22.
 
 Automated cross-platform builds are also configured in [`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml).
 
@@ -123,8 +123,8 @@ Automated cross-platform builds are also configured in [`.github/workflows/relea
 .
 ├── src/mossline/          # React inbox UI, onboarding, 3D Dot & Grok avatars, agent editor
 ├── src/components/        # Shared Clovy UI primitives, chat turns, markdown renderer
-├── desktop/               # Standalone Tauri 2 Rust shell, capabilities ACL, window & lifecycle manager
-├── agent-hub/             # Local Python + Node service (Dot Matrix bridge, Grok, Fo, Slack, iMessage)
+├── desktop/               # Standalone Tauri 2 Rust shell and local core (ChatGPT Dots in desktop/src/dot/)
+├── agent-hub/             # Local Python + Node service (Grok, Fo, Slack, iMessage)
 ├── scripts/               # Dev launcher (mossline-desktop.mjs) and macOS/Linux packagers
 ├── public/                # App icons, wordmark, static assets
 └── .github/workflows/     # Release workflow for macOS and Linux installers

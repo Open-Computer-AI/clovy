@@ -65,15 +65,8 @@ fn free_port() -> Result<u16, String> {
         .map_err(|e| format!("Could not find a local port for Agent Hub: {e}"))
 }
 
-/// `CLOVY_DOT_CORE=1`: the core serves Dot's chats itself and Agent Hub starts
-/// with `--no-dot`. Read once, when Clovy starts.
-static DOT_CORE: OnceLock<bool> = OnceLock::new();
-
-fn dot_core_on() -> bool {
-    *DOT_CORE.get_or_init(|| std::env::var("CLOVY_DOT_CORE").is_ok_and(|value| value == "1"))
-}
-
-/// Agent Hub's data folder for Dot, which the core takes over.
+/// Clovy's Dot data folder: the old Dots bridge's files, which the core imports
+/// once, and the core's own.
 fn dot_dir() -> Option<std::path::PathBuf> {
     let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
     #[cfg(target_os = "macos")]
@@ -87,21 +80,18 @@ fn dot_dir() -> Option<std::path::PathBuf> {
     Some(support.join("dot"))
 }
 
-/// The core's Dot service, when the switch is on: it imports Agent Hub's Dot
-/// sign-ins once, then owns them. `native_key` is the process secret the
-/// shell's sign-in steps carry.
-fn dot_core(native_key: Option<String>) -> Option<std::sync::Arc<dot::routes::DotCore>> {
+/// The core's Dot service: it imports the old bridge's Dot sign-ins once, then
+/// owns them. `native_key` is the process secret the shell's sign-in steps carry.
+fn dot_core(native_key: Option<String>) -> Result<std::sync::Arc<dot::routes::DotCore>, String> {
     use dot::accounts::{self, Accounts, Endpoints, Vault};
-    if !dot_core_on() {
-        return None;
-    }
-    let dir = dot_dir()?;
+    const NO_HOME: &str = "Could not find your home folder for Clovy's data.";
+    let dir = dot_dir().ok_or(NO_HOME)?;
     let mut folders = std::fs::DirBuilder::new();
     folders.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut folders, 0o700);
     let _ = folders.create(&dir);
-    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").ok_or(NO_HOME)?);
     let accounts = std::sync::Arc::new(Accounts::new(
         Vault::new(accounts::system_secrets(&dir)),
         accounts::http_client(),
@@ -125,7 +115,7 @@ fn dot_core(native_key: Option<String>) -> Option<std::sync::Arc<dot::routes::Do
         .into_iter()
         .collect();
     tauri::async_runtime::spawn(service.clone().boot());
-    Some(dot::routes::DotCore::new(service, origins, native_key))
+    Ok(dot::routes::DotCore::new(service, origins, native_key))
 }
 
 /// In development the dev script runs Agent Hub on its own port and names
@@ -144,7 +134,7 @@ fn start_dev_core() -> Result<(), String> {
         .map_err(|e| format!("Could not open Clovy's port {window}: {e}"))?;
     // The dev script gives Agent Hub and the shell the same process secret.
     let native_key = active_hub().map(|(_, key)| key);
-    core::start_with(listener, hub, dot_core(native_key))
+    core::start_with(listener, hub, dot_core(native_key)?)
         .map_err(|e| format!("Could not start Clovy's core: {e}"))
 }
 
@@ -312,16 +302,13 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
     }
     #[cfg(target_os = "macos")]
     cmd.arg("--mac-messages");
-    if dot_core_on() {
-        cmd.arg("--no-dot");
-    }
     let child = cmd
         .spawn()
         .map_err(|e| format!("Could not start Clovy local service ({python}): {e}"))?;
     if let Ok(mut slot) = HUB_CHILD.lock() {
         *slot = Some(child);
     }
-    core::start_with(window, hub_port, dot_core(Some(key.clone())))
+    core::start_with(window, hub_port, dot_core(Some(key.clone()))?)
         .map_err(|e| format!("Could not start Clovy's core: {e}"))?;
     let _ = HUB_CONFIG.set(HubConfig { port, key });
     wait_for_hub(port)?;
@@ -360,7 +347,7 @@ async fn dot_request(endpoint: &'static str, body: String) -> Result<(), String>
         endpoint,
         body,
         "Dot",
-        "The local Dots bridge could not finish this sign-in step.",
+        "Clovy could not finish this Dot sign-in step.",
     )
     .await
     .map(|_| ())
@@ -1147,7 +1134,6 @@ fn open_outside(url: Url) -> NewWindowResponse<tauri::Wry> {
 }
 
 fn main() {
-    dot_core_on();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .on_menu_event(|app, event| {

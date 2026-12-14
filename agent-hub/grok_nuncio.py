@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from uuid import uuid4
 
 from bridge_core import NodeBridgeError
-from dot_matrix import RUNTIME, SUPPORT, write_private
+from bridge_core import RUNTIME, SUPPORT, write_private_json as write_private
 from local_files import open_private_file
 
 

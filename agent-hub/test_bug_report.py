@@ -207,8 +207,8 @@ class RouteTests(unittest.TestCase):
         self.assertIn('errors', info)
 
 
-    def test_with_no_dot_the_report_counts_the_dots_clovy_core_names(self):
-        inbox = Inbox('http://127.0.0.1:4391', None, None, no_dot=True)
+    def test_the_report_counts_the_dots_clovy_core_names(self):
+        inbox = Inbox('http://127.0.0.1:4391', None, None)
         found = {'statuses': {'grok': {'ready': True}}}
         for header, agents in (('2', ['Dot ×2', 'Grok ×1']), ('0', ['Grok ×1']), ('x', ['Grok ×1']),
                                ('65', ['Grok ×1']), (None, ['Grok ×1'])):
@@ -219,11 +219,12 @@ class RouteTests(unittest.TestCase):
                 handler.route()
             self.assertEqual(reply.call_args.args[0]['agents'], agents, header)
 
-    def test_without_no_dot_the_header_is_ignored(self):
+    def test_only_the_cores_header_counts_dots(self):
+        # A Dot entry from anywhere else is not counted: the core's header is the only source.
         inbox = Inbox('http://127.0.0.1:4391', None, None)
+        found = {'statuses': {'dot': {'ready': True}, 'dot-abc': {'ready': True}}}
         handler = self.handler(inbox, 'GET', '/api/report-bug/details')
-        handler.headers['X-Clovy-Dot-Ready'] = '3'
-        with patch.object(handler, 'json') as reply, patch.object(Inbox, 'connections', return_value={'statuses': {}}):
+        with patch.object(handler, 'json') as reply, patch.object(Inbox, 'connections', return_value=found):
             handler.route()
         self.assertEqual(reply.call_args.args[0]['agents'], [])
 

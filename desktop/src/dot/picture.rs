@@ -2,7 +2,7 @@
 //! editor saves, scaled up to the 512 pixels ChatGPT requires.
 //!
 //! Ports `image_kind`, `check_snapshot`, `snapshot_png`, `decode_png`, `premultiply`,
-//! `scale`, `round_half_away` and `encode_png` from `agent-hub/dot_chatgpt.py`; those are the
+//! `scale`, `round_half_away` and `encode_png` from the removed `agent-hub/dot_chatgpt.py`; those are the
 //! reference (they follow the bridge's own scaler, so a picture comes out the same).
 
 use std::io::{Read, Write};

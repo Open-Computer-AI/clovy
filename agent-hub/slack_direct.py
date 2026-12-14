@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, build_opener
 
 from bridge_core import HttpPoolError, SHARED_HTTP_POOL
-from dot_matrix import SUPPORT, NoRedirect, write_private
+from bridge_core import SUPPORT, NoRedirect, write_private_json as write_private
 
 
 MANIFEST = {

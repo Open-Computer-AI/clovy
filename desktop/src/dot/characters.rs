@@ -1,10 +1,11 @@
 //! ChatGPT's preset Dot characters, read from the ChatGPT app installed on this Mac.
 //!
 //! A port of `read_catalog` and the catalog half of `Characters` in
-//! `agent-hub/dot_characters.py`, which is the reference. Clovy reads the characters from
+//! the removed `agent-hub/dot_characters.py`, which was the reference. Clovy reads the characters from
 //! the installed app instead of shipping copies, so it offers exactly the characters that
 //! ChatGPT version knows, and a character's portrait becomes its saved picture. The 3D
-//! engine files stay with Agent Hub, which still serves `/api/dot-character/*`.
+//! engine files the window's character frame loads (`/api/dot-character/*`) are read from
+//! the same app, as `read_engine_index` and `Characters.engine_file` did.
 
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -25,6 +26,28 @@ const CATALOG_START: &str = "{\"schemaVersion\":1,\"characters\":";
 const HEADER_LIMIT: u64 = 64 << 20;
 const DATA_LIMIT: u64 = 16 << 20;
 const PORTRAIT_LIMIT: u64 = 2 << 20;
+const ENGINE_LIMIT: u64 = 32 << 20;
+const ENGINE_PREFIX: &str = "webview/assets/orbit-character-";
+
+/// `ENGINE_MIME`: the engine files the frame may load, by extension.
+fn engine_mime(rel: &str) -> Option<&'static str> {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let (stem, suffix) = name.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    Some(match suffix.to_ascii_lowercase().as_str() {
+        "html" => "text/html; charset=utf-8",
+        "mjs" | "js" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "wasm" => "application/wasm",
+        "data" => "application/octet-stream",
+        "txt" => "text/plain; charset=utf-8",
+        "png" => "image/png",
+        "json" => "application/json; charset=utf-8",
+        _ => return None,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Character {
@@ -191,9 +214,8 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-/// `read_catalog`: the characters ChatGPT's app offers, or None when it has none readable.
-pub fn read_catalog(asar: &Path) -> Option<Catalog> {
-    let mut archive = File::open(asar).ok()?;
+/// `_open_asar_header`: where the packed data starts, and the header tree.
+fn open_header(archive: &mut File) -> Option<(u64, Value)> {
     let mut prefix = [0u8; 16];
     archive.read_exact(&mut prefix).ok()?;
     let data_start = 8 + u64::from(u32::from_le_bytes(prefix[4..8].try_into().ok()?));
@@ -202,9 +224,57 @@ pub fn read_catalog(asar: &Path) -> Option<Catalog> {
         return None;
     }
     let mut header = vec![0u8; header_size as usize];
-    let read_header = (&mut archive).take(header_size).read(&mut header).ok()?;
+    let read_header = archive.by_ref().take(header_size).read(&mut header).ok()?;
     header.truncate(read_header);
-    let header: Value = serde_json::from_slice(&header).ok()?;
+    Some((data_start, serde_json::from_slice(&header).ok()?))
+}
+
+/// The 3D engine's files in the ChatGPT app: where packed data starts, the frame page,
+/// and each file's offset and size by its path under `orbit-character-<hex>/`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Engine {
+    pub data_start: u64,
+    pub frame: Option<String>,
+    pub files: HashMap<String, (u64, u64)>,
+}
+
+/// `ENGINE_FILE`: the path under `orbit-character-<hex>/`, for an engine file.
+fn engine_rel(path: &str) -> Option<&str> {
+    let (dir, rel) = path.strip_prefix(ENGINE_PREFIX)?.split_once('/')?;
+    (hex(dir) && !rel.is_empty() && !rel.contains('\n')).then_some(rel)
+}
+
+/// `ENGINE_FRAME`: `<hex>/frame.html`.
+fn is_frame(rel: &str) -> bool {
+    rel.strip_suffix("/frame.html").is_some_and(hex)
+}
+
+/// `read_engine_index`: the engine's files, or None when the app cannot be read.
+pub fn read_engine_index(asar: &Path) -> Option<Engine> {
+    let mut archive = File::open(asar).ok()?;
+    let (data_start, header) = open_header(&mut archive)?;
+    let mut entries = Vec::new();
+    files(&header, "", &mut entries)?;
+    let mut engine = Engine {
+        data_start,
+        ..Engine::default()
+    };
+    for (path, offset, size) in entries {
+        let Some(rel) = engine_rel(&path).filter(|_| size <= ENGINE_LIMIT) else {
+            continue;
+        };
+        if engine.frame.is_none() && is_frame(rel) {
+            engine.frame = Some(rel.to_string());
+        }
+        engine.files.insert(rel.to_string(), (offset, size));
+    }
+    Some(engine)
+}
+
+/// `read_catalog`: the characters ChatGPT's app offers, or None when it has none readable.
+pub fn read_catalog(asar: &Path) -> Option<Catalog> {
+    let mut archive = File::open(asar).ok()?;
+    let (data_start, header) = open_header(&mut archive)?;
     let mut read = |offset: u64, size: u64, limit: u64| -> Option<Vec<u8>> {
         if size > limit {
             return None;
@@ -293,10 +363,18 @@ fn contains_at(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 type Stamp = (PathBuf, Option<SystemTime>, u64);
 
-/// `Characters`: the catalog, cached until the ChatGPT app is updated.
+/// One read of the ChatGPT app: its catalog and engine index, and the file they came from.
+struct Loaded {
+    stamp: Stamp,
+    catalog: Arc<Catalog>,
+    engine: Arc<Engine>,
+}
+
+/// `Characters`: the catalog and the 3D engine index, cached until the ChatGPT app is
+/// updated.
 pub struct Characters {
     asar: Option<PathBuf>,
-    cached: Mutex<Option<(Stamp, Arc<Catalog>)>>,
+    cached: Mutex<Option<Loaded>>,
 }
 
 impl Characters {
@@ -307,21 +385,54 @@ impl Characters {
         }
     }
 
-    pub fn load(&self) -> Arc<Catalog> {
+    /// `_refresh`: the catalog, the engine index and the app they were read from.
+    fn refresh(&self) -> (Arc<Catalog>, Arc<Engine>, Option<PathBuf>) {
         let path = self.asar.clone().unwrap_or_else(resolve_asar);
         let Ok(meta) = std::fs::metadata(&path) else {
-            return Arc::new(Catalog::default());
+            return (Arc::default(), Arc::default(), None);
         };
         let stamp = (path.clone(), meta.modified().ok(), meta.len());
         let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((seen, catalog)) = cached.as_ref() {
-            if *seen == stamp {
-                return catalog.clone();
-            }
+        if let Some(loaded) = cached.as_ref().filter(|loaded| loaded.stamp == stamp) {
+            return (loaded.catalog.clone(), loaded.engine.clone(), Some(path));
         }
         let catalog = Arc::new(read_catalog(&path).unwrap_or_default());
-        *cached = Some((stamp, catalog.clone()));
-        catalog
+        let engine = Arc::new(read_engine_index(&path).unwrap_or_default());
+        *cached = Some(Loaded {
+            stamp,
+            catalog: catalog.clone(),
+            engine: engine.clone(),
+        });
+        (catalog, engine, Some(path))
+    }
+
+    pub fn load(&self) -> Arc<Catalog> {
+        self.refresh().0
+    }
+
+    /// `engine_entry`: the engine's frame page, under `/api/dot-character/`.
+    pub fn engine_entry(&self) -> Option<String> {
+        self.refresh().1.frame.clone()
+    }
+
+    /// `engine_file`: one engine file and its type, when `rel` names one the frame may load.
+    pub fn engine_file(&self, rel: &str) -> Option<(&'static str, Vec<u8>)> {
+        if rel.is_empty() || rel.starts_with('/') || rel.split('/').any(|part| part == "..") {
+            return None;
+        }
+        let (_, engine, path) = self.refresh();
+        let &(offset, size) = engine.files.get(rel)?;
+        let kind = engine_mime(rel)?;
+        if size > ENGINE_LIMIT {
+            return None;
+        }
+        let mut archive = File::open(path?).ok()?;
+        archive
+            .seek(SeekFrom::Start(engine.data_start + offset))
+            .ok()?;
+        let mut data = Vec::with_capacity(size as usize);
+        archive.take(size).read_to_end(&mut data).ok()?;
+        (data.len() as u64 == size).then_some((kind, data))
     }
 }
 
@@ -489,6 +600,76 @@ mod tests {
             &[("webview/assets/alfred.0123456789.png", b"changed size")],
         );
         assert!(characters.load().characters.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_engine_serves_its_own_files_and_nothing_else() {
+        let dir = tempdir();
+        let path = dir.join("webview.asar");
+        asar(
+            &path,
+            &[
+                (
+                    "webview/assets/orbit-character-ab12/9f/frame.html",
+                    b"<html>",
+                ),
+                (
+                    "webview/assets/orbit-character-ab12/9f/engine.wasm",
+                    b"\0asm",
+                ),
+                (
+                    "webview/assets/orbit-character-ab12/runtime/app.mjs",
+                    b"export {}",
+                ),
+                ("webview/assets/orbit-character-ab12/notes.exe", b"MZ"),
+                (
+                    "webview/assets/orbit-character-xyz/other/frame.html",
+                    b"nope",
+                ),
+                ("webview/assets/other.js", b"outside"),
+            ],
+        );
+        let characters = Characters::new(Some(path.clone()));
+        assert_eq!(characters.engine_entry().as_deref(), Some("9f/frame.html"));
+        assert_eq!(
+            characters.engine_file("9f/frame.html"),
+            Some(("text/html; charset=utf-8", b"<html>".to_vec()))
+        );
+        assert_eq!(
+            characters.engine_file("9f/engine.wasm"),
+            Some(("application/wasm", b"\0asm".to_vec()))
+        );
+        assert_eq!(
+            characters.engine_file("runtime/app.mjs").map(|f| f.0),
+            Some("text/javascript; charset=utf-8")
+        );
+        for refused in [
+            "",
+            "/9f/frame.html",
+            "9f/../9f/frame.html",
+            "notes.exe",
+            "other/frame.html",
+            "../other.js",
+            "9f/missing.js",
+        ] {
+            assert_eq!(characters.engine_file(refused), None, "{refused}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_app_without_an_engine_has_no_frame() {
+        let dir = tempdir();
+        let path = sample(&dir, &[]);
+        let characters = Characters::new(Some(path));
+        assert_eq!(characters.engine_entry(), None);
+        assert_eq!(characters.engine_file("9f/frame.html"), None);
+        let missing = Characters::new(Some(dir.join("nothing.asar")));
+        assert_eq!(missing.engine_entry(), None);
+        let broken = dir.join("broken.asar");
+        std::fs::write(&broken, b"short").unwrap();
+        assert_eq!(read_engine_index(&broken), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

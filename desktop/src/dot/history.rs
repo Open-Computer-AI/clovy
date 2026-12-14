@@ -1,6 +1,6 @@
 //! Turns ChatGPT `messaging/rooms/<room>/messages` rows into the window's Message JSON.
 //!
-//! A port of the history half of `agent-hub/dot_chatgpt.py`; the Python is the reference for
+//! A port of the history half of the removed `agent-hub/dot_chatgpt.py`; the Python was the reference for
 //! every rule here. Rows stay `serde_json::Value`, and a row read through [`read_page`] carries
 //! `_created` as `[seconds, nanoseconds, text]` (or null), as the Python attaches its tuple.
 //!

@@ -12,7 +12,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from bridge_core import BridgeHub, EventBus, HttpPool, HttpPoolError, NodeBridgeError, NodeBridgeWorker
-from dot_characters import read_catalog
 from inbox_server import Handler, Inbox
 from local_files import open_private_file
 from messages_mac import attributed_text
@@ -317,16 +316,6 @@ class BridgeCoreTest(unittest.TestCase):
             open_calls = [c.args[0] for c in opener.call_args_list if c.args and c.args[0][0] == 'open']
             self.assertTrue(any('-R' in cmd for cmd in open_calls))
 
-    def test_regression_asar_rejects_negative_size_and_offset(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            archive = Path(tmp) / 'bad.asar'
-            header = json.dumps({'files': {'evil.png': {'offset': '-5', 'size': 10}}}).encode()
-            header_padded = header + b'\x00' * ((4 - len(header) % 4) % 4)
-            payload = struct.pack('<IIII', 4, len(header_padded) + 8, len(header_padded) + 4, len(header)) + header_padded
-            archive.write_bytes(payload)
-            with self.assertRaises(ValueError):
-                read_catalog(archive)
-
     def test_wajo_fo_unlimited_multi_account(self):
         import io
         from urllib.parse import urlsplit
@@ -484,8 +473,6 @@ class BridgeCoreTest(unittest.TestCase):
         opened = []
         inbox = Inbox('http://127.0.0.1:4391', None, None)
         inbox.open_url = lambda url: opened.append(url)
-        inbox.dot = MagicMock()
-        inbox.dot.transcribe.return_value = {'text': 'Hello from ChatGPT Whisper', 'provider': 'chatgpt'}
         inbox.nuncio = MagicMock()
         inbox.nuncio.transcribe.return_value = {'text': 'Hello from Grok Transcribe', 'provider': 'grok'}
 
@@ -496,23 +483,27 @@ class BridgeCoreTest(unittest.TestCase):
                 self.assertIn(b'200', raw.split(b'\r\n', 1)[0])
                 self.assertEqual(opened, ['x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'])
 
-            # 2. Grok route prefers Grok transcribe; Dot / Fo / Instinct / Boardy prefer ChatGPT Whisper.
+            # 2. Clovy's core asks ChatGPT itself; this service transcribes with Grok, for a
+            # Grok Bot on its own route and for any other chat on the main Grok one.
             wav_b64 = base64.b64encode(b'RIFFxxxxWAVEfmt ').decode()
             pcm_b64 = base64.b64encode(b'\x00\x00' * 100).decode()
 
             r_grok = inbox.transcribe({'agent': 'grok', 'wavBase64': wav_b64, 'pcmBase64': pcm_b64})
             self.assertEqual(r_grok, {'text': 'Hello from Grok Transcribe', 'provider': 'grok'})
 
-            r_dot = inbox.transcribe({'agent': 'dot', 'wavBase64': wav_b64, 'pcmBase64': pcm_b64})
-            self.assertEqual(r_dot, {'text': 'Hello from ChatGPT Whisper', 'provider': 'chatgpt'})
-
             r_fo = inbox.transcribe({'agent': 'fo', 'wavBase64': wav_b64, 'pcmBase64': pcm_b64})
-            self.assertEqual(r_fo, {'text': 'Hello from ChatGPT Whisper', 'provider': 'chatgpt'})
+            self.assertEqual(r_fo, {'text': 'Hello from Grok Transcribe', 'provider': 'grok'})
+            self.assertEqual(inbox.nuncio.transcribe.call_args.kwargs['route'], 'grok')
 
-            # 3. Fallback: if ChatGPT fails on Boardy, automatically falls back to Grok!
-            inbox.dot.transcribe.side_effect = inbox_server.DotError('Dot signed out')
-            r_boardy = inbox.transcribe({'agent': 'boardy', 'wavBase64': wav_b64, 'pcmBase64': pcm_b64})
-            self.assertEqual(r_boardy, {'text': 'Hello from Grok Transcribe', 'provider': 'grok'})
+            # 3. Grok failing, or no Grok recording, is the 503 the core reads.
+            inbox.nuncio.transcribe.side_effect = inbox_server.GrokError('Grok signed out')
+            with self.assertRaises(inbox_server.InboxError) as failed:
+                inbox.transcribe({'agent': 'boardy', 'wavBase64': wav_b64, 'pcmBase64': pcm_b64})
+            self.assertEqual((str(failed.exception), failed.exception.status), ('Grok signed out', 503))
+            with self.assertRaises(inbox_server.InboxError) as failed:
+                inbox.transcribe({'agent': 'dot', 'wavBase64': wav_b64})
+            self.assertEqual((str(failed.exception), failed.exception.status),
+                             ('Connect a Dot (ChatGPT) or Grok account to transcribe speech.', 503))
         finally:
             inbox.hub.stop_all()
 

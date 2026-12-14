@@ -3,8 +3,8 @@
 //!
 //! Ports `DotChatGPT.{activity, computer, browser_session, environment_status, inspector,
 //! set_paused, voice, profile, character_manifest, look, picture, transcribe}` from
-//! `agent-hub/dot_chatgpt.py` together with the `DotConversation` wrappers in
-//! `agent-hub/dot_matrix.py` that turn their failures into the texts the window shows.
+//! the removed `agent-hub/dot_chatgpt.py` together with the `DotConversation` wrappers in
+//! the removed `agent-hub/dot_matrix.py` that turn their failures into the texts the window shows.
 
 use super::*;
 use crate::dot::accounts::escape;
@@ -1054,6 +1054,28 @@ impl Service {
 
     fn catalog(&self) -> Arc<Catalog> {
         self.characters.load()
+    }
+
+    /// `GET /api/dot-character/entry`: the 3D engine's frame and the preset characters.
+    pub fn character_entry(&self) -> Value {
+        let entry = self.characters.engine_entry();
+        let catalog = self.catalog();
+        json!({
+            "available": entry.is_some(),
+            "frameUrl": entry.map(|entry| format!("/api/dot-character/{entry}")),
+            "characters": catalog.list(),
+            "appearances": catalog.appearances(),
+        })
+    }
+
+    /// `GET /api/dot-character/<rel>`: one of the 3D engine's files.
+    pub fn engine_file(&self, rel: &str) -> Option<(&'static str, Vec<u8>)> {
+        self.characters.engine_file(rel)
+    }
+
+    /// `GET /api/dot-characters/<name>.png`: a preset character's portrait.
+    pub fn portrait(&self, name: &str) -> Option<Vec<u8>> {
+        self.catalog().portraits.get(name).cloned()
     }
 
     /// `DotChatGPT.profile` with `provision_profile`'s texts: reads Dot's profile, changes

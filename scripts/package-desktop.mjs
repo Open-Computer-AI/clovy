@@ -43,6 +43,38 @@ const SIGNING_CERT = join(homedir(), ".tauri", "clovy-codesign.p12");
 const SIGNING_NAME = "Clovy Release";
 
 /** The Clovy certificate and its password, or null when this Mac lacks it. */
+/**
+ * The home of a standalone CPython 3.13 to bundle: `<runtime>/python`, then
+ * MOSS_PYTHON_HOME, then the newest uv-managed CPython 3.13 for this Mac's
+ * architecture.
+ */
+async function portablePython(runtimeSource) {
+  const usable = async (home) => {
+    await access(join(home, "bin", "python3.13"));
+    return realpath(home);
+  };
+  const candidates = [join(runtimeSource, "python")];
+  if (process.env.MOSS_PYTHON_HOME) candidates.push(process.env.MOSS_PYTHON_HOME);
+  const uv = join(homedir(), ".local", "share", "uv", "python");
+  const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
+  try {
+    const found = (await readdir(uv))
+      .filter((name) => name.startsWith("cpython-3.13") && name.includes(`-macos-${arch}-`))
+      .sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
+    candidates.push(...found.map((name) => join(uv, name)));
+  } catch {
+    /* No uv-managed Pythons on this build host. */
+  }
+  for (const home of candidates) {
+    try {
+      return await usable(home);
+    } catch {
+      /* Try the next one. */
+    }
+  }
+  throw new Error("No standalone Python 3.13 found (set MOSS_PYTHON_HOME).");
+}
+
 async function macSigning() {
   if (process.platform !== "darwin") return null;
   try {
@@ -203,8 +235,9 @@ async function main() {
   await copyCleanAgentHub(join(root, "agent-hub"), join(stage, "resources", "agent-hub"));
   await cp(join(root, "dist"), join(stage, "resources", "dist"), { recursive: true });
 
-  // Bundle local connector runtimes (chatgpt-dots-clovy + grokbot) when present
-  // so fresh machines work out of the box without manual runtime setup.
+  // Bundle the local Grok Bot runtime (grokbot) when present so fresh machines
+  // work out of the box without manual runtime setup. Dot needs no runtime: it
+  // lives in Clovy's core.
   const defaultRuntimeSources =
     process.platform === "darwin"
       ? [
@@ -227,7 +260,7 @@ async function main() {
   }
   const runtimeDest = join(stage, "resources", "runtime");
   let hasBundledRuntime = false;
-  for (const item of ["chatgpt-dots-clovy", "grokbot"]) {
+  for (const item of ["grokbot"]) {
     const srcPath = join(runtimeSource, item);
     try {
       await access(srcPath);
@@ -250,23 +283,12 @@ async function main() {
     }
   }
 
-  // Bundle portable standalone Python + Synapse site-packages on macOS so fresh
-  // machines can run both Agent Hub and the local Dot Matrix bridge out of the box.
+  // Bundle a portable standalone Python 3.13 on macOS so fresh machines can run
+  // Agent Hub out of the box.
   if (process.platform === "darwin") {
-    const synapseSrc = join(runtimeSource, "synapse");
-    const synapsePythonLink = join(synapseSrc, "bin", "python");
     try {
       const pythonDest = join(runtimeDest, "python");
-      const synapseDest = join(runtimeDest, "synapse");
-      const prebundledPython = join(runtimeSource, "python");
-      let pythonHomeSrc;
-      try {
-        await access(join(prebundledPython, "bin", "python3"));
-        pythonHomeSrc = prebundledPython;
-      } catch {
-        const realPythonBin = await realpath(synapsePythonLink);
-        pythonHomeSrc = resolve(realPythonBin, "..", "..");
-      }
+      const pythonHomeSrc = await portablePython(runtimeSource);
       await mkdir(pythonDest, { recursive: true });
       const skipPython = (p) =>
         !p.includes("/__pycache__") &&
@@ -284,36 +306,9 @@ async function main() {
         recursive: true,
         filter: skipPython,
       });
-      // Replace any broken/absolute symlinks in python/bin with relative ones
-      await mkdir(join(synapseDest, "bin"), { recursive: true });
-      await mkdir(join(synapseDest, "lib", "python3.13"), { recursive: true });
-      await cp(
-        join(synapseSrc, "lib", "python3.13", "site-packages"),
-        join(synapseDest, "lib", "python3.13", "site-packages"),
-        {
-          recursive: true,
-          filter: (p) => !p.includes("/__pycache__") && !p.endsWith(".pyc"),
-        },
-      );
-      const synapseLauncher = join(synapseDest, "bin", "python");
-      await writeFile(
-        synapseLauncher,
-        [
-          "#!/bin/sh",
-          'DIR="$(cd "$(dirname "$0")" && pwd)"',
-          'PY_HOME="$(cd "$DIR/../../python" && pwd)"',
-          'SITE="$(cd "$DIR/../lib/python3.13/site-packages" && pwd)"',
-          'export PYTHONHOME="$PY_HOME"',
-          'export PYTHONPATH="$SITE${PYTHONPATH:+:$PYTHONPATH}"',
-          'exec "$PY_HOME/bin/python3.13" "$@"',
-          "",
-        ].join("\n"),
-        "utf8",
-      );
-      await chmod(synapseLauncher, 0o755);
       hasBundledRuntime = true;
     } catch (err) {
-      console.warn("Skipping portable Synapse bundle:", err instanceof Error ? err.message : err);
+      console.warn("Skipping portable Python bundle:", err instanceof Error ? err.message : err);
     }
 
     // Bundle standalone `node` binary as a fallback (placed at the end of PATH)

@@ -105,15 +105,9 @@ pub fn watch_messages() {
     );
 }
 
-/// Serves the window on `listener`, passing what Rust doesn't answer to
-/// Agent Hub on `hub_port`. With `dot` (`CLOVY_DOT_CORE=1`) the core answers
-/// Dot's chat routes itself; without it every request is handled exactly as
-/// before the Dot port.
-pub fn start_with(
-    listener: TcpListener,
-    hub_port: u16,
-    dot: Option<Arc<DotCore>>,
-) -> std::io::Result<()> {
+/// Serves the window on `listener`, answering Dot's routes with `dot` and
+/// passing what Rust doesn't answer to Agent Hub on `hub_port`.
+pub fn start_with(listener: TcpListener, hub_port: u16, dot: Arc<DotCore>) -> std::io::Result<()> {
     let public = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
     tauri::async_runtime::spawn(async move {
@@ -148,7 +142,7 @@ async fn handle(
     client: HubClient,
     public: u16,
     hub_port: u16,
-    dot: Option<Arc<DotCore>>,
+    dot: Arc<DotCore>,
 ) -> Result<Response<Body>, Infallible> {
     if trace() {
         // The path only: queries can carry OAuth codes.
@@ -161,31 +155,26 @@ async fn handle(
     // core may set.
     let mut request = request;
     request.headers_mut().remove(READY_DOTS);
-    if let Some(dot) = &dot {
-        if matches!(
-            request.uri().path(),
-            "/api/report-bug" | "/api/report-bug/details"
-        ) {
-            let ready = dot.ready_count().min(64);
-            request
-                .headers_mut()
-                .insert(READY_DOTS, HeaderValue::from(ready));
+    if matches!(
+        request.uri().path(),
+        "/api/report-bug" | "/api/report-bug/details"
+    ) {
+        let ready = dot.ready_count().min(64);
+        request
+            .headers_mut()
+            .insert(READY_DOTS, HeaderValue::from(ready));
+    }
+    match routes::claim(request.method(), request.uri().path()) {
+        None => Ok(forward(request, &client, hub_port).await),
+        Some(routes::Claim::Status) => {
+            let response = forward(request, &client, hub_port).await;
+            Ok(dot.with_statuses(response).await)
+        }
+        Some(claim) => {
+            let reply = dot.answer(request, claim, public, hub_port).await;
+            Ok(routes::boxed(reply))
         }
     }
-    if let Some(dot) = dot {
-        match routes::claim(request.method(), request.uri().path()) {
-            None => {}
-            Some(routes::Claim::Status) => {
-                let response = forward(request, &client, hub_port).await;
-                return Ok(dot.with_statuses(response).await);
-            }
-            Some(claim) => {
-                let reply = dot.answer(request, claim, public, hub_port).await;
-                return Ok(routes::boxed(reply));
-            }
-        }
-    }
-    Ok(forward(request, &client, hub_port).await)
 }
 
 /// `CLOVY_CORE_TRACE=1` prints each request's method and path, to see what
@@ -344,7 +333,9 @@ mod tests {
     fn core(hub: u16) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        super::start_with(listener, hub, None).unwrap();
+        let world = crate::dot::service::testing::world(false, |_| None);
+        let dot = crate::dot::routes::DotCore::new(world.service.clone(), Vec::new(), None);
+        super::start_with(listener, hub, dot).unwrap();
         port
     }
 

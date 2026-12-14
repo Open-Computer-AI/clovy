@@ -1,4 +1,4 @@
-//! The window's Dot routes, answered by the core when `CLOVY_DOT_CORE=1`. Every request
+//! The window's Dot routes, answered by the core. Every request
 //! meets the rules Agent Hub's `Handler.route` applies: the loopback Host, the
 //! `inbox_session` cookie, the `Origin` of a write, and the size and type of a body. The
 //! session token is Agent Hub's own, read once from its `/api/session`, so one cookie keeps
@@ -55,6 +55,14 @@ const HUB_DOWN: &str = "Clovy's local service is not responding.";
 const NATIVE_ONLY: &str = "Start Dot sign-in from the desktop app.";
 const NO_AVATAR: &str = "The Dot avatar is unavailable.";
 const NO_KEPT: &str = "Your own character is not available.";
+const NO_ENGINE_FILE: &str = "Character engine asset is not available.";
+const NO_CHARACTER: &str = "That character is not available.";
+/// The frame page that draws a character, and every file it loads, may only reach the
+/// window's own origin.
+const ENGINE_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; \
+    style-src 'self'; connect-src 'self'; worker-src 'self'; \
+    img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'self'";
+const CHARACTER_CACHE: &str = "private, max-age=300";
 const BAD_AUDIO: &str = "The audio payload could not be decoded.";
 const NO_AUDIO: &str = "No audio was recorded.";
 const LONG_AUDIO: &str = "The recording is too long. Try a shorter clip.";
@@ -100,6 +108,20 @@ pub enum Claim {
     Avatar(String, String),
     /// `POST /api/transcribe`: ChatGPT first, then Agent Hub (which has Grok).
     Transcribe,
+    /// `GET /api/dot-character/entry`: the 3D engine's frame and the preset characters.
+    CharacterEntry,
+    /// `GET /api/dot-character/<rel>`: one of the 3D engine's files, for the frame.
+    EngineFile(String),
+    /// `GET /api/dot-characters/<name>.png`: a preset character's portrait.
+    Portrait(String),
+}
+
+/// A preset character's name in its portrait's path: 1 to 40 of `a-z`, `0-9` and `_`.
+fn character_name(name: &str) -> bool {
+    (1..=40).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// Which of the core's Dot routes `method path` is, if any.
@@ -114,6 +136,19 @@ pub fn claim(method: &Method, path: &str) -> Option<Claim> {
     }
     if path == "/api/transcribe" {
         return post.then_some(Claim::Transcribe);
+    }
+    if let Some(rel) = path.strip_prefix("/api/dot-character/") {
+        return get.then(|| match rel {
+            "entry" => Claim::CharacterEntry,
+            rel => Claim::EngineFile(rel.into()),
+        });
+    }
+    if let Some(name) = path
+        .strip_prefix("/api/dot-characters/")
+        .and_then(|rest| rest.strip_suffix(".png"))
+        .filter(|name| character_name(name))
+    {
+        return get.then(|| Claim::Portrait(name.into()));
     }
     if let Some(step) = path
         .strip_prefix("/api/dot/native/")
@@ -215,6 +250,40 @@ fn picture(kind: &'static str, image: Vec<u8>) -> Reply {
     response
 }
 
+/// A preset character's portrait, which the window may keep for five minutes.
+fn portrait(image: Vec<u8>) -> Reply {
+    let mut response = picture("image/png", image);
+    response
+        .headers_mut()
+        .insert("cache-control", HeaderValue::from_static(CHARACTER_CACHE));
+    response
+}
+
+/// One of the 3D engine's files, isolated as its frame needs (`SharedArrayBuffer` and
+/// WebAssembly ask for cross-origin isolation).
+fn engine_file(kind: &'static str, data: Vec<u8>) -> Reply {
+    let mut response = picture(kind, data);
+    let headers = response.headers_mut();
+    headers.insert("cache-control", HeaderValue::from_static(CHARACTER_CACHE));
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static(ENGINE_CSP),
+    );
+    headers.insert(
+        "cross-origin-opener-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        "cross-origin-embedder-policy",
+        HeaderValue::from_static("require-corp"),
+    );
+    headers.insert(
+        "cross-origin-resource-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    response
+}
+
 /// `parse_qs(query).get(name, [''])[0]`.
 pub fn query_value(query: Option<&str>, name: &str) -> String {
     for pair in query.unwrap_or("").split(['&', ';']) {
@@ -262,6 +331,21 @@ pub fn cookie(header: &str, name: &str) -> Option<String> {
         let (key, value) = pair.trim().split_once('=')?;
         (key.trim() == name).then(|| value.trim().trim_matches('"').to_string())
     })
+}
+
+/// Agent Hub's first rule: the request names the window's loopback address (or the core's
+/// private one for Agent Hub).
+fn loopback_host(request: &Request<Incoming>, public: u16, hub_port: u16) -> Result<(), Refusal> {
+    let host = request.headers().get(HOST).and_then(|h| h.to_str().ok());
+    let hosts = [
+        format!("127.0.0.1:{public}"),
+        format!("127.0.0.1:{hub_port}"),
+    ];
+    if host.is_some_and(|host| hosts.iter().any(|h| h == host)) {
+        Ok(())
+    } else {
+        Err(refusal(403, WRONG_HOST))
+    }
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -342,14 +426,7 @@ impl DotCore {
         public: u16,
         hub_port: u16,
     ) -> Result<(), Refusal> {
-        let host = request.headers().get(HOST).and_then(|h| h.to_str().ok());
-        let hosts = [
-            format!("127.0.0.1:{public}"),
-            format!("127.0.0.1:{hub_port}"),
-        ];
-        if !host.is_some_and(|host| hosts.iter().any(|h| h == host)) {
-            return Err(refusal(403, WRONG_HOST));
-        }
+        loopback_host(request, public, hub_port)?;
         let given = request
             .headers()
             .get_all(COOKIE)
@@ -434,11 +511,37 @@ impl DotCore {
                 Err(refused) => error_reply(refused),
             };
         }
+        let service = &self.service;
+        // The character frame and its engine files need only the loopback Host, as Agent
+        // Hub served them: they are the ChatGPT app's own files, not the person's.
+        match &claim {
+            Claim::CharacterEntry => {
+                return match loopback_host(&request, public, hub_port) {
+                    Ok(()) => reply(200, &service.character_entry()),
+                    Err(refused) => error_reply(refused),
+                };
+            }
+            Claim::EngineFile(rel) => {
+                return match loopback_host(&request, public, hub_port) {
+                    Err(refused) => error_reply(refused),
+                    Ok(()) => match service.engine_file(rel) {
+                        Some((kind, data)) => engine_file(kind, data),
+                        None => error_reply(refusal(404, NO_ENGINE_FILE)),
+                    },
+                };
+            }
+            _ => {}
+        }
         if let Err(refused) = self.admit(&request, public, hub_port).await {
             return error_reply(refused);
         }
-        let service = &self.service;
         match claim {
+            Claim::Portrait(name) => {
+                return match service.portrait(&name) {
+                    Some(image) => portrait(image),
+                    None => error_reply(refusal(404, NO_CHARACTER)),
+                }
+            }
             Claim::Avatar(route, key) => {
                 return match service.avatar(&route, &key).await {
                     Some((kind, image)) => picture(kind, image),
@@ -468,14 +571,7 @@ impl DotCore {
         public: u16,
         hub_port: u16,
     ) -> Result<Value, Refusal> {
-        let host = request.headers().get(HOST).and_then(|h| h.to_str().ok());
-        let hosts = [
-            format!("127.0.0.1:{public}"),
-            format!("127.0.0.1:{hub_port}"),
-        ];
-        if !host.is_some_and(|host| hosts.iter().any(|h| h == host)) {
-            return Err(refusal(403, WRONG_HOST));
-        }
+        loopback_host(&request, public, hub_port)?;
         let given = request
             .headers()
             .get("x-mossline-native")
@@ -698,9 +794,13 @@ impl DotCore {
                     Ok(service.editable_profile(&route, None).await?)
                 }
             }
-            Claim::Native(_) | Claim::KeptCharacter(_) | Claim::Avatar(..) | Claim::Transcribe => {
-                Err(refusal(404, "This inbox route does not exist."))
-            }
+            Claim::Native(_)
+            | Claim::KeptCharacter(_)
+            | Claim::Avatar(..)
+            | Claim::Transcribe
+            | Claim::CharacterEntry
+            | Claim::EngineFile(_)
+            | Claim::Portrait(_) => Err(refusal(404, "This inbox route does not exist.")),
         }
     }
 }
@@ -1206,6 +1306,26 @@ mod tests {
                 Claim::Avatar("dot".into(), avatar.clone()),
             ),
             (&post, "/api/transcribe".into(), Claim::Transcribe),
+            (
+                &get,
+                "/api/dot-character/entry".into(),
+                Claim::CharacterEntry,
+            ),
+            (
+                &get,
+                "/api/dot-character/9f/frame.html".into(),
+                Claim::EngineFile("9f/frame.html".into()),
+            ),
+            (
+                &get,
+                "/api/dot-character/".into(),
+                Claim::EngineFile(String::new()),
+            ),
+            (
+                &get,
+                "/api/dot-characters/alfred_2.png".into(),
+                Claim::Portrait("alfred_2".into()),
+            ),
         ];
         for (method, path, wanted) in claimed {
             assert_eq!(claim(method, &path), Some(wanted), "{method} {path}");
@@ -1231,8 +1351,11 @@ mod tests {
             (&post, "/api/dot/activity"),
             (&get, "/api/dot/activity"),
             (&post, "/api/dot/sign-in/device/start"),
-            (&get, "/api/dot-character/entry"),
+            (&post, "/api/dot-character/entry"),
             (&get, "/api/dot-characters/alfred/image"),
+            (&get, "/api/dot-characters/Alfred.png"),
+            (&get, "/api/dot-characters/.png"),
+            (&post, "/api/dot-characters/alfred.png"),
             (&post, "/api/status"),
             (&get, "/api/dot/card"),
             (&post, "/api/dot/archive"),
@@ -1278,7 +1401,7 @@ mod served {
     const HUB_STATUS: &str = r#"{"statuses": {"instinct": {"label": "Connected", "detail": "", "ready": true}, "dot": {"label": "legacy"}}, "fo": null}"#;
 
     /// A stand-in Agent Hub: `/api/session` sets the cookie, `/api/status` answers
-    /// [`HUB_STATUS`], anything else the 404 it gives under `--no-dot`. It keeps every
+    /// [`HUB_STATUS`], anything else the 404 it gives for a Dot route. It keeps every
     /// request line it is sent.
     /// Request lines, and header lines, Agent Hub was sent.
     type Log = Arc<Mutex<Vec<String>>>;
@@ -1333,7 +1456,7 @@ mod served {
                     } else if first.starts_with("GET /api/status") {
                         ("200 OK", String::new(), HUB_STATUS.to_string())
                     } else if first.starts_with("POST /api/transcribe ") {
-                        // Agent Hub under --no-dot: Grok only.
+                        // Agent Hub has Grok only.
                         if String::from_utf8_lossy(&body).contains("\"pcmBase64\"") {
                             (
                                 "200 OK",
@@ -1374,17 +1497,15 @@ mod served {
         http: reqwest::Client,
     }
 
-    fn serve(world: World, dot: bool) -> Served {
+    fn serve(world: World) -> Served {
         let (hub_port, hub, hub_headers) = hub();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let core = dot.then(|| {
-            DotCore::new(
-                world.service.clone(),
-                vec!["http://127.0.0.1:1421".into()],
-                Some(NATIVE_KEY.into()),
-            )
-        });
+        let core = DotCore::new(
+            world.service.clone(),
+            vec!["http://127.0.0.1:1421".into()],
+            Some(NATIVE_KEY.into()),
+        );
         crate::core::start_with(listener, hub_port, core).unwrap();
         Served {
             port,
@@ -1462,48 +1583,97 @@ mod served {
     }
 
     #[test]
-    fn with_the_switch_off_dot_routes_reach_agent_hub_unchanged() {
+    fn character_routes_serve_the_chatgpt_apps_files() {
+        use crate::dot::characters::testing::{appearance, asar, catalog_bytes};
         let rt = runtime();
         rt.block_on(async {
-            let off = serve(testing::world(false, |_| None), false);
-            let (hub_port, _, _) = hub();
-            let direct = reqwest::Client::builder().no_proxy().build().unwrap();
-            for (method, path) in [
-                ("GET", "/api/status"),
-                ("GET", "/api/messages/dot"),
-                ("POST", "/api/messages/dot"),
-                ("GET", "/api/dot/updates?since=x"),
-                ("POST", "/api/dot/card"),
-                ("GET", "/api/dot/archive"),
-            ] {
-                let through = off
-                    .send(
-                        off.http
-                            .request(method.parse().unwrap(), off.url(path))
-                            .body("{}"),
-                    )
-                    .await;
-                let response = direct
-                    .request(
-                        method.parse().unwrap(),
-                        format!("http://127.0.0.1:{hub_port}{path}"),
-                    )
-                    .body("{}")
-                    .send()
-                    .await
-                    .unwrap();
-                assert_eq!(through.status, response.status().as_u16(), "{path}");
-                let mut theirs = response.headers().clone();
-                let body = response.bytes().await.unwrap().to_vec();
-                assert_eq!(through.body, body, "{method} {path}");
-                let mut ours = through.headers.clone();
-                ours.remove("date");
-                theirs.remove("date");
-                assert_eq!(ours, theirs, "{method} {path}");
+            let on = serve(testing::world(false, |_| None));
+            let catalog = catalog_bytes(
+                json!([{"id": "alfred", "title": "Alfred", "appearance": appearance("blob")}]),
+                json!(["alfred"]),
+            );
+            asar(
+                &on.world.dir.join("webview.asar"),
+                &[
+                    (
+                        "webview/assets/orbit-character-ab12/runtime/orbit-characters.data",
+                        &catalog,
+                    ),
+                    ("webview/assets/alfred.0123456789.png", b"alfred-png"),
+                    (
+                        "webview/assets/orbit-character-ab12/9f/frame.html",
+                        b"<html>",
+                    ),
+                ],
+            );
+            // The frame and its files need only the loopback Host, no session.
+            let bare = |path: &str| on.http.get(on.url(path));
+            let entry = on.send(bare("/api/dot-character/entry")).await;
+            assert_eq!(entry.status, 200);
+            assert_eq!(
+                entry.json(),
+                json!({
+                    "available": true,
+                    "frameUrl": "/api/dot-character/9f/frame.html",
+                    "characters": [{"id": "alfred", "title": "Alfred"}],
+                    "appearances": {"alfred": appearance("blob")},
+                })
+            );
+            assert_eq!(entry.headers["cache-control"], "no-store");
+            let frame = on.send(bare("/api/dot-character/9f/frame.html")).await;
+            assert_eq!((frame.status, frame.body.as_slice()), (200, &b"<html>"[..]));
+            let headers = &frame.headers;
+            assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+            assert_eq!(headers["cache-control"], CHARACTER_CACHE);
+            assert_eq!(headers["content-security-policy"], ENGINE_CSP);
+            assert!(ENGINE_CSP.contains("script-src 'self' 'wasm-unsafe-eval'; style-src"));
+            assert_eq!(headers["cross-origin-opener-policy"], "same-origin");
+            assert_eq!(headers["cross-origin-embedder-policy"], "require-corp");
+            assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+            assert_eq!(headers["x-content-type-options"], "nosniff");
+            for missing in ["/api/dot-character/9f/missing.js", "/api/dot-character/"] {
+                let got = on.send(bare(missing)).await;
+                assert_eq!(got.error(), (404, NO_ENGINE_FILE.into()), "{missing}");
             }
-            assert_eq!(off.hub.lock().unwrap().len(), 6);
-            // Nothing asked ChatGPT.
-            assert!(off.world.fake.seen().is_empty());
+            let elsewhere = on
+                .send(bare("/api/dot-character/entry").header("host", "localhost:9"))
+                .await;
+            assert_eq!(elsewhere.error(), (403, WRONG_HOST.into()));
+            // A portrait is the person's session's, as every other Dot route.
+            let no_cookie = on.send(bare("/api/dot-characters/alfred.png")).await;
+            assert_eq!(no_cookie.error(), (403, NO_SESSION.into()));
+            let portrait = on.get("/api/dot-characters/alfred.png").await;
+            assert_eq!(
+                (portrait.status, portrait.body.as_slice()),
+                (200, &b"alfred-png"[..])
+            );
+            assert_eq!(portrait.headers["content-type"], "image/png");
+            assert_eq!(portrait.headers["cache-control"], CHARACTER_CACHE);
+            let nobody = on.get("/api/dot-characters/nobody.png").await;
+            assert_eq!(nobody.error(), (404, NO_CHARACTER.into()));
+            // None of it went to Agent Hub beyond its session, or to ChatGPT.
+            assert!(on
+                .hub
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|line| line.starts_with("GET /api/session ")));
+            assert!(on.world.fake.seen().is_empty());
+        });
+    }
+
+    #[test]
+    fn without_the_chatgpt_app_no_character_is_offered() {
+        let rt = runtime();
+        rt.block_on(async {
+            let on = serve(testing::world(false, |_| None));
+            let entry = on.get("/api/dot-character/entry").await;
+            assert_eq!(
+                entry.json(),
+                json!({"available": false, "frameUrl": null, "characters": [], "appearances": {}})
+            );
+            let frame = on.get("/api/dot-character/9f/frame.html").await;
+            assert_eq!(frame.error(), (404, NO_ENGINE_FILE.into()));
         });
     }
 
@@ -1511,7 +1681,7 @@ mod served {
     fn claimed_routes_keep_agent_hubs_request_rules() {
         let rt = runtime();
         rt.block_on(async {
-            let on = serve(testing::world(false, |_| None), true);
+            let on = serve(testing::world(false, |_| None));
             let wrong_host = on
                 .send(
                     on.http
@@ -1624,7 +1794,7 @@ mod served {
     fn status_adds_every_dot_account_to_agent_hubs_reply() {
         let rt = runtime();
         rt.block_on(async {
-            let on = serve(testing::world(true, |_| None), true);
+            let on = serve(testing::world(true, |_| None));
             let second = testing::second_route(&on.world);
             let got = on.get("/api/status").await;
             assert_eq!(got.status, 200);
@@ -1665,7 +1835,7 @@ mod served {
                     return Some(if seen.method == "POST" { echo_send(seen) } else { Answer::json(200, rows.clone()) });
                 }
                 None
-            }), true);
+            }));
             let got = on.get("/api/messages/dot").await;
             assert_eq!(got.status, 200);
             assert_eq!(got.json(), json!([
@@ -1699,7 +1869,7 @@ mod served {
                     return Some(echo_send(seen));
                 }
                 None
-            }), true);
+            }));
             let second = testing::second_route(&on.world);
             let bytes: Vec<u8> = (0..=255u8).cycle().take(3000).collect();
             let mut form = b"------WebKitFormBoundaryQ\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\nthe notes\r\n------WebKitFormBoundaryQ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"notes.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
@@ -1767,7 +1937,7 @@ mod served {
                     return Some(Answer::json(200, json!({"status": "applied"})));
                 }
                 None
-            }), true);
+            }));
             // The window reads the cards first.
             let messages = on.get("/api/messages/dot").await.json();
             assert_eq!(messages[0]["event"]["ask"], "question");
@@ -1823,21 +1993,18 @@ mod served {
                 "pick": {"type": "string", "enum": ["a"]}}}}}}))]});
         let rt = runtime();
         rt.block_on(async {
-            let on = serve(
-                testing::world(false, move |seen| {
-                    if seen.path().ends_with("/room-A/messages") {
-                        return Some(Answer::json(200, rows.clone()));
-                    }
-                    if seen.path().ends_with("/elicitation") {
-                        return Some(Answer::json(
-                            200,
-                            json!({"request_fingerprint": "fp", "can_respond": false}),
-                        ));
-                    }
-                    None
-                }),
-                true,
-            );
+            let on = serve(testing::world(false, move |seen| {
+                if seen.path().ends_with("/room-A/messages") {
+                    return Some(Answer::json(200, rows.clone()));
+                }
+                if seen.path().ends_with("/elicitation") {
+                    return Some(Answer::json(
+                        200,
+                        json!({"request_fingerprint": "fp", "can_respond": false}),
+                    ));
+                }
+                None
+            }));
             let got = on
                 .post(
                     "/api/dot/card",
@@ -1876,7 +2043,7 @@ mod served {
                     return Some(Answer { status: 200, headers: vec![], body: b"%PDF-1.7 bytes".to_vec() });
                 }
                 None
-            }), true);
+            }));
             let got = on.post("/api/dot/file", json!({"entryId": "dot-history:doc"})).await;
             assert_eq!((got.status, got.json()), (200, json!({"name": "plan.pdf", "opened": true})));
             let digest = sha2::Sha256::digest(b"dot/dot-history:doc");
@@ -1912,14 +2079,11 @@ mod served {
     fn history_updates_and_removal_answer_with_the_contracts_shapes() {
         let rt = runtime();
         rt.block_on(async {
-            let on = serve(
-                testing::world(true, |seen| {
-                    seen.path()
-                        .ends_with("/messages")
-                        .then(|| Answer::json(200, json!({"items": []})))
-                }),
-                true,
-            );
+            let on = serve(testing::world(true, |seen| {
+                seen.path()
+                    .ends_with("/messages")
+                    .then(|| Answer::json(200, json!({"items": []})))
+            }));
             let second = testing::second_route(&on.world);
             let archive = on.get(&format!("/api/{second}/archive")).await;
             assert_eq!(
@@ -2049,7 +2213,7 @@ mod served {
     fn test_dot_sign_in_native_routes_require_the_process_secret() {
         let rt = runtime();
         rt.block_on(async {
-            let on = serve(testing::world(false, |_| None), true);
+            let on = serve(testing::world(false, |_| None));
             for step in NATIVE {
                 for key in [None, Some("wrong"), Some("")] {
                     let got = on.native_with(step, json!({}), key).await;
@@ -2082,7 +2246,7 @@ mod served {
     fn local_offers_only_a_sign_in_that_is_not_linked() {
         let rt = runtime();
         rt.block_on(async {
-            let on = serve(testing::world(false, |_| None), true);
+            let on = serve(testing::world(false, |_| None));
             assert_eq!(on.native("local", json!({})).await.json(), json!({}));
             write_codex_auth(&on.world, &third_access());
             assert_eq!(
@@ -2106,7 +2270,7 @@ mod served {
     fn import_signs_in_with_the_mac_and_records_it() {
         let rt = runtime();
         rt.block_on(async {
-            let on = serve(testing::world(false, |seen| third_dot(seen, true)), true);
+            let on = serve(testing::world(false, |seen| third_dot(seen, true)));
             let refused = on.native("import", json!({})).await;
             assert_eq!(refused.error(), (400, NO_LOCAL.into()));
             write_codex_auth(&on.world, &third_access());
@@ -2202,7 +2366,7 @@ mod served {
         let steps = device();
         let answer = steps.clone();
         let world = testing::world(false, move |seen| device_answer(&answer, seen, has_dot));
-        (serve(world, true), steps)
+        (serve(world), steps)
     }
 
     #[test]
@@ -2367,7 +2531,7 @@ mod served {
     fn the_chatgpt_window_holds_off_other_sign_ins_and_links_a_web_account() {
         let rt = runtime();
         rt.block_on(async {
-            let on = serve(testing::world(false, |seen| third_dot(seen, true)), true);
+            let on = serve(testing::world(false, |seen| third_dot(seen, true)));
             write_codex_auth(&on.world, &third_access());
             let no_window = on
                 .native(
@@ -2452,7 +2616,7 @@ mod served {
     fn a_new_sign_in_clears_an_account_that_needed_signing_in() {
         let rt = runtime();
         rt.block_on(async {
-            let on = serve(testing::world(false, first_again), true);
+            let on = serve(testing::world(false, first_again));
             let login = on.world.logins[0].clone();
             let _ = on
                 .world
@@ -2531,7 +2695,6 @@ mod served {
                         _ => return None,
                     })
                 }),
-                true,
             );
             assert_eq!(
                 on.get("/api/dot/working-status").await.json(),
@@ -2575,7 +2738,7 @@ mod served {
     fn failed_pause_and_status_reads_fall_back_as_python_does() {
         let rt = runtime();
         rt.block_on(async {
-            let on = serve(testing::world(false, |_| None), true);
+            let on = serve(testing::world(false, |_| None));
             assert_eq!(on.get("/api/dot/working-status").await.json(), json!({}));
             assert_eq!(
                 on.post("/api/dot/computer/wake", json!({})).await.json(),
@@ -2606,28 +2769,23 @@ mod served {
             )));
             let statuses = Arc::new(AtomicUsize::new(0));
             let (p, v, count) = (primary.clone(), viewer.clone(), statuses.clone());
-            let on = serve(
-                testing::world(false, move |seen| match seen.path() {
-                    "/backend-api/tbo/primary" => Some(p.lock().unwrap().clone()),
-                    "/backend-api/tbo/aeon-A/environment/status" => {
-                        let n = count.fetch_add(1, Ordering::SeqCst);
-                        let state = if n == 0 {
-                            "offline"
-                        } else if n == 1 {
-                            "starting"
-                        } else {
-                            "connected"
-                        };
-                        Some(Answer::json(200, json!({"status": state})))
-                    }
-                    "/backend-api/tbo/aeon-A/environment/wake" => {
-                        Some(Answer::json(200, json!({})))
-                    }
-                    "/realtime/cua" => Some(v.lock().unwrap().clone()),
-                    _ => None,
-                }),
-                true,
-            );
+            let on = serve(testing::world(false, move |seen| match seen.path() {
+                "/backend-api/tbo/primary" => Some(p.lock().unwrap().clone()),
+                "/backend-api/tbo/aeon-A/environment/status" => {
+                    let n = count.fetch_add(1, Ordering::SeqCst);
+                    let state = if n == 0 {
+                        "offline"
+                    } else if n == 1 {
+                        "starting"
+                    } else {
+                        "connected"
+                    };
+                    Some(Answer::json(200, json!({"status": state})))
+                }
+                "/backend-api/tbo/aeon-A/environment/wake" => Some(Answer::json(200, json!({}))),
+                "/realtime/cua" => Some(v.lock().unwrap().clone()),
+                _ => None,
+            }));
             for (body, text) in [
                 (json!({}), features::BROWSER_OFFER),
                 (json!({"offer": 5}), features::BROWSER_OFFER),
@@ -2722,7 +2880,6 @@ mod served {
                     }
                     _ => None,
                 }),
-                true,
             );
             for (step, body, text) in [
                 ("start", json!({}), features::CALL_OFFER),
@@ -2815,7 +2972,7 @@ mod served {
                     ("webview/assets/alfred.0123456789.png", &portrait),
                 ],
             );
-            let on = serve(world, true);
+            let on = serve(world);
             let read = on.get("/api/dot/profile").await;
             assert_eq!(
                 (read.status, read.json()),
@@ -2886,7 +3043,7 @@ mod served {
     fn pictures_need_the_current_key_and_a_kept_character() {
         let rt = runtime();
         rt.block_on(async {
-            let on = serve(testing::world(false, |_| None), true);
+            let on = serve(testing::world(false, |_| None));
             let avatar = on.get(&format!("/api/dot/avatar/{}", "ab".repeat(32))).await;
             assert_eq!(avatar.error(), (404, NO_AVATAR.into()));
             let kept = on.get("/api/dot/kept-character").await;
@@ -2918,12 +3075,9 @@ mod served {
                 json!({"text": "  hello there "}),
             )));
             let a = answers.clone();
-            let on = serve(
-                testing::world(false, move |seen| {
-                    (seen.path() == "/backend-api/transcribe").then(|| a.lock().unwrap().clone())
-                }),
-                true,
-            );
+            let on = serve(testing::world(false, move |seen| {
+                (seen.path() == "/backend-api/transcribe").then(|| a.lock().unwrap().clone())
+            }));
             use base64::Engine;
             let wav = base64::engine::general_purpose::STANDARD.encode(b"RIFF....WAVE");
             for (body, status, text) in [
@@ -3016,7 +3170,7 @@ mod served {
     fn transcription_without_a_dot_account_says_so() {
         let rt = runtime();
         rt.block_on(async {
-            let on = serve(testing::world(false, |_| None), true);
+            let on = serve(testing::world(false, |_| None));
             on.post("/api/dot/accounts/dot/remove", json!({})).await;
             use base64::Engine;
             let wav = base64::engine::general_purpose::STANDARD.encode(b"RIFF");
@@ -3031,7 +3185,7 @@ mod served {
     fn a_bug_report_names_the_cores_ready_dots_to_agent_hub() {
         let rt = runtime();
         rt.block_on(async {
-            let on = serve(testing::world(true, |_| None), true);
+            let on = serve(testing::world(true, |_| None));
             on.get("/api/status").await;
             let report = on
                 .send(

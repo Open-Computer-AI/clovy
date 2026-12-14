@@ -361,7 +361,7 @@ class AgentHubTests(unittest.TestCase):
     def test_fo_sign_in_needs_the_desktop_secret(self):
         fo_client = Mock()
         fo_client.begin_login.return_value = 'https://login.wajo.ai/?x=1'
-        inbox = Inbox('http://127.0.0.1:4391', None, None, dot_native_key='native', fo=fo_client)
+        inbox = Inbox('http://127.0.0.1:4391', None, None, native_key='native', fo=fo_client)
         handler = self.handler(inbox, 'POST', '/api/fo/native/start', {'X-Mossline-Native': 'wrong'})
         with patch.object(handler, 'json') as reply:
             handler.route()
