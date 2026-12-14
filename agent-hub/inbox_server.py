@@ -435,6 +435,8 @@ class Handler(BaseHTTPRequestHandler):
                         }
                         if is_index:
                             headers['Set_Cookie'] = f'inbox_session={self.inbox.session}; HttpOnly; SameSite=Lax; Path=/'
+                        # The core serves the Grok computer viewer on localhost:<public port>.
+                        port = urlsplit(self.inbox.origin).port
                         frame_src = f"'self' http://localhost:{port}" if port else "'self'"
                         csp = (
                             "default-src 'self'; script-src 'self' 'unsafe-inline'; "

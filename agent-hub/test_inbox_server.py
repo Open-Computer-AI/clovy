@@ -102,6 +102,24 @@ class InboxTests(unittest.TestCase):
                         self.assertIn("connect-src 'self' wss://api.x.ai", response.call_args.kwargs['csp'])
             provider.assert_not_called()
 
+    def test_the_built_window_is_served_from_the_static_dir(self):
+        # Every packaged build passes --static-dir; loading / must serve dist/index.html.
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, 'index.html').write_text('<!doctype html><div id="root"></div>')
+            inbox = Inbox('http://127.0.0.1:4391', static_dir=folder)
+            handler = Handler.__new__(Handler)
+            handler.server = type('Server', (), {'inbox': inbox})()
+            handler.command = 'GET'
+            handler.headers = {'Host': '127.0.0.1:4391'}
+            handler.path = '/'
+            with patch.object(handler, 'respond') as response:
+                handler.route()
+            code, kind, body = response.call_args.args
+            self.assertEqual(code, 200)
+            self.assertIn(b'id="root"', body)
+            self.assertIn("frame-src 'self' http://localhost:4391;", response.call_args.kwargs['csp'])
+
     def test_behind_clovys_core_it_also_answers_its_own_private_address(self):
         inbox = Inbox('http://127.0.0.1:4391', internal_host='127.0.0.1:4393')
         handler = Handler.__new__(Handler)
