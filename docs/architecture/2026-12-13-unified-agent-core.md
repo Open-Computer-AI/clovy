@@ -334,6 +334,15 @@ uncommitted sits under `desktop/src/<stage>/`; gate it before committing.
   read as before; no user data is removed. Checked in the dev app with no switch: Slack
   ready and live from the core, 30 threads, every connection as before. No runtime
   removed, so no release of its own. Next: iMessage (stage 3), batch B.
+- iMessage behind `CLOVY_IMESSAGE_CORE` (`26a465fb`): checked live 2026-12-14: Agent Hub
+  without `--mac-messages`; Instinct, Fo and Boardy Connected from the core with 100
+  messages each; every listed attachment served (a HEIC photo and two PDFs as JPEGs
+  through `sips`, PNGs byte for byte, as Agent Hub did); a test iMessage to Fo sent by
+  the core's own `osascript` with no new permission prompt, and Fo's reply read back
+  from `chat.db` within 20 s; the bug report lists Instinct and Boardy from the new
+  header. Not exercised live: turning Full Disk Access off and on, re-linking a chat
+  (it rewrites the user's links file). Next: delete Agent Hub's iMessage code and the
+  switch.
 
 ## 6. Risks and open questions
 
