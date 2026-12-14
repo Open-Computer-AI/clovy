@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { cp, mkdir, access } from "node:fs/promises";
+import { cp, mkdir, access, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -99,6 +99,9 @@ async function run() {
   await checkPort(4391);
   if (!process.argv.includes("--browser")) {
     await mkdir(scratch, { recursive: true });
+    // A copy only adds files: clear the staged source so a moved or deleted
+    // module (slack.rs becoming slack/mod.rs) cannot linger and break the build.
+    await rm(join(scratch, "src"), { recursive: true, force: true });
     await cp(join(root, "desktop"), scratch, { recursive: true });
     const lock = join(scratch, "Cargo.lock");
     try {
