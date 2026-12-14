@@ -328,6 +328,12 @@ uncommitted sits under `desktop/src/<stage>/`; gate it before committing.
   DM was sent, shown as yours, and came back as two feed events (the send and the
   core's own socket), as with Agent Hub; the window's Slack unread count came from
   the core. Next: delete Agent Hub's Slack code and the switch.
+- Slack stage (stage 2): done. The core is the only Slack path; the `CLOVY_SLACK_CORE`
+  switch, Agent Hub's `--no-slack` flag, `slack_direct.py`, its tests and the core's
+  `/api/core/slack/watch` route are deleted (about 1,240 lines). The saved connection is
+  read as before; no user data is removed. Checked in the dev app with no switch: Slack
+  ready and live from the core, 30 threads, every connection as before. No runtime
+  removed, so no release of its own. Next: iMessage (stage 3), batch B.
 
 ## 6. Risks and open questions
 

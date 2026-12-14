@@ -30,7 +30,7 @@ Clovy's Rust core (`desktop/src/dot/`) serves ChatGPT Dot itself, talking to Cha
 
 The core (`desktop/src/fo/`) also serves Fo through your Fo account (Wajo), reading the Fo sign-ins and chat data Agent Hub kept, so nobody signs in again. Agent Hub keeps only the iMessage Fo.
 
-The core (`desktop/src/grok/`) serves Grok too, with the Grok Bot app's existing sign-in. It matches the exact existing bot named Grok Bot and sends and reads by its resolved ID. Set `AGENT_HUB_GROK_AGENT` to select a different exact bot name or ID. Slack's live updates come from the core's Socket Mode websocket; Agent Hub keeps the rest of Slack.
+The core (`desktop/src/grok/`) serves Grok too, with the Grok Bot app's existing sign-in. It matches the exact existing bot named Grok Bot and sends and reads by its resolved ID. Set `AGENT_HUB_GROK_AGENT` to select a different exact bot name or ID. The core (`desktop/src/slack/`) serves all of Slack too, with the connection Agent Hub kept, so nobody connects again.
 
 ## Connector and packaging gates
 

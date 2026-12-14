@@ -393,16 +393,8 @@ mod tests {
             Some(NATIVE_KEY.into()),
         );
         let fo = FoCore::new(world.fo.clone(), dot.clone());
-        crate::core::start_with(
-            listener,
-            hub_port,
-            dot,
-            None,
-            Some(fo),
-            None,
-            crate::slack::SlackCore::idle(),
-        )
-        .unwrap();
+        let slack = crate::slack::routes::idle(&dot);
+        crate::core::start_with(listener, hub_port, dot, None, Some(fo), slack).unwrap();
         Served {
             port,
             hub,

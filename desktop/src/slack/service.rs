@@ -312,7 +312,6 @@ pub mod testing {
             silence: Duration::from_secs(5),
             first_backoff: Duration::from_millis(20),
             most_backoff: Duration::from_millis(100),
-            keepalive: Duration::from_millis(100),
         }
     }
 

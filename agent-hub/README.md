@@ -19,9 +19,9 @@ Open `http://127.0.0.1:4391/`. Use **Connections → Authorize Beeper** with Bee
 
 Grok is not part of Agent Hub either. Clovy's Rust core (`desktop/src/grok/`) serves every Grok route, including voice calls, files, profiles and sign-in, with the Grok Bot app's existing sign-in. This page's Grok voice script (`grok_voice.js`) talks to those core routes. Agent Hub's only Grok input is the `X-Clovy-Grok-Ready` count the core adds to bug report requests.
 
-## Slack live updates
+## Slack
 
-Agent Hub owns the Slack connection, history and sends. Clovy's core runs the Socket Mode websocket: Agent Hub starts it with `POST /api/core/slack/watch` on the core's address and reads one JSON event per line back (`slack_direct.py`).
+Slack is not part of Agent Hub. Clovy's Rust core (`desktop/src/slack/`) serves every Slack route and runs the Socket Mode websocket, and reads the connection Agent Hub kept before (the Keychain item, or its file off macOS), so nobody connects again. Agent Hub has no Slack routes, socket or bridge entry.
 
 The service binds to loopback. It keeps Beeper approval and the Fo lookup in memory for the local session. **Disconnect Beeper** removes the local API approval without disconnecting iMessage from Beeper. Existing conversation history stays with the source connectors. This local version depends on Beeper and Apple Messages for iMessage.
 

@@ -202,16 +202,9 @@ class InboxTests(unittest.TestCase):
         # /api/bridges has no Fo entry.
         self.assertNotIn('fo', inbox.hub.snapshot()['bridges'])
 
-    def test_no_slack_leaves_every_slack_route_to_clovys_core_and_changes_nothing_else(self):
-        import inbox_server
-        with patch.object(inbox_server, 'SlackDirect') as direct:
-            self.assertIsNone(inbox_server.make_slack('native', '127.0.0.1:4391', no_slack=True))
-            direct.assert_not_called()
-            self.assertIs(inbox_server.make_slack('native', '127.0.0.1:4391'), direct.return_value)
-            direct.assert_called_once_with(core='127.0.0.1:4391', key='native')
-            self.assertIsNone(inbox_server.make_slack(None, None))
+    def test_every_slack_route_is_left_to_clovys_core_and_changes_nothing_else(self):
         inbox = Inbox('http://127.0.0.1:4391', internal_host='127.0.0.1:4393',
-                      native_key='native', slack=None)
+                      native_key='native')
         handler = Handler.__new__(Handler)
         handler.server = type('Server', (), {'inbox': inbox})()
         for command, path in [('GET', '/api/slack/status'), ('POST', '/api/slack/connect'),
@@ -240,9 +233,7 @@ class InboxTests(unittest.TestCase):
         with patch.object(handler, 'json') as reply:
             handler.route()
         self.assertEqual(reply.call_args.args[0][0]['text'], 'Hi')
-        # Without the flag, a Slack connector exists and its status is on /api/bridges.
-        with_slack = Inbox('http://127.0.0.1:4391', slack=MagicMock())
-        self.assertIn('slack', with_slack.hub.snapshot()['bridges'])
+        # /api/bridges has no Slack entry.
         self.assertNotIn('slack', inbox.hub.snapshot()['bridges'])
 
     def test_every_dot_route_and_status_is_left_to_clovys_core(self):

@@ -21,7 +21,6 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 import bug_report
 from bridge_core import BridgeHub, HttpPoolError, SHARED_HTTP_POOL
 from messages_mac import MacMessages, MessagesError
-from slack_direct import MANIFEST as SLACK_MANIFEST, TIMESTAMP as SLACK_TIMESTAMP, SlackDirect, SlackError
 
 
 ROOT = Path(__file__).resolve().parent
@@ -111,7 +110,7 @@ STATIC_MIME = {
 
 
 class Inbox:
-    def __init__(self, origin, frontend_origin=None, mac_messages=None, native_key=None, slack=None,
+    def __init__(self, origin, frontend_origin=None, mac_messages=None, native_key=None,
                  open_url=None, static_dir=None, internal_host=None):
         self.origin = origin
         # Behind Clovy's core the window uses `origin`, and the core reaches this
@@ -124,7 +123,6 @@ class Inbox:
         self.mac_messages = mac_messages
         # The process secret the desktop shell sends with its sign-in steps.
         self.native_key = native_key
-        self.slack = slack
         self.session = secrets.token_urlsafe(32)
         self.token = None
         self.client_id = None
@@ -136,13 +134,6 @@ class Inbox:
         self.lock = threading.RLock()
         self.status_lock = threading.Lock()
         self.hub = BridgeHub()
-        if slack:
-            slack.on_change = lambda event: self.hub.events.publish('slack', {'thread': event.get('thread')})
-            self.hub.register(
-                'slack', 'slack-socket-mode', ('threads', 'realtime'),
-                slack.status,
-                slack.stop,
-            )
         if mac_messages:
             self.hub.register(
                 'imessage', 'apple-messages-sqlite', ('chat', 'attachments', 'tapbacks'),
@@ -469,43 +460,6 @@ class Handler(BaseHTTPRequestHandler):
                 raise InboxError('Open Clovy to start a local session.', 403)
             if self.command == 'POST' and self.headers.get('Origin') not in self.inbox.write_origins:
                 raise InboxError('Send requests must come from Clovy.', 403)
-            slack = self.inbox.slack
-            if slack and url.path.startswith('/api/slack/'):
-                action = url.path.removeprefix('/api/slack/')
-                query = parse_qs(url.query)
-                cursor = query.get('cursor', [''])[0]
-                if len(cursor) > 512:
-                    raise InboxError('Invalid Slack history cursor.', 400)
-                if self.command == 'GET' and action == 'status':
-                    self.json({**slack.status(), 'manifest': SLACK_MANIFEST})
-                    return
-                if self.command == 'POST' and action == 'connect':
-                    self.json(slack.connect(self.read_body()))
-                    return
-                if self.command == 'GET' and action == 'threads':
-                    self.json(slack.threads(cursor))
-                    return
-                if self.command == 'GET' and action == 'updates':
-                    since = query.get('after', ['0'])[0]
-                    if not re.fullmatch(r'[0-9]{1,16}', since):
-                        raise InboxError('Invalid Slack update cursor.', 400)
-                    self.json(slack.updates(int(since)))
-                    return
-                root = action.removeprefix('threads/')
-                compose_root = root.removesuffix('/composer')
-                if (self.command == 'GET' and action.startswith('threads/')
-                        and compose_root != root and SLACK_TIMESTAMP.fullmatch(compose_root)):
-                    self.json(slack.composer(compose_root))
-                    return
-                if action.startswith('threads/') and SLACK_TIMESTAMP.fullmatch(root):
-                    if self.command == 'GET':
-                        after = query.get('afterTs', [''])[0]
-                        if after and not SLACK_TIMESTAMP.fullmatch(after):
-                            raise InboxError('Invalid Slack message timestamp.', 400)
-                        self.json(slack.thread(root, cursor, after))
-                    else:
-                        self.json(slack.send(root, self.read_body().get('text')))
-                    return
             if self.command == 'POST' and url.path == '/api/system/full-disk-access':
                 self.read_body()
                 if sys.platform != 'darwin':
@@ -603,7 +557,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json({'error': 'This inbox route does not exist.'}, 404)
         except (BrokenPipeError, ConnectionResetError):
             pass
-        except (InboxError, SlackError) as error:
+        except InboxError as error:
             self.json({'error': str(error)}, error.status)
         except MessagesError as error:
             self.json({'error': str(error)}, 409)
@@ -668,12 +622,6 @@ class InboxServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def make_slack(native_key, core, no_slack=False):
-    """Slack's connector, or none: with `--no-slack` (CLOVY_SLACK_CORE=1) Clovy's core serves
-    Slack, so nothing here may open a second socket or answer its routes."""
-    return SlackDirect(core=core, key=native_key) if native_key and not no_slack else None
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=4391)
@@ -682,16 +630,11 @@ def main():
     parser.add_argument('--frontend-origin', help='Allow writes from one additional loopback frontend origin.')
     parser.add_argument('--mac-messages', action='store_true', help='Use local Apple Messages for Instinct and Fo.')
     parser.add_argument('--static-dir', help='Serve a built frontend dist/ directory on the same origin.')
-    parser.add_argument('--no-slack', action='store_true',
-                        help="Leave all of Slack to Clovy's core: no Slack routes and no socket here.")
     parser.add_argument('--watch-stdin', action='store_true', help='Shut down when stdin reaches EOF (parent exited).')
     args = parser.parse_args()
     if args.frontend_origin and not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}', args.frontend_origin):
         parser.error('The frontend origin must be an exact http://127.0.0.1:PORT origin.')
     native_key = os.getenv('MOSS_DOT_NATIVE_KEY')
-    # Clovy's core runs Slack's live socket; it serves the window on the public port.
-    core = f'127.0.0.1:{args.public_port}' if args.public_port else None
-    slack = make_slack(native_key, core, args.no_slack)
     stopping = threading.Event()
     server_ref = [None]
 
@@ -711,13 +654,11 @@ def main():
         server_ref[0] = server
         inbox = Inbox(
             f'http://127.0.0.1:{args.public_port or server.server_port}', args.frontend_origin,
-            MacMessages() if args.mac_messages else None, native_key, slack,
+            MacMessages() if args.mac_messages else None, native_key,
             static_dir=args.static_dir,
             internal_host=f'127.0.0.1:{server.server_port}' if args.public_port else None,
         )
         server.inbox = inbox
-        if slack:
-            slack.start()
         if args.watch_stdin:
             def watch_parent():
                 try:

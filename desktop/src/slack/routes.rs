@@ -1,7 +1,6 @@
 //! The window's Slack routes, `/api/slack/*`, answered by the core with Agent Hub's request
-//! rules (shared with Dot), limits, status codes and texts. Agent Hub's `SlackDirect` took
-//! these routes before; with `CLOVY_SLACK_CORE=1` it is not started and these are the only
-//! ones.
+//! rules (shared with Dot), limits, status codes and texts. Agent Hub's `SlackDirect` served
+//! these routes before; the core is now the only Slack path.
 //!
 //! Every path under `/api/slack/` goes through the gate and the cursor check first, as it
 //! did in Agent Hub, and what matches no route is Agent Hub's own 404.
@@ -153,6 +152,16 @@ impl SlackRoutes {
     }
 }
 
+/// Slack's routes over a fake Slack with no connection, for tests of the rest of the core.
+#[cfg(test)]
+pub fn idle(dot: &Arc<DotCore>) -> Arc<SlackRoutes> {
+    let world =
+        crate::slack::service::testing::world(None, std::time::Duration::from_secs(1), |_| {
+            crate::dot::fake::Reply::json(200, serde_json::json!({"ok": false}))
+        });
+    SlackRoutes::new(world.slack.clone(), dot.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,12 +190,7 @@ mod tests {
         }
         assert!(!claims(&Method::PUT, "/api/slack/status"));
         assert!(!claims(&Method::DELETE, "/api/slack/status"));
-        for path in [
-            "/api/slack",
-            "/api/slackx/status",
-            "/api/core/slack/watch",
-            "/api/status",
-        ] {
+        for path in ["/api/slack", "/api/slackx/status", "/api/status"] {
             assert!(!claims(&Method::GET, path), "{path}");
         }
     }
@@ -294,16 +298,7 @@ mod tests {
         let dot_world = crate::dot::service::testing::world(false, |_| None);
         let dot = DotCore::new(dot_world.service.clone(), Vec::new(), None);
         let routes = SlackRoutes::new(world.slack.clone(), dot.clone());
-        crate::core::start_with(
-            listener,
-            hub_port,
-            dot,
-            None,
-            None,
-            Some(routes),
-            crate::slack::SlackCore::idle(),
-        )
-        .unwrap();
+        crate::core::start_with(listener, hub_port, dot, None, None, routes).unwrap();
         Served {
             port,
             hub,

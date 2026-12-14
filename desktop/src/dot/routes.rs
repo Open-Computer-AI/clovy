@@ -1566,16 +1566,8 @@ mod served {
             vec!["http://127.0.0.1:1421".into()],
             Some(NATIVE_KEY.into()),
         );
-        crate::core::start_with(
-            listener,
-            hub_port,
-            core,
-            None,
-            None,
-            None,
-            crate::slack::SlackCore::idle(),
-        )
-        .unwrap();
+        let slack = crate::slack::routes::idle(&core);
+        crate::core::start_with(listener, hub_port, core, None, None, slack).unwrap();
         Served {
             port,
             hub,
