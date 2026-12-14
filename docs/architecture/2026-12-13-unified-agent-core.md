@@ -300,6 +300,9 @@ stops and the user decides.
   stage 2. Checked live: no Node process under Clovy, every connection as
   before, Grok served by the core, Slack `live: true`, and a test reply in the
   Instinct DM came back as a socket event.
+  Packaged app: only the app and Python run; Grok, Dot and Slack work; quit
+  leaves nothing. macOS dmg 99 MiB to 57 MiB. Released as 0.2.6. Next: Fo
+  (stage 1).
 
 ## 6. Risks and open questions
 
