@@ -264,6 +264,16 @@ stops and the user decides.
   answers 200 with `accessToken` and a rotated `sessionToken`, no browser
   challenge, so the core can renew those four itself and nobody signs in
   again. The core imports them once from `bridge.db` and owns renewal after.
+- Dot, core behind `CLOVY_DOT_CORE` (`fc4328c3`, `27b6e616`, `e58e60e4`),
+  checked live 2026-12-14 with the switch on: no Synapse or Go bridge running;
+  the same four Dots connected and the same two asking to sign in as before;
+  live and older messages load for all four (the first run found ChatGPT
+  refuses pages over 32, fixed); a test message and a test file reached a Dot
+  and the live feed reported them; the file downloaded back byte-identical.
+  Not checkable live: answering a card (no Dot opened one), and a Dot's reply
+  (these Dots had not answered recent messages before the switch either).
+  Bundle baseline (v0.2.4): app.tar.gz 128 MiB, dmg 188 MiB, amd64 AppImage
+  211 MiB, amd64 deb 181 MiB.
 
 ## 6. Risks and open questions
 
