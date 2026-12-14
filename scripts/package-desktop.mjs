@@ -10,7 +10,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import {
   access,
-  chmod,
   cp,
   mkdir,
   readdir,
@@ -235,9 +234,8 @@ async function main() {
   await copyCleanAgentHub(join(root, "agent-hub"), join(stage, "resources", "agent-hub"));
   await cp(join(root, "dist"), join(stage, "resources", "dist"), { recursive: true });
 
-  // Bundle the local Grok Bot runtime (grokbot) when present so fresh machines
-  // work out of the box without manual runtime setup. Dot needs no runtime: it
-  // lives in Clovy's core.
+  // Where the portable Python comes from. Dot, Grok and Slack's live socket need no
+  // runtime: they live in Clovy's core.
   const defaultRuntimeSources =
     process.platform === "darwin"
       ? [
@@ -260,28 +258,6 @@ async function main() {
   }
   const runtimeDest = join(stage, "resources", "runtime");
   let hasBundledRuntime = false;
-  for (const item of ["grokbot"]) {
-    const srcPath = join(runtimeSource, item);
-    try {
-      await access(srcPath);
-      await mkdir(runtimeDest, { recursive: true });
-      const destPath = join(runtimeDest, item);
-      await cp(srcPath, destPath, { recursive: true });
-      if (item === "grokbot") {
-        const binPath = join(destPath, "node_modules", ".bin", "grokbot");
-        await rm(binPath, { force: true });
-        await writeFile(
-          binPath,
-          '#!/bin/sh\nexec node "$(dirname "$0")/../grokbotagent-cli/dist/cli.js" "$@"\n',
-          "utf8",
-        );
-        await chmod(binPath, 0o755);
-      }
-      hasBundledRuntime = true;
-    } catch {
-      /* Optional runtime not present on this build host. */
-    }
-  }
 
   // Bundle a portable standalone Python 3.13 on macOS so fresh machines can run
   // Agent Hub out of the box.
@@ -309,29 +285,6 @@ async function main() {
       hasBundledRuntime = true;
     } catch (err) {
       console.warn("Skipping portable Python bundle:", err instanceof Error ? err.message : err);
-    }
-
-    // Bundle standalone `node` binary as a fallback (placed at the end of PATH)
-    // so Grok Bot & Slack live socket work on fresh Macs without Node installed.
-    // Prefer the slimmer arch-specific runtimeSource/bin/node (~108 MB) over
-    // a fat universal host node binary (~233 MB) when available.
-    try {
-      const nodeBinDir = join(runtimeDest, "bin");
-      await mkdir(nodeBinDir, { recursive: true });
-      const nodeDest = join(nodeBinDir, "node");
-      const prebundledNode = join(runtimeSource, "bin", "node");
-      let nodeSrc = process.execPath;
-      try {
-        await access(prebundledNode);
-        nodeSrc = prebundledNode;
-      } catch {
-        /* Fall back to host process.execPath. */
-      }
-      await cp(nodeSrc, nodeDest);
-      await chmod(nodeDest, 0o755);
-      hasBundledRuntime = true;
-    } catch (err) {
-      console.warn("Skipping fallback node binary:", err instanceof Error ? err.message : err);
     }
   }
 

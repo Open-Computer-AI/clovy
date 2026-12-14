@@ -181,7 +181,7 @@ class RouteTests(unittest.TestCase):
 
     def test_rejects_blank_text_and_bad_types_without_dropping_the_connection(self):
         opened = MagicMock()
-        inbox = Inbox('http://127.0.0.1:4391', None, None, open_url=opened)
+        inbox = Inbox('http://127.0.0.1:4391', open_url=opened)
         for body in ({'text': '   ', 'agent': 'Dot'}, {'text': 'Hi', 'agent': 5}, {'text': 7},
                      {'text': 'Hi', 'agent': 'Anything I like'}, {'text': 'Hi', 'agent': ['Dot']}):
             reply = self.post(inbox, body)
@@ -190,7 +190,7 @@ class RouteTests(unittest.TestCase):
 
     def test_opens_the_fixed_repo_and_ignores_a_url_in_the_request(self):
         opened = MagicMock()
-        inbox = Inbox('http://127.0.0.1:4391', None, None, open_url=opened)
+        inbox = Inbox('http://127.0.0.1:4391', open_url=opened)
         reply = self.post(inbox, {'text': 'Broken', 'agent': 'Dot', 'details': True, 'version': '0.2.0',
                                   'commit': 'abc', 'url': 'https://evil.example/', 'repo': 'someone/else'})
         self.assertEqual(reply.call_args.args, ({'opened': True},))
@@ -198,7 +198,7 @@ class RouteTests(unittest.TestCase):
         self.assertTrue(opened.call_args.args[0].startswith(f'https://github.com/{REPO}/issues/new?'))
 
     def test_details_route_previews_what_would_be_sent(self):
-        inbox = Inbox('http://127.0.0.1:4391', None, None)
+        inbox = Inbox('http://127.0.0.1:4391')
         handler = self.handler(inbox, 'GET', '/api/report-bug/details?version=0.2.0&commit=abc')
         with patch.object(handler, 'json') as reply, patch.object(Inbox, 'connections', return_value={'statuses': {}}):
             handler.route()
@@ -208,10 +208,11 @@ class RouteTests(unittest.TestCase):
 
 
     def test_the_report_counts_the_dots_clovy_core_names(self):
-        inbox = Inbox('http://127.0.0.1:4391', None, None)
-        found = {'statuses': {'grok': {'ready': True}}}
-        for header, agents in (('2', ['Dot ×2', 'Grok ×1']), ('0', ['Grok ×1']), ('x', ['Grok ×1']),
-                               ('65', ['Grok ×1']), (None, ['Grok ×1'])):
+        inbox = Inbox('http://127.0.0.1:4391')
+        found = {'statuses': {'instinct': {'ready': True}}}
+        for header, agents in (('2', ['Dot ×2', 'Instinct (iMessage)']), ('0', ['Instinct (iMessage)']),
+                               ('x', ['Instinct (iMessage)']), ('65', ['Instinct (iMessage)']),
+                               (None, ['Instinct (iMessage)'])):
             handler = self.handler(inbox, 'GET', '/api/report-bug/details')
             if header is not None:
                 handler.headers['X-Clovy-Dot-Ready'] = header
@@ -220,12 +221,12 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(reply.call_args.args[0]['agents'], agents, header)
 
     def test_the_report_counts_the_grok_bots_clovy_core_names(self):
-        # With CLOVY_GROK_CORE=1 the core serves Grok and names its ready bots; Agent
-        # Hub's own Grok entries are then not counted.
-        inbox = Inbox('http://127.0.0.1:4391', None, None)
-        found = {'statuses': {'grok': {'ready': True}, 'instinct': {'ready': True}}}
+        # The core serves Grok and names its ready bots: its header is the only source, and a
+        # Grok entry from anywhere else is not counted.
+        inbox = Inbox('http://127.0.0.1:4391')
+        found = {'statuses': {'grok': {'ready': True}, 'grok-abc': {'ready': True}, 'instinct': {'ready': True}}}
         for header, agents in (('3', ['Grok ×3', 'Instinct (iMessage)']), ('0', ['Instinct (iMessage)']),
-                               ('x', ['Instinct (iMessage)']), (None, ['Grok ×1', 'Instinct (iMessage)'])):
+                               ('x', ['Instinct (iMessage)']), (None, ['Instinct (iMessage)'])):
             handler = self.handler(inbox, 'GET', '/api/report-bug/details')
             if header is not None:
                 handler.headers['X-Clovy-Grok-Ready'] = header
@@ -235,7 +236,7 @@ class RouteTests(unittest.TestCase):
 
     def test_only_the_cores_header_counts_dots(self):
         # A Dot entry from anywhere else is not counted: the core's header is the only source.
-        inbox = Inbox('http://127.0.0.1:4391', None, None)
+        inbox = Inbox('http://127.0.0.1:4391')
         found = {'statuses': {'dot': {'ready': True}, 'dot-abc': {'ready': True}}}
         handler = self.handler(inbox, 'GET', '/api/report-bug/details')
         with patch.object(handler, 'json') as reply, patch.object(Inbox, 'connections', return_value=found):

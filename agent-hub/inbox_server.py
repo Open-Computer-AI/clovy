@@ -2,9 +2,6 @@
 
 import argparse
 import base64
-from datetime import datetime, timezone
-from email import policy
-from email.parser import BytesParser
 import hashlib
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,21 +10,16 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
-from uuid import uuid4
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit
-from urllib.request import Request, build_opener
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 import bug_report
-from bridge_core import BridgeHub, HttpPoolError, NoRedirect, NodeBridgeWorker, SHARED_HTTP_POOL
-from grok_nuncio import GrokError, INSTALLED, Nuncio, VOICE_TOOLS, cached_entry
-from grok_signin import GrokSignIn
+from bridge_core import BridgeHub, HttpPoolError, SHARED_HTTP_POOL
 from messages_mac import MacMessages, MessagesError
 from slack_direct import MANIFEST as SLACK_MANIFEST, TIMESTAMP as SLACK_TIMESTAMP, SlackDirect, SlackError
 from wajo_fo import CHAT_ROUTE as FO_CHAT, FoError, WajoFo
@@ -49,40 +41,11 @@ NAMES = {
     'fo': {'fo', 'fo by wajo', 'wajo fo', 'wajo'},
     'boardy': {'boardy', 'boardy boardman'},
 }
-AGENTS = (*NAMES, 'grok')
-# The largest file a Grok Bot takes; Clovy's core has the same limit for Dot.
-ATTACHMENT_LIMIT = 20 << 20
 # System Settings, Privacy and Security, Full Disk Access & Microphone.
 FULL_DISK_ACCESS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'
 MICROPHONE_ACCESS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'
 FO_PIN = re.compile(r'/api/fo/chats/fo-([A-Za-z0-9_-]{1,200})/pin')
 FO_REMOVE_ACCOUNT = re.compile(r'/api/fo/accounts/(primary|acct-[a-f0-9]{12})/remove')
-GROK_REMOVE_ACCOUNT = re.compile(r'/api/grok/accounts/(acct-[a-f0-9]{12})/remove')
-GROK_SIGN_IN_ROUTES = {('POST', '/api/grok/signin/start'): 'start',
-                       ('GET', '/api/grok/signin/status'): 'status',
-                       ('POST', '/api/grok/signin/open'): 'reopen',
-                       ('POST', '/api/grok/signin/cancel'): 'cancel',
-                       ('POST', '/api/grok/signin/signout'): 'sign_out',
-                       ('GET', '/api/grok/signin/account'): 'account',
-                       ('POST', '/api/grok/signin/check'): 'check'}
-GROK_ROUTE = re.compile(r'grok-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}')
-# What `--no-grok` turns away: every route that serves Grok's chats, accounts, sign-in or
-# features. Clovy's core answers all of them before they reach this service.
-NO_GROK_PATHS = re.compile(
-    r'/api/(?:grok/.*|messages/grok(?:-[0-9a-f-]{36})?|grok(?:-[0-9a-f-]{36})?/(?:history|card|file|profile))'
-)
-
-
-def is_grok_agent(value):
-    """True for 'grok' or a secondary Grok bot route; False for anything else, of any type."""
-    return isinstance(value, str) and (value == 'grok' or bool(GROK_ROUTE.fullmatch(value)))
-GROK_VIEWER_ROUTE = re.compile(r'/grok-viewer/([A-Za-z0-9_-]{32})/(index\.html|(?:core|vendor)/(?:[\w-]+/)*[\w.-]+\.(?:js|wasm))')
-NUNCIO_HEADER = re.compile(
-    r'^\[(?:Project: [^\]\r\n]+? · )?Runtime: [^·\]\r\n]+'
-    r'(?: · Session: [\w-]+:[^·\]\r\n]+)? · Job: [0-9a-fA-F]{8}\][ \t]'
-)
-
-
 class InboxError(Exception):
     def __init__(self, message, status=409):
         super().__init__(message)
@@ -131,124 +94,6 @@ def message(text, identifier, outgoing, timestamp):
     return {'text': text, 'id': identifier, 'self': outgoing, 'timestamp': timestamp}
 
 
-AUTOMATION_ACTIONS = {'created': 'Created', 'updated': 'Updated', 'deleted': 'Deleted',
-                      'disabled': 'Paused', 'enabled': 'Resumed'}
-
-
-POSITIONAL_CARDS = {'connector', 'scm-connect'}
-BOT_ROWS = {'reply', 'card', 'assistant-message'}
-
-
-def grok_event(row):
-    """Describe a transcript row that is not a chat message, or return None."""
-    if row['kind'] == 'card' and row.get('open'):
-        ask = row.get('ask')
-        if not isinstance(ask, dict) or not isinstance(ask.get('type'), str):
-            return None
-        return ask.get('prompt') or ask.get('title') or ask.get('text'), {**ask, 'type': 'ask', 'ask': ask['type']}
-    raw = row.get('raw') or {}
-    message = row.get('message') or {}
-    reply = row.get('reply') or {}
-    if reply.get('type') == 'attachment' and isinstance(reply.get('fileName'), str):
-        return reply['fileName'], {'type': 'file', 'name': reply['fileName']}
-    if row['kind'] == 'card' and isinstance(message.get('widget'), dict):
-        widget = message['widget']
-        prompt = widget.get('prompt')
-        if isinstance(prompt, str) and prompt:
-            options = [option['label'] for option in (widget.get('options') or [])
-                       if isinstance(option, dict) and isinstance(option.get('label'), str)]
-            return prompt, {'type': 'choice', 'prompt': prompt, 'options': options}
-    if row['kind'] == 'card' and isinstance(message.get('approval'), dict):
-        approval = message['approval']
-        title = approval.get('cardDescription')
-        if isinstance(title, str) and title:
-            return title, {'type': 'approval', 'title': title,
-                           'target': approval.get('cardTarget', ''), 'status': approval.get('status', '')}
-    if raw.get('kind') == 'voice-call' and isinstance(raw.get('call'), dict):
-        call = raw['call']
-        conversation = raw.get('conversation') if isinstance(raw.get('conversation'), dict) else {}
-        return 'Voice call', {'type': 'call', 'durationMs': call.get('durationMs', 0),
-                              'ending': call.get('ending', ''), 'turns': conversation.get('turns') or []}
-    if raw.get('kind') == 'event' and isinstance(raw.get('event'), dict):
-        ev = raw['event']
-        name = ev.get('automationName')
-        if isinstance(name, str) and name:
-            action = AUTOMATION_ACTIONS.get(ev.get('action'), 'Changed')
-            return f'{action} automation {name}', {'type': 'automation', 'action': action, 'name': name}
-    if raw.get('kind') == 'notice' and isinstance(raw.get('text'), str):
-        return raw['text'], {'type': 'notice'}
-    return None
-
-
-def grok_messages(entries, route=None):
-    rows = [row for row in map(cached_entry, entries) if row]
-    files, file_ids = {}, {}
-    for row in rows:
-        raw = row.get('raw') or {}
-        if raw.get('kind') == 'user-attachment':
-            key = raw.get('clientNonce') or row['entryId']
-            files.setdefault(key, []).append(raw['file_name'])
-            file_ids.setdefault(key, []).append(row['entryId'])
-    # A connector card never records that it closed: it passes once the bot posts again.
-    passed = {row['entryId'] for index, row in enumerate(rows)
-              if row['kind'] == 'card' and row.get('open') and row.get('cardType') in POSITIONAL_CARDS
-              and any(later['kind'] in BOT_ROWS for later in rows[index + 1:])}
-    claimed = {row.get('clientNonce') for row in rows if row['kind'] == 'user-message'}
-    output = []
-    for row in rows:
-        kind = row['kind']
-        raw_time = row.get('timestampMs')
-        timestamp = datetime.fromtimestamp(raw_time / 1000, timezone.utc).isoformat() if raw_time is not None else None
-        raw = row.get('raw') or {}
-        if raw.get('kind') == 'user-attachment':
-            key = raw.get('clientNonce') or row['entryId']
-            if key in claimed or file_ids.get(key, [None])[0] != row['entryId']:
-                continue  # Shown on its message, or with the first file of its batch.
-            names = files[key]
-            output.append({**message(names[0], row['entryId'], True, timestamp), 'seq': row.get('seq'),
-                           'attachment': True, 'attachmentName': names[0], 'attachmentNames': names,
-                           'attachmentIds': file_ids[key]})
-            continue
-        if row['entryId'] in passed:
-            continue
-        outgoing = kind == 'user-message' and not row.get('fromAgent')
-        text = row.get('content') if kind in {'user-message', 'assistant-message'} else (row.get('reply') or {}).get('content')
-        event = None if text else grok_event(row)
-        if event:
-            text, event = event
-        if not (isinstance(text, str) and text.strip()):
-            continue
-        item = message(text, row['entryId'], outgoing, timestamp)
-        if row.get('seq') is not None:
-            item['seq'] = row['seq']
-        if event:
-            item['event'] = event
-        for key, field in (('fromAgent', 'from'), ('toAgent', 'to')):
-            if row.get(key):
-                agent = row[key]
-                item[field] = {'id': route(agent['id']) if route else agent['id'], 'name': agent['name']}
-        if outgoing:
-            display_text = NUNCIO_HEADER.sub('', text, count=1)
-            if display_text and display_text != text:
-                item['displayText'] = display_text
-            if row.get('clientNonce'):
-                item['clientNonce'] = row['clientNonce']
-            nonce = row.get('clientNonce')
-            batch_names = list(files.get(nonce, []))
-            if batch_names:
-                names = batch_names
-            elif row.get('attachmentName'):
-                names = [row['attachmentName']]
-            else:
-                names = []
-            if names:
-                item.update(attachment=True, attachmentName=names[0], attachmentNames=names)
-                if len(file_ids.get(nonce, [])) == len(names):
-                    item['attachmentIds'] = file_ids[nonce]
-        output.append(item)
-    return output
-
-
 STATIC_MIME = {
     '.html': 'text/html; charset=utf-8',
     '.js': 'text/javascript; charset=utf-8',
@@ -269,13 +114,9 @@ STATIC_MIME = {
 
 
 class Inbox:
-    def __init__(self, origin, grokbot, grok_agent, frontend_origin=None, mac_messages=None,
-                 nuncio=None, native_key=None, slack=None, fo=None,
-                 grok_signin=None, open_url=None, static_dir=None, internal_host=None, no_grok=False):
+    def __init__(self, origin, frontend_origin=None, mac_messages=None, native_key=None, slack=None,
+                 fo=None, open_url=None, static_dir=None, internal_host=None):
         self.origin = origin
-        # Behind Clovy's core with CLOVY_GROK_CORE=1 the core serves Grok itself: this
-        # service then has no Grok at all.
-        self.no_grok = no_grok
         # Behind Clovy's core the window uses `origin`, and the core reaches this
         # service on its own private loopback address. Both are accepted.
         self.hosts = {urlsplit(origin).netloc, internal_host} - {None}
@@ -283,11 +124,7 @@ class Inbox:
         self.open_url = open_url or (lambda url: subprocess.run([opener, url], check=False, timeout=10))
         self.static_dir = Path(static_dir).resolve() if static_dir else None
         self.write_origins = {origin, frontend_origin} - {None}
-        self.grokbot = grokbot
-        self.grok_agent = grok_agent
         self.mac_messages = mac_messages
-        self.nuncio = nuncio
-        self.grok_signin = grok_signin
         # The process secret the desktop shell sends with its sign-in steps.
         self.native_key = native_key
         self.slack = slack
@@ -302,17 +139,7 @@ class Inbox:
         self.status_time = 0
         self.lock = threading.RLock()
         self.status_lock = threading.Lock()
-        self.grok_viewers = {}
-        self.grok_voice = None
-        self.grok_voice_attempt = 0
         self.hub = BridgeHub()
-        if nuncio:
-            nuncio.on_change = lambda route: self.hub.events.publish('grok', {'agent': route})
-            self.hub.register(
-                'grok', 'nuncio-rpc', ('chat', 'attachments', 'voice', 'computer', 'profiles', 'cards'),
-                lambda: {'bots': len(nuncio.bots), 'ready': bool(nuncio.agent)},
-                nuncio.stop,
-            )
         if fo:
             fo.on_change = self._on_fo_change
             self.hub.register(
@@ -340,161 +167,6 @@ class Inbox:
         with self.lock:
             self.status_cache = None
         self.hub.events.publish('status')
-
-    def start_grok_voice(self, route, *, voice=None, language=None):
-        if not self.nuncio:
-            raise InboxError('Set up the signed-in Nuncio CLI first.')
-        # One call per Clovy session, and the newest start wins: a call whose
-        # page reloaded or was cancelled mid-connect never sends /end, so it
-        # must not block the next call until its credential expires.
-        with self.lock:
-            self.grok_voice_attempt += 1
-            attempt = self.grok_voice_attempt
-            self.grok_voice = None
-        kwargs = {}
-        if voice:
-            kwargs['voice'] = voice
-        if language:
-            kwargs['language'] = language
-        prepared = self.nuncio.voice_session(route, **kwargs)
-        credential = prepared['credential']
-        session = prepared['session']
-        agent = prepared['agentId']
-        expires_at = float(credential.get('expiresAtUnixSeconds', 0))
-        if (not isinstance(credential.get('clientSecret'), str) or not credential['clientSecret']
-                or not isinstance(credential.get('websocketUrl'), str)
-                or not isinstance(credential.get('model'), str) or expires_at <= time.time() + 5
-                or not isinstance(session.get('instructions'), str)
-                or not isinstance(session.get('tools'), list)):
-            raise InboxError('Grok did not return a usable voice session.', 502)
-        supported = {'end_the_call', *VOICE_TOOLS}
-        declarations = [tool for tool in session['tools'] if isinstance(tool, dict)
-                        and tool.get('name') in supported]
-        tools = {tool['name'] for tool in declarations if tool['name'] in VOICE_TOOLS}
-        instructions = session['instructions'].rstrip() + (
-            '\n\nUse only tools included in this voice session. Other native tools are unavailable.'
-        )
-        call_id = str(uuid4())
-        with self.nuncio.lock:
-            if agent not in self.nuncio.bots or self.nuncio.resolve(route) != agent:
-                raise InboxError('This bot changed while Grok voice was starting.', 409)
-        with self.lock:
-            if attempt != self.grok_voice_attempt:
-                raise InboxError('A newer Grok voice call replaced this one.', 409)
-            self.grok_voice = {
-                'agentId': agent, 'route': route, 'callId': call_id, 'expiresAt': expires_at,
-                'tools': tools, 'toolCalls': set(),
-            }
-        greeting = session.get('greeting')
-        grace = session.get('userFirstGraceMs')
-        return {
-            'callId': call_id,
-            'credential': credential,
-            'session': {
-                'instructions': instructions, 'tools': declarations,
-                **({'voice': session['voice']} if isinstance(session.get('voice'), str) else {}),
-                **({'greeting': greeting[:8000]} if isinstance(greeting, str) and greeting else {}),
-                **({'userFirstGraceMs': min(max(int(grace), 0), 10000)}
-                   if type(grace) in {int, float} else {}),
-            },
-        }
-
-    def grok_voice_tool(self, body):
-        call_id = body.get('callId')
-        tool_call_id = body.get('toolCallId')
-        name = body.get('name')
-        tool_input = body.get('input')
-        if (not isinstance(call_id, str) or not re.fullmatch(r'[0-9a-f-]{36}', call_id)
-                or not isinstance(tool_call_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,200}', tool_call_id)
-                or not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', name)
-                or not isinstance(tool_input, dict)
-                or len(json.dumps(tool_input, ensure_ascii=False).encode()) > 60000):
-            raise InboxError('The Grok voice tool request is invalid.', 400)
-        with self.lock:
-            active = self.grok_voice
-            if not active or time.time() >= active['expiresAt']:
-                self.grok_voice = None
-                raise InboxError('This Grok voice call has expired.', 409)
-            if call_id != active['callId']:
-                raise InboxError('This Grok voice call is no longer active.', 409)
-            if name not in active['tools']:
-                raise InboxError('Grok requested a tool that this bot did not declare.', 403)
-            if tool_call_id in active['toolCalls']:
-                raise InboxError('This Grok voice tool call was already handled.', 409)
-            if len(active['toolCalls']) >= 512:
-                raise InboxError('This Grok voice call has reached its tool limit.', 429)
-            active['toolCalls'].add(tool_call_id)
-            agent = active['agentId']
-        return self.nuncio.voice_tool(agent, call_id, name, tool_input)
-
-    def end_grok_voice(self, call_id):
-        if not isinstance(call_id, str):
-            raise InboxError('The Grok voice call ID is invalid.', 400)
-        with self.lock:
-            if self.grok_voice and secrets.compare_digest(self.grok_voice['callId'], call_id):
-                self.grok_voice = None
-        return {'ended': True}
-
-    def open_grok_computer(self):
-        viewer = self.nuncio.computer()
-        key = secrets.token_urlsafe(24)
-        with self.lock:
-            now = time.monotonic()
-            self.grok_viewers = {item: entry for item, entry in list(self.grok_viewers.items())[-7:]
-                                 if now < entry[0]}
-            self.grok_viewers[key] = (now + 300, viewer)
-        port = urlsplit(self.origin).port
-        # Serve the proxied VNC viewer on `localhost` rather than `127.0.0.1` so remote
-        # cursorvm JS cannot share Clovy's origin, cookies, or local write permissions.
-        return f'http://localhost:{port}/grok-viewer/{key}/index.html' if port else f'/grok-viewer/{key}/index.html'
-
-    def grok_computer_asset(self, key, path):
-        with self.lock:
-            entry = self.grok_viewers.get(key)
-        if not entry or time.monotonic() >= entry[0]:
-            raise InboxError('This Grok viewer has expired.', 404)
-        viewer = urlsplit(entry[1])
-        params = parse_qs(viewer.query)
-        if path == 'index.html':
-            socket = urlsplit(urljoin(viewer.geturl(), params['path'][0]))._replace(scheme='wss', fragment='')
-            # The isolated page keeps the upstream credential out of the Clovy interface.
-            address = json.dumps(socket.geturl()).replace('<', '\\u003c')
-            page = """<!doctype html><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Grok computer</title>
-<style>
-html,body,#desktop{width:100%;height:100%;margin:0;background:#171717}
-#status{position:absolute;inset:0;display:grid;place-items:center;font:14px system-ui;color:#eee;pointer-events:none}
-#status[hidden]{display:none}
-</style><div id="desktop"></div><div role="status" id="status">Connecting to Grok’s computer…</div>
-<script type="module">
-const status = document.getElementById("status");
-try {
-    status.textContent = "Loading Grok’s viewer…";
-    const {default: RFB} = await import("./core/rfb.js");
-    status.textContent = "Connecting to Grok’s computer…";
-    const rfb = new RFB(document.getElementById("desktop"), SOCKET, {shared: true});
-    rfb.viewOnly = true;
-    rfb.scaleViewport = true;
-    rfb.addEventListener("connect", () => { status.hidden = true; });
-    rfb.addEventListener("disconnect", () => {
-        status.textContent = "Grok’s computer disconnected. Go back to chat to reopen it.";
-        status.hidden = false;
-    });
-} catch {
-    status.textContent = "Could not load Grok’s viewer. Go back to chat to reopen it.";
-}
-</script>""".replace('SOCKET', address)
-            return 'text/html; charset=utf-8', page.encode()
-
-        source = urlsplit(urljoin(viewer.geturl(), path))
-        if source.netloc != viewer.netloc or source.scheme != 'https':
-            raise InboxError('Unknown Grok viewer asset.', 404)
-        source = source._replace(query=urlencode({'network_token': params['network_token'][0]}), fragment='')
-        with build_opener(NoRedirect()).open(source.geturl(), timeout=8) as response:
-            data = response.read((4 << 20) + 1)
-        if len(data) > 4 << 20:
-            raise InboxError('Grok viewer asset is too large.', 502)
-        return ('application/wasm' if path.endswith('.wasm') else 'text/javascript; charset=utf-8'), data
 
     def connect_url(self):
         state = secrets.token_urlsafe(24)
@@ -593,19 +265,6 @@ try {
                 token = self.token
             statuses = {agent: status('Connect Beeper', 'Open Connections to authorize Beeper Desktop.')
                         for agent in NAMES}
-            if not self.no_grok:
-                statuses['grok'] = status('Nuncio configured', ready=True) if self.grokbot else status('Set up Nuncio', 'Start the local service with a Nuncio CLI path to enable Grok Bot.')
-            grok_bots = []
-            if self.nuncio:
-                statuses['grok'] = status(*self.nuncio.connection(force))
-                grok_bots = self.nuncio.roster()
-                for bot in grok_bots:
-                    statuses[bot['id']] = {
-                        **status('Connected', 'Using your existing local Nuncio sign-in.', True),
-                        'feed': bool(self.nuncio.node),
-                    }
-                    if self.attachment_limit(bot['id']):
-                        statuses[bot['id']]['attachmentLimit'] = ATTACHMENT_LIMIT
             beeper_state = 'unauthorized'
             new_chats = {}
             if token:
@@ -656,8 +315,6 @@ try {
             result = {
                 'statuses': statuses,
                 'beeper': beeper_state,
-                'grokBots': grok_bots,
-                'grokAccounts': self.nuncio.accounts_summary() if self.nuncio else [],
             }
             with self.lock:
                 self.chats.clear()
@@ -666,34 +323,12 @@ try {
                 self.status_cache = result
             return result
 
-    def grok(self, command, *arguments, route='grok'):
-        if self.nuncio:
-            return self.nuncio.run(command, *arguments, route=route)
-        if not self.grokbot or route != 'grok':
-            raise InboxError('Set up the signed-in Nuncio CLI first.')
-        selector = ['--agent', self.grok_agent] if self.grok_agent else []
-        try:
-            completed = subprocess.run([self.grokbot, command, '--json', *selector, *arguments],
-                                       cwd=ROOT, capture_output=True, text=True, timeout=20, check=True)
-            return json.loads(completed.stdout)
-        except subprocess.TimeoutExpired as error:
-            action = 'Check the Grok conversation before retrying.' if command == 'send' else 'Try refreshing the conversation.'
-            raise InboxError('Nuncio timed out. ' + action, 504) from error
-        except (subprocess.CalledProcessError, OSError, ValueError) as error:
-            if command == 'send':
-                raise InboxError('Nuncio returned an error. Check the Grok conversation before retrying.', 502) from error
-            raise InboxError('Nuncio returned an error. Check its sign-in and Grok usage.', 502) from error
-
     def conversation(self, agent):
         fo_chat = self.fo and FO_CHAT.fullmatch(agent)
         if fo_chat:
             return self.fo.history(fo_chat[1])
         if self.mac_messages and agent in NAMES:
             return self.mac_messages.history(agent)
-        if agent == 'grok' or GROK_ROUTE.fullmatch(agent):
-            entries = self.nuncio.live_entries(agent) if self.nuncio else None
-            return grok_messages(self.grok('tail', '-n', '50', route=agent)['entries'] if entries is None else entries,
-                                 self.nuncio.route if self.nuncio else None)
         token, path = self.get_beeper_chat(agent)
         items = beeper(path, token=token)['items']
         return sorted((message(item['text'], item['id'], item.get('isSender', False), item.get('timestamp'))
@@ -710,15 +345,8 @@ try {
                 raise InboxError(connection['detail'] or 'The conversation is unavailable.')
             return self.token, '/v1/chats/' + quote(chat, safe='') + '/messages'
 
-    def attachment_limit(self, agent):
-        if self.nuncio and self.nuncio.node and (agent == 'grok' or GROK_ROUTE.fullmatch(agent)):
-            return ATTACHMENT_LIMIT
-        return 0
-
-    def send(self, agent, text, attachment=None):
-        if attachment and not self.attachment_limit(agent):
-            raise InboxError('This connection does not support sending attachments.', 415)
-        if not isinstance(text, str) or len(text.strip()) > 10000 or (not text.strip() and not attachment):
+    def send(self, agent, text):
+        if not isinstance(text, str) or len(text.strip()) > 10000 or not text.strip():
             raise InboxError('Enter a message between 1 and 10,000 characters.', 400)
         fo_chat = self.fo and FO_CHAT.fullmatch(agent)
         if fo_chat:
@@ -727,26 +355,14 @@ try {
         if self.mac_messages and agent in NAMES:
             self.mac_messages.send(agent, text.strip())
             return {'queued': False}
-        if agent == 'grok' or GROK_ROUTE.fullmatch(agent):
-            if attachment:
-                return self.nuncio.send_attachment(agent, text.strip(), attachment)
-            response = self.grok('send', '--', text.strip(), route=agent)
-            receipt = {'queued': bool(response.get('queued'))}
-            if response.get('sentMessageId'):
-                receipt['sentMessageId'] = response['sentMessageId']
-            return receipt
         token, path = self.get_beeper_chat(agent)
         beeper(path, token=token, data={'text': text.strip()})
         self.hub.events.publish('messages', {'agent': agent})
         return {'queued': False}
 
     def transcribe(self, payload):
-        """Transcribe recorded speech with the user's Grok account.
-
-        Clovy's core answers `/api/transcribe` first with a ChatGPT (Dot) account, and asks
-        this service for Grok: first for a Grok chat, after ChatGPT for any other. The
-        503 text when Grok cannot answer is the one the core matches, so keep it as it is.
-        """
+        """Clovy's core transcribes with a ChatGPT (Dot) or Grok account; this service has
+        neither and answers with the 503 text the core matches, so keep it as it is."""
         if not isinstance(payload, dict):
             raise InboxError('Send an audio recording to transcribe.', 400)
         agent = payload.get('agent') if isinstance(payload.get('agent'), str) else ''
@@ -763,13 +379,6 @@ try {
             raise InboxError('No audio was recorded.', 400)
         if len(wav_bytes) > 12 * 1024 * 1024 or len(pcm_b64) > 16 * 1024 * 1024:
             raise InboxError('The recording is too long. Try a shorter clip.', 413)
-
-        if self.nuncio and pcm_b64:
-            try:
-                grok_route = agent if is_grok_agent(agent) else 'grok'
-                return self.nuncio.transcribe(pcm_b64, route=grok_route, language=language)
-            except GrokError as error:
-                raise InboxError(str(error), 503) from error
         raise InboxError('Connect a Dot (ChatGPT) or Grok account to transcribe speech.', 503)
 
 
@@ -802,10 +411,9 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(code, 'application/json; charset=utf-8', json.dumps(data).encode())
 
     def report_connections(self):
-        """The connections a bug report counts. Clovy's core serves Dot and names how many
-        of its Dots are ready in X-Clovy-Dot-Ready; this service has none. With
-        CLOVY_GROK_CORE=1 it serves Grok too, and names its ready Grok bots in
-        X-Clovy-Grok-Ready."""
+        """The connections a bug report counts. Clovy's core serves Dot and Grok, and names
+        how many of its Dots and Grok bots are ready in X-Clovy-Dot-Ready and
+        X-Clovy-Grok-Ready; this service has neither."""
         found = self.inbox.connections()
 
         def ready(header):
@@ -813,10 +421,8 @@ class Handler(BaseHTTPRequestHandler):
             return int(raw) if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 2 else 0
 
         dots, groks = ready('X-Clovy-Dot-Ready'), ready('X-Clovy-Grok-Ready')
-        core_grok = self.headers.get('X-Clovy-Grok-Ready') is not None
         statuses = {route: state for route, state in (found.get('statuses') or {}).items()
-                    if route.split('-', 1)[0] != 'dot'
-                    and not (core_grok and route.split('-', 1)[0] == 'grok')}
+                    if route.split('-', 1)[0] not in ('dot', 'grok')}
         if 0 < dots <= 64:
             statuses.update({f'dot-core-{index}': {'ready': True} for index in range(dots)})
         if 0 < groks <= 64:
@@ -834,45 +440,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def route(self):
         url = urlsplit(self.path)
-        origin_parts = urlsplit(self.inbox.origin)
-        port = origin_parts.port
-        host = self.headers.get('Host')
-        if port and host == f'localhost:{port}':
-            asset = GROK_VIEWER_ROUTE.fullmatch(url.path)
-            if self.command not in ('GET', 'HEAD') or not asset or not self.inbox.nuncio:
-                self.json({'error': 'Open the Grok viewer from Clovy.'}, 404)
-                return
-            try:
-                kind, data = self.inbox.grok_computer_asset(*asset.groups())
-            except InboxError as error:
-                self.json({'error': str(error)}, error.status)
-                return
-            except HTTPError as error:
-                error.close()
-                self.json({'error': 'Grok viewer asset unavailable.'}, 502)
-                return
-            except (OSError, ValueError, KeyError):
-                self.json({'error': 'Grok viewer asset unavailable.'}, 502)
-                return
-            allowed = ' '.join(sorted(self.inbox.write_origins))
-            self.respond(
-                200, kind, data,
-                csp=(
-                    "default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
-                    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
-                    "connect-src 'self' wss://*.cursorvm.com; worker-src 'self' blob:; "
-                    f"frame-ancestors 'self' {allowed}; base-uri 'none'; form-action 'none'"
-                ),
-                Cross_Origin_Opener_Policy='same-origin',
-                Cross_Origin_Embedder_Policy='require-corp',
-                Cross_Origin_Resource_Policy='same-origin',
-            )
-            return
         if self.headers.get('Host') not in self.inbox.hosts:
             self.json({'error': 'Open the inbox using its loopback URL.'}, 403)
-            return
-        if self.inbox.no_grok and NO_GROK_PATHS.fullmatch(url.path):
-            self.json({'error': 'This inbox route does not exist.'}, 404)
             return
         try:
             if self.command in ('GET', 'HEAD') and url.path == '/api/session':
@@ -976,48 +545,6 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         self.json(slack.send(root, self.read_body().get('text')))
                     return
-            nuncio = self.inbox.nuncio
-            if self.command == 'GET' and url.path == '/api/grok/accounts':
-                self.json({'accounts': nuncio.accounts_summary() if nuncio else []})
-                return
-            if not nuncio and not getattr(self.inbox, 'grok_signin', None) and self.command == 'GET' and url.path == '/api/grok/signin/account':
-                self.json({'source': 'none'})
-                return
-            if nuncio and self.command == 'POST' and url.path == '/api/grok/accounts/add/start':
-                self.read_body()
-                self.json(nuncio.add_account_start())
-                return
-            if nuncio and self.command == 'GET' and url.path == '/api/grok/accounts/add/status':
-                state = nuncio.add_account_status()
-                if state.get('state') == 'linked':
-                    self.inbox.forget_status()
-                self.json(state)
-                return
-            if nuncio and self.command == 'POST' and url.path == '/api/grok/accounts/add/open':
-                self.read_body()
-                self.json(nuncio.add_account_open())
-                return
-            if nuncio and self.command == 'POST' and url.path == '/api/grok/accounts/add/cancel':
-                self.read_body()
-                self.json(nuncio.add_account_cancel())
-                return
-            grok_removing = GROK_REMOVE_ACCOUNT.fullmatch(url.path)
-            if nuncio and self.command == 'POST' and grok_removing:
-                self.read_body()
-                result = nuncio.remove_account(grok_removing[1])
-                self.inbox.forget_status()
-                self.json(result)
-                return
-            grok_signin = self.inbox.grok_signin
-            grok_action = GROK_SIGN_IN_ROUTES.get((self.command, url.path))
-            if grok_signin and grok_action:
-                if self.command == 'POST':
-                    self.read_body()
-                state = getattr(grok_signin, grok_action)()
-                if state.get('state') == 'linked' or grok_action in ('sign_out', 'check'):
-                    self.inbox.forget_status()
-                self.json(state)
-                return
             if self.command == 'POST' and url.path == '/api/system/full-disk-access':
                 self.read_body()
                 if sys.platform != 'darwin':
@@ -1053,53 +580,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.command == 'POST' and url.path == '/api/transcribe':
                 self.json(self.inbox.transcribe(self.read_body(max_bytes=16 * 1024 * 1024)))
-                return
-            if nuncio and self.command == 'GET' and url.path == '/api/grok/inspector':
-                agent = parse_qs(url.query).get('agent', ['grok'])[0]
-                if agent != 'grok' and not GROK_ROUTE.fullmatch(agent):
-                    raise InboxError('Unknown Grok bot.', 400)
-                self.json(nuncio.inspector(agent))
-                return
-            if nuncio and self.command == 'POST' and url.path == '/api/grok/routines/toggle':
-                body = self.read_body()
-                agent = body.get('agent', 'grok')
-                auto_id = body.get('automationId', '')
-                if not isinstance(auto_id, str) or not auto_id or not is_grok_agent(agent):
-                    raise InboxError('Choose a valid routine to toggle.', 400)
-                self.json(nuncio.toggle_routine(agent, auto_id, bool(body.get('enabled'))))
-                return
-            if nuncio and self.command == 'POST' and url.path == '/api/grok/routines/delete':
-                body = self.read_body()
-                agent = body.get('agent', 'grok')
-                auto_id = body.get('automationId', '')
-                if not isinstance(auto_id, str) or not auto_id or not is_grok_agent(agent):
-                    raise InboxError('Choose a valid routine to delete.', 400)
-                self.json(nuncio.delete_routine(agent, auto_id))
-                return
-            if nuncio and self.command == 'POST' and url.path == '/api/grok/files/delete':
-                body = self.read_body()
-                agent = body.get('agent', 'grok')
-                section = body.get('section', 'team')
-                name = body.get('name', '')
-                path = body.get('path', '')
-                if section not in ('team', 'only-you') or not isinstance(name, str) or not name or not is_grok_agent(agent):
-                    raise InboxError('Choose a valid file to delete.', 400)
-                self.json(nuncio.delete_file(agent, section, name, path if isinstance(path, str) else ''))
-                return
-            if nuncio and self.command == 'POST' and url.path == '/api/grok/interrupt':
-                body = self.read_body()
-                agent = body.get('agent', 'grok')
-                if not is_grok_agent(agent):
-                    raise InboxError('Unknown Grok bot.', 400)
-                self.json(nuncio.interrupt(agent))
-                return
-            if nuncio and self.command == 'POST' and url.path == '/api/grok/voice/set':
-                body = self.read_body()
-                agent = body.get('agent', 'grok')
-                voice = body.get('voice', '')
-                if not isinstance(voice, str) or not voice or not is_grok_agent(agent):
-                    raise InboxError('Choose a valid Grok voice.', 400)
-                self.json(nuncio.set_voice(agent, voice))
                 return
             if self.inbox.fo and self.command == 'GET' and url.path == '/api/fo/inspector':
                 fo_state, _ = self.inbox.fo.state()
@@ -1165,79 +645,6 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'GET' and url.path == '/api/status':
                 self.json(self.inbox.connections(force=parse_qs(url.query).get('refresh') == ['1']))
                 return
-            if self.command == 'GET' and url.path == '/api/grok/updates' and self.inbox.nuncio:
-                raw_after = parse_qs(url.query).get('after', ['-1'])[0]
-                try:
-                    after = int(raw_after)
-                except ValueError as error:
-                    raise InboxError('Invalid Grok update cursor.', 400) from error
-                state = self.inbox.nuncio.updates(after)
-                for bot in state.get('bots', {}).values():
-                    entries = bot.pop('entries', None)
-                    if entries is not None:
-                        bot['messages'] = grok_messages(entries, self.inbox.nuncio.route)
-                self.json(state)
-                return
-            if self.command == 'POST' and url.path == '/api/grok/voice/session' and self.inbox.nuncio:
-                body = self.read_body()
-                if (not set(body).issubset({'agent', 'voice', 'language'})
-                        or not isinstance(body.get('agent'), str)):
-                    raise InboxError('Choose one Grok Bot for voice.', 400)
-                voice = body.get('voice') if isinstance(body.get('voice'), str) else None
-                lang = body.get('language') if isinstance(body.get('language'), str) else None
-                kwargs = {}
-                if voice:
-                    kwargs['voice'] = voice
-                if lang:
-                    kwargs['language'] = lang
-                self.json(self.inbox.start_grok_voice(body['agent'], **kwargs))
-                return
-            if self.command == 'POST' and url.path == '/api/grok/voice/tool' and self.inbox.nuncio:
-                body = self.read_body()
-                if set(body) != {'callId', 'toolCallId', 'name', 'input'}:
-                    raise InboxError('The Grok voice tool request is invalid.', 400)
-                self.json(self.inbox.grok_voice_tool(body))
-                return
-            if self.command == 'POST' and url.path == '/api/grok/voice/end' and self.inbox.nuncio:
-                body = self.read_body()
-                if set(body) != {'callId'}:
-                    raise InboxError('The Grok voice call ID is invalid.', 400)
-                self.json(self.inbox.end_grok_voice(body.get('callId')))
-                return
-            grok_profile = re.fullmatch(r'/api/(grok(?:-[0-9a-f-]{36})?)/profile', url.path)
-            if grok_profile and self.inbox.nuncio and (grok_profile[1] == 'grok' or GROK_ROUTE.fullmatch(grok_profile[1])):
-                change = self.read_body() if self.command == 'POST' else None
-                result = self.inbox.nuncio.profile(grok_profile[1], change, cached=change is None)
-                if change is not None:
-                    self.inbox.forget_status()
-                self.json(result)
-                return
-            grok_read = re.fullmatch(r'/api/(grok(?:-[0-9a-f-]{36})?)/(history|card|file)', url.path)
-            if grok_read and self.inbox.nuncio and (grok_read[1] == 'grok' or GROK_ROUTE.fullmatch(grok_read[1])):
-                route, action = grok_read[1], grok_read[2]
-                if self.command == 'GET' and action == 'history':
-                    page = self.inbox.nuncio.older(route, parse_qs(url.query).get('before', [''])[0])
-                    self.json({'messages': grok_messages(page['entries'], self.inbox.nuncio.route),
-                               'more': page['more']})
-                    return
-                if self.command == 'POST' and action == 'card':
-                    body = self.read_body()
-                    if (not set(body) <= {'entryId', 'action', 'value'} or not isinstance(body.get('entryId'), str)
-                            or body.get('action') not in {'answer', 'dismiss', 'approve', 'session', 'always', 'deny'}
-                            or not isinstance(body.get('value', ''), str)):
-                        raise InboxError('That answer is not one Clovy can send.', 400)
-                    self.json(self.inbox.nuncio.resolve_card(route, body['entryId'], body['action'], body.get('value')))
-                    return
-                if self.command == 'POST' and action == 'file':
-                    body = self.read_body()
-                    if set(body) != {'entryId'} or not isinstance(body['entryId'], str):
-                        raise InboxError('Choose one file to open.', 400)
-                    self.json(self.inbox.nuncio.open_file(route, body['entryId']))
-                    return
-            if self.command == 'POST' and url.path == '/api/grok/computer' and self.inbox.nuncio:
-                self.read_body()
-                self.json({'url': self.inbox.open_grok_computer()})
-                return
             # A photo, file or link picture from an iMessage chat: drawn inline,
             # or opened on the Mac with the app that owns it.
             shared = re.fullmatch(r'/api/messages/([a-z]+)/attachments/([0-9]{1,12})(/open)?', url.path)
@@ -1250,16 +657,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.json(self.inbox.mac_messages.open_attachment(shared[1], shared[2]))
                     return
             found = re.fullmatch(r'/api/messages/([A-Za-z0-9_-]+)', url.path)
-            if found and (found[1] in AGENTS
-                          or (self.inbox.nuncio and GROK_ROUTE.fullmatch(found[1]))
-                          or (self.inbox.fo and FO_CHAT.fullmatch(found[1]))):
+            if found and (found[1] in NAMES or (self.inbox.fo and FO_CHAT.fullmatch(found[1]))):
                 if self.command == 'GET':
                     self.json(self.inbox.conversation(found[1]))
                 elif self.headers.get('Content-Type', '').lower().startswith('multipart/form-data'):
-                    if not self.inbox.attachment_limit(found[1]):
-                        raise InboxError('This connection does not support sending attachments.', 415)
-                    caption, attachment = self.read_attachment()
-                    self.json(self.inbox.send(found[1], caption, attachment))
+                    raise InboxError('This connection does not support sending attachments.', 415)
                 else:
                     self.json(self.inbox.send(found[1], self.read_body().get('text')))
                 return
@@ -1288,8 +690,6 @@ class Handler(BaseHTTPRequestHandler):
         except (InboxError, SlackError, FoError) as error:
             self.json({'error': str(error)}, error.status)
         except MessagesError as error:
-            self.json({'error': str(error)}, 409)
-        except GrokError as error:
             self.json({'error': str(error)}, 409)
         except HTTPError as error:
             code = error.code
@@ -1347,44 +747,6 @@ class Handler(BaseHTTPRequestHandler):
             raise InboxError('Send a JSON object.', 400)
         return value
 
-    def read_attachment(self):
-        try:
-            size = int(self.headers.get('Content-Length', '0'))
-        except ValueError as error:
-            raise InboxError('Invalid attachment size.', 400) from error
-        if size > ATTACHMENT_LIMIT + 65536:
-            raise InboxError('Attachments must be 20 MiB or smaller.', 413)
-        content_type = self.headers.get('Content-Type', '')
-        if size <= 0 or not re.fullmatch(r'[\x20-\x7e]{1,256}', content_type):
-            raise InboxError('Invalid attachment upload.', 400)
-        data = self.rfile.read(size)
-        form = BytesParser(policy=policy.default).parsebytes(
-            b'Content-Type: ' + content_type.encode('ascii') + b'\r\n\r\n' + data,
-        )
-        parts = {}
-        for part in form.iter_parts():
-            field = part.get_param('name', header='content-disposition')
-            if (field not in {'file', 'text'} or field in parts or part.is_multipart()
-                    or part.get_content_disposition() != 'form-data'):
-                raise InboxError('Attach one file with an optional caption.', 400)
-            parts[field] = part
-        if len(data) != size or form.defects or form.get_content_type() != 'multipart/form-data' or 'file' not in parts:
-            raise InboxError('Attach one file with an optional caption.', 400)
-        file_part = parts['file']
-        filename = file_part.get_filename()
-        payload = file_part.get_payload(decode=True)
-        if not filename or filename in {'.', '..'} or not re.fullmatch(r'[^/\\\x00-\x1f\x7f]{1,255}', filename) or not payload:
-            raise InboxError('Select a non-empty file with a valid name.', 400)
-        if len(payload) > ATTACHMENT_LIMIT:
-            raise InboxError('Attachments must be 20 MiB or smaller.', 413)
-        try:
-            caption_bytes = parts['text'].get_payload(decode=True) if 'text' in parts else b''
-            caption = (caption_bytes or b'').decode('utf-8')
-        except UnicodeError as error:
-            raise InboxError('The attachment caption must be valid UTF-8.', 400) from error
-        return caption, (filename, file_part.get_content_type(), payload)
-
-
 class InboxServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -1396,36 +758,16 @@ def main():
     parser.add_argument('--public-port', type=int,
                         help="The loopback port Clovy's core serves the window on, in front of this service.")
     parser.add_argument('--frontend-origin', help='Allow writes from one additional loopback frontend origin.')
-    parser.add_argument('--grokbot', default=os.getenv('AGENT_HUB_GROKBOT') or shutil.which('grokbot'))
-    parser.add_argument('--grok-agent', default=os.getenv('AGENT_HUB_GROK_AGENT'))
     parser.add_argument('--mac-messages', action='store_true', help='Use local Apple Messages for Instinct and Fo.')
     parser.add_argument('--static-dir', help='Serve a built frontend dist/ directory on the same origin.')
-    parser.add_argument('--no-grok-feed', action='store_true',
-                        help="Clovy's core watches Grok and serves its messages; do not run a second feed.")
-    parser.add_argument('--no-grok', action='store_true',
-                        help="Leave Grok to Clovy's core: no Nuncio, Grok sign-in, feed or Grok routes.")
     parser.add_argument('--watch-stdin', action='store_true', help='Shut down when stdin reaches EOF (parent exited).')
     args = parser.parse_args()
     if args.frontend_origin and not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}', args.frontend_origin):
         parser.error('The frontend origin must be an exact http://127.0.0.1:PORT origin.')
-    grokbot = shutil.which(args.grokbot) if args.grokbot else None
-    if args.grokbot and not grokbot:
-        parser.error('The supplied Nuncio CLI is not executable.')
     native_key = os.getenv('MOSS_DOT_NATIVE_KEY')
-    node_bin = shutil.which('node')
-    node_worker = (
-        NodeBridgeWorker(node_bin, ROOT / 'bridge_worker.mjs')
-        if native_key and node_bin and (ROOT / 'bridge_worker.mjs').is_file()
-        else None
-    )
-    if native_key and not grokbot:
-        grokbot = shutil.which(INSTALLED)
-    if args.no_grok:
-        grokbot = None
-    nuncio = Nuncio(grokbot, args.grok_agent, worker=node_worker,
-                    feed=not args.no_grok_feed) if native_key and grokbot else None
-    grok_signin = GrokSignIn(grokbot, on_change=lambda: nuncio.check()) if nuncio else None
-    slack = SlackDirect(worker=node_worker) if native_key else None
+    # Clovy's core runs Slack's live socket; it serves the window on the public port.
+    core = f'127.0.0.1:{args.public_port}' if args.public_port else None
+    slack = SlackDirect(core=core, key=native_key) if native_key else None
     fo = WajoFo() if native_key else None
     stopping = threading.Event()
     server_ref = [None]
@@ -1445,18 +787,12 @@ def main():
     with InboxServer(('127.0.0.1', args.port), Handler) as server:
         server_ref[0] = server
         inbox = Inbox(
-            f'http://127.0.0.1:{args.public_port or server.server_port}', grokbot, args.grok_agent,
-            args.frontend_origin,
-            MacMessages() if args.mac_messages else None, nuncio, native_key, slack, fo,
-            grok_signin, static_dir=args.static_dir,
+            f'http://127.0.0.1:{args.public_port or server.server_port}', args.frontend_origin,
+            MacMessages() if args.mac_messages else None, native_key, slack, fo,
+            static_dir=args.static_dir,
             internal_host=f'127.0.0.1:{server.server_port}' if args.public_port else None,
-            no_grok=args.no_grok,
         )
-        if node_worker is not None:
-            inbox.hub.attach_worker(node_worker)
         server.inbox = inbox
-        if nuncio:
-            nuncio.connection()
         if slack:
             slack.start()
         if args.watch_stdin:
@@ -1474,8 +810,6 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
-            if grok_signin:
-                grok_signin.cancel()
             inbox.hub.stop_all()
             inbox.disconnect()
 

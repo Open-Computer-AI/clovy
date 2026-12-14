@@ -135,8 +135,6 @@ async function run() {
   const hubArgs = browser
     ? ["--port", "4391"]
     : ["--port", String(hubPort), "--public-port", "4391"];
-  // CLOVY_GROK_CORE=1 moves all of Grok into Clovy's core, so Agent Hub runs none of it.
-  if (!browser && process.env.CLOVY_GROK_CORE === "1") hubArgs.push("--no-grok");
   const serve = managed(
     python,
     ["-B", service, ...hubArgs, "--frontend-origin", site, "--mac-messages"],

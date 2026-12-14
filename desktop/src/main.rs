@@ -16,6 +16,7 @@ mod alerts;
 mod core;
 mod dot;
 mod grok;
+mod slack;
 mod tray;
 
 struct HubConfig {
@@ -119,24 +120,12 @@ fn dot_core(native_key: Option<String>) -> Result<std::sync::Arc<dot::routes::Do
     Ok(dot::routes::DotCore::new(service, origins, native_key))
 }
 
-/// `CLOVY_GROK_CORE=1` moves all of Grok into the core; Agent Hub then runs with
-/// `--no-grok`: no Nuncio, no Grok sign-in, no Grok feed, and every Grok route 404s there.
-/// Read once, so the core and Agent Hub always agree.
-static GROK_CORE: OnceLock<bool> = OnceLock::new();
-
-fn grok_core_on() -> bool {
-    *GROK_CORE.get_or_init(|| std::env::var("CLOVY_GROK_CORE").is_ok_and(|value| value == "1"))
-}
-
-/// The core's Grok routes, when the switch is on.
+/// The core's Grok routes: Grok lives only in the core.
 fn grok_core(
     dot: &std::sync::Arc<dot::routes::DotCore>,
 ) -> Option<std::sync::Arc<grok::routes::GrokCore>> {
     use grok::accounts::{self, AppKeychain, CliStore, ExtraStore, Refresher, TokenSource};
     use std::sync::Arc;
-    if !grok_core_on() {
-        return None;
-    }
     let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
     let support = dot_dir()?.parent()?.to_path_buf();
     let mac = cfg!(target_os = "macos");
@@ -179,6 +168,16 @@ fn grok_core(
     Some(grok::routes::GrokCore::new(service, dot.clone()))
 }
 
+/// Slack's live socket, for Agent Hub, which owns the rest of Slack.
+fn slack_core(native_key: Option<String>) -> std::sync::Arc<slack::SlackCore> {
+    slack::SlackCore::new(
+        grok::wire::http_client(),
+        slack::Endpoints::live(),
+        slack::Timing::live(),
+        native_key,
+    )
+}
+
 /// In development the dev script runs Agent Hub on its own port and names
 /// both ports; the core then takes the window's port in front of it.
 fn start_dev_core() -> Result<(), String> {
@@ -195,9 +194,10 @@ fn start_dev_core() -> Result<(), String> {
         .map_err(|e| format!("Could not open Clovy's port {window}: {e}"))?;
     // The dev script gives Agent Hub and the shell the same process secret.
     let native_key = active_hub().map(|(_, key)| key);
+    let slack = slack_core(native_key.clone());
     let dot = dot_core(native_key)?;
     let grok = grok_core(&dot);
-    core::start_with(listener, hub, dot, grok)
+    core::start_with(listener, hub, dot, grok, slack)
         .map_err(|e| format!("Could not start Clovy's core: {e}"))
 }
 
@@ -264,22 +264,11 @@ fn wait_for_hub(port: u16) -> Result<(), String> {
     Err(format!("Clovy local service did not start on port {port}."))
 }
 
-fn enriched_path(fallback_bin: Option<&std::path::Path>) -> String {
+/// Agent Hub's PATH: the user's own tools first, then the system's, for the programs Python
+/// runs (`open`, `security`, `osascript` and the like).
+fn enriched_path() -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
-        let nvm_versions = std::path::Path::new(&home).join(".nvm/versions/node");
-        if let Ok(entries) = std::fs::read_dir(nvm_versions) {
-            let mut dirs: Vec<_> = entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.path().join("bin"))
-                .filter(|p| p.is_dir())
-                .collect();
-            dirs.sort();
-            dirs.reverse();
-            for dir in dirs {
-                parts.push(dir.to_string_lossy().into_owned());
-            }
-        }
         parts.push(format!("{home}/.local/bin"));
     }
     parts.push("/opt/homebrew/bin".into());
@@ -288,11 +277,6 @@ fn enriched_path(fallback_bin: Option<&std::path::Path>) -> String {
         if !current.is_empty() {
             parts.push(current);
         }
-    }
-    // Bundled runtime/bin (e.g. fallback `node`) goes last so a user's own
-    // installation is preferred when present.
-    if let Some(dir) = fallback_bin.filter(|p| p.is_dir()) {
-        parts.push(dir.to_string_lossy().into_owned());
     }
     parts.join(":")
 }
@@ -342,7 +326,7 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
         .arg(&dist)
         .arg("--watch-stdin")
         .stdin(Stdio::piped())
-        .env("PATH", enriched_path(Some(&runtime.join("bin"))))
+        .env("PATH", enriched_path())
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("MOSS_DOT_NATIVE_KEY", &key)
         .env_remove("PYTHONHOME")
@@ -360,14 +344,8 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
         #[cfg(target_os = "linux")]
         cmd.env_remove("LD_LIBRARY_PATH");
     }
-    if runtime.is_dir() {
-        cmd.env("MOSS_RUNTIME_DIR", &runtime);
-    }
     #[cfg(target_os = "macos")]
     cmd.arg("--mac-messages");
-    if grok_core_on() {
-        cmd.arg("--no-grok");
-    }
     let child = cmd
         .spawn()
         .map_err(|e| format!("Could not start Clovy local service ({python}): {e}"))?;
@@ -376,7 +354,8 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
     }
     let dot = dot_core(Some(key.clone()))?;
     let grok = grok_core(&dot);
-    core::start_with(window, hub_port, dot, grok)
+    let slack = slack_core(Some(key.clone()));
+    core::start_with(window, hub_port, dot, grok, slack)
         .map_err(|e| format!("Could not start Clovy's core: {e}"))?;
     let _ = HUB_CONFIG.set(HubConfig { port, key });
     wait_for_hub(port)?;

@@ -8,8 +8,7 @@
  *   node scripts/package-linux-docker.mjs amd64
  */
 import { spawn } from "node:child_process";
-import { access, chmod, cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { access, cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -67,35 +66,6 @@ async function main() {
   await copyCleanAgentHub(join(root, "agent-hub"), join(stage, "resources", "agent-hub"));
   await cp(join(root, "dist"), join(stage, "resources", "dist"), { recursive: true });
 
-  // Bundle cross-platform grokbot JS runtime if available
-  const grokbotSrc = join(
-    homedir(),
-    "Library",
-    "Application Support",
-    "Mossline",
-    "runtime",
-    "grokbot",
-  );
-  let hasRuntime = false;
-  try {
-    await access(grokbotSrc);
-    const grokbotDest = join(stage, "resources", "runtime", "grokbot");
-    await mkdir(join(stage, "resources", "runtime"), { recursive: true });
-    await cp(grokbotSrc, grokbotDest, { recursive: true });
-    // Replace host-absolute .bin/grokbot symlink with a portable launcher script
-    const binPath = join(grokbotDest, "node_modules", ".bin", "grokbot");
-    await rm(binPath, { force: true });
-    await writeFile(
-      binPath,
-      '#!/bin/sh\nexec node "$(dirname "$0")/../grokbotagent-cli/dist/cli.js" "$@"\n',
-      "utf8",
-    );
-    await chmod(binPath, 0o755);
-    hasRuntime = true;
-  } catch {
-    /* optional */
-  }
-
   const baseConfig = JSON.parse(await readFile(join(root, "desktop", "tauri.conf.json"), "utf8"));
   const linuxConfig = {
     ...baseConfig,
@@ -137,12 +107,12 @@ ENV PATH="/root/.local/bin:/root/.cargo/bin:\${PATH}"
 RUN npm install -g @tauri-apps/cli@^2.10
 RUN rustc -vV && cargo --version && tauri --version && node --version
 
-# Build standalone portable Linux runtime (Python 3.13 for Agent Hub + fallback node)
+# Build standalone portable Linux runtime (Python 3.13 for Agent Hub)
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 RUN uv python install 3.13 \\
     && PY_BIN="$(uv python find 3.13)" \\
     && PY_HOME="$(dirname "$(dirname "$(readlink -f "$PY_BIN")")")" \\
-    && mkdir -p /opt/clovy-runtime/python /opt/clovy-runtime/bin \\
+    && mkdir -p /opt/clovy-runtime/python \\
     && cp -a "$PY_HOME/bin" "$PY_HOME/lib" /opt/clovy-runtime/python/ \\
     && rm -rf /opt/clovy-runtime/python/lib/python3.13/test \\
               /opt/clovy-runtime/python/lib/python3.13/idlelib \\
@@ -150,8 +120,6 @@ RUN uv python install 3.13 \\
               /opt/clovy-runtime/python/lib/python3.13/ensurepip \\
               /opt/clovy-runtime/python/lib/python3.13/turtledemo \\
     && find /opt/clovy-runtime/python -name __pycache__ -type d -exec rm -rf {} + \\
-    && cp -f /usr/local/bin/node /opt/clovy-runtime/bin/node \\
-    && chmod 0755 /opt/clovy-runtime/bin/node \\
     && env -i PATH=/usr/bin:/bin /opt/clovy-runtime/python/bin/python3 -c "import sqlite3, ssl; print('LINUX_PYTHON_OK')"
 
 WORKDIR /work

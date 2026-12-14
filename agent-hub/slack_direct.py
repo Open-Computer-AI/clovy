@@ -1,21 +1,24 @@
-"""Link a single Instinct DM using Slack's user API and Socket Mode."""
+"""Link a single Instinct DM using Slack's user API and Socket Mode.
+
+Clovy's core runs the Socket Mode websocket (`POST /api/core/slack/watch`) and streams one
+JSON event per line back; this module owns the saved connection, history, sends and the
+update feed the window long-polls.
+"""
 
 import base64
 from collections import deque
 from datetime import datetime, timezone
+import http.client
 import json
-from pathlib import Path
 import re
-import shutil
+import socket
 import subprocess
 import sys
 import threading
-from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
-from urllib.request import Request, build_opener
 
 from bridge_core import HttpPoolError, SHARED_HTTP_POOL
-from bridge_core import SUPPORT, NoRedirect, write_private_json as write_private
+from bridge_core import SUPPORT, write_private_json as write_private
 
 
 MANIFEST = {
@@ -29,7 +32,9 @@ MANIFEST = {
 }
 TIMESTAMP = re.compile(r'[0-9]{1,12}\.[0-9]{6}')
 DM = re.compile(r'D[A-Z0-9]{8,15}')
-SOCKET = Path(__file__).with_name('slack_socket.mjs')
+WATCH_PATH = '/api/core/slack/watch'
+# The core writes an empty line every 15 s; a minute of nothing means the stream is gone.
+WATCH_READ_TIMEOUT = 60
 KEYCHAIN = ['/usr/bin/security', 'find-generic-password', '-a', 'clovy',
             '-s', 'com.clovy.instinct.slack', '-w']
 
@@ -158,9 +163,54 @@ def assistant_title(message):
     return title.strip() if isinstance(title, str) else ''
 
 
+class CoreWatch:
+    """One live-socket stream from Clovy's core: its lines, until it ends or is closed."""
+
+    def __init__(self, core, key, config):
+        host, _, port = core.rpartition(':')
+        self.connection = http.client.HTTPConnection(host, int(port), timeout=12)
+        try:
+            self.connection.request('POST', WATCH_PATH, body=json.dumps(config).encode(), headers={
+                'Content-Type': 'application/json', 'X-Mossline-Native': key,
+            })
+            self.response = self.connection.getresponse()
+            if self.response.status != 200:
+                raise OSError('The core refused the Slack watch.')
+            if self.connection.sock is not None:
+                self.connection.sock.settimeout(WATCH_READ_TIMEOUT)
+        except (OSError, http.client.HTTPException):
+            self.close()
+            raise OSError('Could not reach the core for Slack live updates.') from None
+
+    def lines(self):
+        while True:
+            try:
+                line = self.response.readline()
+            except (OSError, ValueError, AttributeError, http.client.HTTPException):
+                # AttributeError: http.client, when `close` hangs up during a read.
+                return
+            if not line:
+                return
+            yield line
+
+    def close(self):
+        sock = self.connection.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        try:
+            self.connection.close()
+        except OSError:
+            pass
+
+
 class SlackDirect:
-    def __init__(self, *, worker=None, on_change=None):
-        self.worker = worker
+    def __init__(self, *, core=None, key=None, on_change=None):
+        # The core's loopback address (`127.0.0.1:PORT`) and the process secret it checks.
+        self.core = core
+        self.key = key
         self.on_change = on_change
         self.connection = None
         self.condition = threading.Condition()
@@ -168,12 +218,9 @@ class SlackDirect:
         self.events = deque(maxlen=120)
         self.live = False
         self.process = None
-        self.node = shutil.which('node')
         self.stopped = False
         self.retry_min = 2.0
-        self.retry_max = 30.0
-        if self.worker is not None:
-            self.worker.on_stream('slack', self._on_worker_event)
+        self.retry_max = 60.0
 
     def start(self):
         connection = saved_connection()
@@ -181,8 +228,6 @@ class SlackDirect:
             self.use(connection)
 
     def connect(self, body):
-        if not self.node:
-            raise SlackError('Clovy needs its local Node runtime for Slack live updates.')
         user, app = body.get('userToken'), body.get('appToken')
         channel = dm_id(body.get('conversation'))
         if not isinstance(user, str) or not re.fullmatch(r'xoxp-[A-Za-z0-9-]+', user.strip()):
@@ -205,57 +250,9 @@ class SlackDirect:
         return self.status()
 
     @staticmethod
-    def _reap(process):
-        if process is None:
-            return
-        if process.poll() is None:
-            try:
-                process.terminate()
-            except OSError:
-                return
-        try:
-            process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            try:
-                process.kill()
-                process.wait(timeout=2)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-
-    def _on_worker_event(self, event):
-        if not isinstance(event, dict):
-            return
-        with self.condition:
-            if self.stopped or not self.connection:
-                return
-            if event.get('authError'):
-                self.live = False
-                self.publish({'live': False})
-                return
-            if event.get('workerExited'):
-                # The watch died with the worker; start it again on a new one.
-                self.live = False
-                self.publish({'live': False})
-                connection = self.connection
-                threading.Thread(target=self._restart_worker_watch, args=(connection,), daemon=True).start()
-                return
-            if 'live' in event:
-                self.live = bool(event['live'])
-            self.publish(event)
-
-    def _restart_worker_watch(self, connection):
-        delay = self.retry_min
-        while True:
-            with self.condition:
-                self.condition.wait_for(lambda: self.stopped or self.connection is not connection, timeout=delay)
-                if self.stopped or self.connection is not connection:
-                    return
-            try:
-                self.worker.call('slack.watchStart', {k: connection[k] for k in ('app', 'channel', 'team', 'actor')},
-                                 timeout=10)
-                return
-            except Exception:
-                delay = min(delay * 2, self.retry_max)
+    def _reap(watch):
+        if watch is not None:
+            watch.close()
 
     def use(self, connection):
         with self.condition:
@@ -265,21 +262,7 @@ class SlackDirect:
             self.events.clear()
             self.publish({'reset': True})
         self._reap(previous)
-        if self.worker is not None and self.worker.available():
-            def _start_in_worker():
-                try:
-                    self.worker.call(
-                        'slack.watchStart',
-                        {k: connection[k] for k in ('app', 'channel', 'team', 'actor')},
-                        timeout=10,
-                    )
-                except Exception:
-                    # Fall back to dedicated socket watch if unified worker fails to start.
-                    if self.node:
-                        self.watch(connection)
-            threading.Thread(target=_start_in_worker, daemon=True).start()
-            return
-        if self.node:
+        if self.core and self.key:
             threading.Thread(target=self.watch, args=(connection,), daemon=True).start()
 
     def stop(self):
@@ -287,11 +270,6 @@ class SlackDirect:
             self.stopped = True
             previous, self.process = self.process, None
             self.condition.notify_all()
-        if self.worker is not None and self.worker.available():
-            try:
-                self.worker.call('slack.watchStop', {}, timeout=2)
-            except Exception:
-                pass
         self._reap(previous)
 
     def selected(self):
@@ -323,26 +301,24 @@ class SlackDirect:
                     'events': [event for revision, event in self.events if missed or revision > since]}
 
     def watch(self, connection):
-        delay = 2.0
+        delay = self.retry_min
         while True:
             with self.condition:
                 if self.stopped or self.connection is not connection:
                     return
-                try:
-                    self.process = process = subprocess.Popen(
-                        [self.node, str(SOCKET)], text=True, stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    )
-                except OSError:
-                    return
-            auth_failed = False
             try:
-                try:
-                    with process.stdin:
-                        process.stdin.write(json.dumps({k: connection[k] for k in ('app', 'channel', 'team', 'actor')}))
-                except OSError:
-                    pass
-                for line in process.stdout:
+                watch = CoreWatch(self.core, self.key,
+                                  {k: connection[k] for k in ('app', 'channel', 'team', 'actor')})
+            except OSError:
+                watch = None
+            auth_failed = False
+            if watch is not None:
+                with self.condition:
+                    if self.stopped or self.connection is not connection:
+                        self._reap(watch)
+                        return
+                    self.process = watch
+                for line in watch.lines():
                     try:
                         event = json.loads(line)
                     except ValueError:
@@ -360,30 +336,21 @@ class SlackDirect:
                         if 'live' in event:
                             self.live = bool(event['live'])
                             if self.live:
-                                delay = 2.0
+                                delay = self.retry_min
                         self.publish(event)
-            except OSError:
-                pass
-            finally:
-                if process.stdout:
-                    try:
-                        process.stdout.close()
-                    except OSError:
-                        pass
-                self._reap(process)
+                self._reap(watch)
                 with self.condition:
-                    if self.process is process:
+                    if self.process is watch:
                         self.process = None
                         self.live = False
                         self.publish({'live': False})
-                    stop_now = self.stopped or self.connection is not connection or auth_failed
-            if stop_now:
-                return
             with self.condition:
+                if self.stopped or self.connection is not connection or auth_failed:
+                    return
                 self.condition.wait_for(lambda: self.stopped or self.connection is not connection, timeout=delay)
                 if self.stopped or self.connection is not connection:
                     return
-            delay = min(delay * 2, 60.0)
+            delay = min(delay * 2, self.retry_max)
 
     def threads(self, cursor=''):
         config = self.selected()

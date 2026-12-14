@@ -21,6 +21,7 @@ type HubClient = Client<HttpConnector, Incoming>;
 
 use crate::dot::routes::{self, DotCore};
 use crate::grok::{self, routes::GrokCore};
+use crate::slack::SlackCore;
 
 /// How often the event stream says it is still there when nothing happens.
 const KEEPALIVE: Duration = Duration::from_secs(15);
@@ -106,13 +107,15 @@ pub fn watch_messages() {
     );
 }
 
-/// Serves the window on `listener`, answering Dot's routes with `dot` and
-/// passing what Rust doesn't answer to Agent Hub on `hub_port`.
+/// Serves the window on `listener`, answering Dot's and Grok's routes with `dot` and `grok`,
+/// Slack's live socket for Agent Hub with `slack`, and passing what Rust doesn't answer to
+/// Agent Hub on `hub_port`.
 pub fn start_with(
     listener: TcpListener,
     hub_port: u16,
     dot: Arc<DotCore>,
     grok: Option<Arc<GrokCore>>,
+    slack: Arc<SlackCore>,
 ) -> std::io::Result<()> {
     let public = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
@@ -128,6 +131,7 @@ pub fn start_with(
             let client = client.clone();
             let dot = dot.clone();
             let grok = grok.clone();
+            let slack = slack.clone();
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |request| {
                     handle(
@@ -137,6 +141,7 @@ pub fn start_with(
                         hub_port,
                         dot.clone(),
                         grok.clone(),
+                        slack.clone(),
                     )
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -160,10 +165,14 @@ async fn handle(
     hub_port: u16,
     dot: Arc<DotCore>,
     grok: Option<Arc<GrokCore>>,
+    slack: Arc<SlackCore>,
 ) -> Result<Response<Body>, Infallible> {
     if trace() {
         // The path only: queries can carry OAuth codes.
         eprintln!("core: {} {}", request.method(), request.uri().path());
+    }
+    if SlackCore::claims(request.method(), request.uri().path()) {
+        return Ok(slack.answer(request, public).await);
     }
     if let Some(response) = answer(&request, public) {
         return Ok(response);
@@ -384,7 +393,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let world = crate::dot::service::testing::world(false, |_| None);
         let dot = crate::dot::routes::DotCore::new(world.service.clone(), Vec::new(), None);
-        super::start_with(listener, hub, dot, None).unwrap();
+        super::start_with(listener, hub, dot, None, crate::slack::SlackCore::idle()).unwrap();
         port
     }
 

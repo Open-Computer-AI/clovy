@@ -361,7 +361,7 @@ class AgentHubTests(unittest.TestCase):
     def test_fo_sign_in_needs_the_desktop_secret(self):
         fo_client = Mock()
         fo_client.begin_login.return_value = 'https://login.wajo.ai/?x=1'
-        inbox = Inbox('http://127.0.0.1:4391', None, None, native_key='native', fo=fo_client)
+        inbox = Inbox('http://127.0.0.1:4391', native_key='native', fo=fo_client)
         handler = self.handler(inbox, 'POST', '/api/fo/native/start', {'X-Mossline-Native': 'wrong'})
         with patch.object(handler, 'json') as reply:
             handler.route()
@@ -377,7 +377,7 @@ class AgentHubTests(unittest.TestCase):
             {'route': 'account', 'signedIn': True, 'account': 'Sam', 'chats': [{'id': 'fo-s1', 'name': 'Trip', 'pinned': True}]},
             {'fo-s1': {'label': 'Connected', 'detail': '', 'ready': True, 'responding': True}},
         )
-        inbox = Inbox('http://127.0.0.1:4391', None, None, fo=fo_client)
+        inbox = Inbox('http://127.0.0.1:4391', fo=fo_client)
         state = inbox.connections()
         self.assertTrue(state['statuses']['fo-s1']['responding'])
         self.assertEqual(state['fo']['chats'][0]['name'], 'Trip')
@@ -387,7 +387,7 @@ class AgentHubTests(unittest.TestCase):
     def test_fo_history_and_pin_routes(self):
         fo_client = Mock()
         fo_client.all_chats.return_value = [{'id': 'fo-a', 'name': 'A', 'pinned': False, 'kind': 'chat', 'at': ''}]
-        inbox = Inbox('http://127.0.0.1:4391', None, None, fo=fo_client)
+        inbox = Inbox('http://127.0.0.1:4391', fo=fo_client)
         signed = {'Cookie': f'inbox_session={inbox.session}', 'Origin': 'http://127.0.0.1:4391'}
         handler = self.handler(inbox, 'GET', '/api/fo/history', signed)
         with patch.object(handler, 'json') as reply:
@@ -413,7 +413,7 @@ class AgentHubTests(unittest.TestCase):
     def test_fo_chat_messages_go_through_the_fo_account(self):
         fo_client = Mock()
         fo_client.history.return_value = [{'id': '1', 'text': 'Hi', 'self': True, 'timestamp': None}]
-        inbox = Inbox('http://127.0.0.1:4391', None, None, fo=fo_client)
+        inbox = Inbox('http://127.0.0.1:4391', fo=fo_client)
         self.assertEqual(inbox.conversation('fo-Ab_c-1')[0]['text'], 'Hi')
         fo_client.history.assert_called_once_with('Ab_c-1')
         self.assertEqual(inbox.send('fo-Ab_c-1', ' Book it '), {'queued': False})

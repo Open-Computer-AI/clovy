@@ -59,7 +59,7 @@ class SlackDirectTests(unittest.TestCase):
         self.assertEqual(message['attachmentNames'], ['tv-desktop.png', 'Receptionist page'])
 
     def test_only_authenticated_inbox_origin_can_post_to_a_thread(self):
-        inbox = Inbox('http://127.0.0.1:4391', None, None, 'http://127.0.0.1:1421',
+        inbox = Inbox('http://127.0.0.1:4391', 'http://127.0.0.1:1421',
                       slack=self.slack)
         handler = Handler.__new__(Handler)
         handler.server = type('Server', (), {'inbox': inbox})()

@@ -1,6 +1,5 @@
-//! The window's Grok routes the core answers when `CLOVY_GROK_CORE=1`, with Agent Hub's
-//! request rules (shared with Dot) and its texts. With the switch on, every Grok route
-//! is answered here, and Agent Hub runs with `--no-grok`.
+//! The window's Grok routes, answered by the core with Agent Hub's request rules (shared
+//! with Dot) and its texts. Every Grok route is answered here; Agent Hub has no Grok.
 
 use std::sync::Arc;
 
@@ -751,7 +750,14 @@ mod tests {
         let dot_world = crate::dot::service::testing::world(false, |_| None);
         let dot = DotCore::new(dot_world.service.clone(), Vec::new(), None);
         let grok = GrokCore::new(world.grok.clone(), dot.clone());
-        crate::core::start_with(listener, hub_port, dot, Some(grok)).unwrap();
+        crate::core::start_with(
+            listener,
+            hub_port,
+            dot,
+            Some(grok),
+            crate::slack::SlackCore::idle(),
+        )
+        .unwrap();
         Served {
             port,
             hub,

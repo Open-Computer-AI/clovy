@@ -1,9 +1,8 @@
-"""Tests for the unified bridge core, persistent Node worker, SSE EventBus, and bug regressions."""
+"""Tests for the unified bridge core, SSE EventBus, and bug regressions."""
 
 import io
 import json
 from pathlib import Path
-import shutil
 import struct
 import tempfile
 import threading
@@ -11,7 +10,7 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
-from bridge_core import BridgeHub, EventBus, HttpPool, HttpPoolError, NodeBridgeError, NodeBridgeWorker
+from bridge_core import BridgeHub, EventBus, HttpPool, HttpPoolError
 from inbox_server import Handler, Inbox
 from local_files import open_private_file
 from messages_mac import attributed_text
@@ -225,38 +224,8 @@ class BridgeCoreTest(unittest.TestCase):
         self.assertEqual(events[0]['topic'], 'resync')
         bus.close()
 
-    def test_node_bridge_worker_warm_rpc_multiplexing(self):
-        node = shutil.which('node')
-        if not node:
-            self.skipTest('Node.js not available')
-        worker = NodeBridgeWorker(node, Path(__file__).with_name('bridge_worker.mjs'))
-        try:
-            first = worker.call('ping', {}, timeout=10)
-            self.assertTrue(first['ok'])
-            pid = first['pid']
-
-            # 20 back-to-back calls reuse the exact same warm Node process rapidly.
-            started = time.monotonic()
-            for _ in range(20):
-                res = worker.call('ping', {}, timeout=5)
-                self.assertEqual(res['pid'], pid)
-            elapsed_ms = (time.monotonic() - started) * 1000.0
-            self.assertLess(elapsed_ms, 2000.0)
-
-            with self.assertRaises(NodeBridgeError) as ctx:
-                worker.call('nonexistent.method', {}, timeout=5)
-            self.assertEqual(ctx.exception.code, 'method_not_found')
-
-            stats = worker.stats()
-            self.assertTrue(stats['running'])
-            self.assertEqual(stats['starts'], 1)
-            self.assertEqual(stats['calls'], 22)
-        finally:
-            worker.stop()
-            self.assertFalse(worker.stats()['running'])
-
     def test_unified_bridge_endpoints_and_sse_stream(self):
-        inbox = Inbox('http://127.0.0.1:4391', None, None)
+        inbox = Inbox('http://127.0.0.1:4391')
         try:
             raw_health = _inprocess_get(inbox, '/api/health')
             health = json.loads(raw_health.split(b'\r\n\r\n', 1)[1])
@@ -268,6 +237,7 @@ class BridgeCoreTest(unittest.TestCase):
             self.assertTrue(snapshot['unified'])
             self.assertIn('httpPool', snapshot)
             self.assertIn('eventBus', snapshot)
+            self.assertNotIn('nodeWorker', snapshot)
 
             # Verify SSE stream emits connected + live status update + exits cleanly on hub close.
             sse_out = []
@@ -411,73 +381,13 @@ class BridgeCoreTest(unittest.TestCase):
                 self.assertEqual(len(st_after['accounts']), 1)
                 self.assertEqual(st_after['accounts'][0]['id'], 'primary')
 
-    def test_grok_nuncio_unlimited_multi_account(self):
-        import grok_nuncio
-
-        with tempfile.TemporaryDirectory() as tmp:
-            extra_acct_id = 'acct-a1b2c3d4e5f6'
-            accounts_file = Path(tmp) / 'accounts.json'
-            accounts_file.write_text(json.dumps([{'id': extra_acct_id, 'label': 'Account 2'}]))
-
-            mock_worker = MagicMock()
-
-            def fake_call(method, params, timeout=20.0):
-                if method == 'grok.listAgents':
-                    acct = params.get('accountId') or ''
-                    if acct == extra_acct_id:
-                        # The worker returns the backend's own rows: the kind is the wire enum.
-                        return {'agents': [
-                            {'kind': 'GROK_BOT_AGENT_KIND_AGENT', 'agentId': 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'name': 'Grok Work'},
-                            {'kind': 'GROK_BOT_AGENT_KIND_ROOM', 'agentId': 'cccccccc-cccc-cccc-cccc-cccccccccccc', 'name': 'A room'}]}
-                    return {'agents': [{'kind': 'agent', 'agentId': 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', 'name': 'Grok Main'}]}
-                if method == 'grok.send':
-                    return {'ok': True, 'sentAccount': params.get('accountId')}
-                if method == 'grok.accountSignOut':
-                    return {'removed': True}
-                return {}
-
-            mock_worker.available.return_value = True
-            mock_worker.call.side_effect = fake_call
-
-            n = grok_nuncio.Nuncio(
-                executable='/fake/nuncio',
-                selector='Grok Main',
-                cache_path=Path(tmp) / 'cache.json',
-                worker=mock_worker,
-                accounts_path=accounts_file,
-            )
-            with patch.object(
-                n, 'call',
-                return_value={'agents': [{'kind': 'agent', 'agentId': 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', 'name': 'Grok Main'}]},
-            ):
-                n.probe()
-                summary = n.accounts_summary()
-                self.assertEqual(len(summary), 2)
-                self.assertEqual(summary[0]['id'], 'default')
-                self.assertEqual(summary[1]['id'], extra_acct_id)
-                self.assertEqual(summary[1]['botsCount'], 1)
-
-                # Bot from extra account routes sends with accountId through the unified worker!
-                extra_bot_id = 'grok-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
-                self.assertEqual(n.bot_accounts['aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'], extra_acct_id)
-                n.run('send', 'Hello second Grok', route=extra_bot_id)
-                send_calls = [c for c in mock_worker.call.call_args_list if c.args[0] == 'grok.send']
-                self.assertEqual(len(send_calls), 1)
-                self.assertEqual(send_calls[0].args[1]['accountId'], extra_acct_id)
-
-                # Removing extra account leaves primary intact.
-                self.assertTrue(n.remove_account(extra_acct_id))
-                self.assertEqual([a['id'] for a in n.accounts_summary()], ['default'])
-
     def test_microphone_access_and_unified_transcribe_router(self):
         import base64
         import inbox_server
 
         opened = []
-        inbox = Inbox('http://127.0.0.1:4391', None, None)
+        inbox = Inbox('http://127.0.0.1:4391')
         inbox.open_url = lambda url: opened.append(url)
-        inbox.nuncio = MagicMock()
-        inbox.nuncio.transcribe.return_value = {'text': 'Hello from Grok Transcribe', 'provider': 'grok'}
 
         try:
             # 1. Microphone settings opener calls Privacy_Microphone URL on macOS.
@@ -486,27 +396,19 @@ class BridgeCoreTest(unittest.TestCase):
                 self.assertIn(b'200', raw.split(b'\r\n', 1)[0])
                 self.assertEqual(opened, ['x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'])
 
-            # 2. Clovy's core asks ChatGPT itself; this service transcribes with Grok, for a
-            # Grok Bot on its own route and for any other chat on the main Grok one.
+            # 2. Clovy's core transcribes with Dot and Grok; this service has neither and
+            # answers with the 503 the core reads, after the same checks.
             wav_b64 = base64.b64encode(b'RIFFxxxxWAVEfmt ').decode()
             pcm_b64 = base64.b64encode(b'\x00\x00' * 100).decode()
-
-            r_grok = inbox.transcribe({'agent': 'grok', 'wavBase64': wav_b64, 'pcmBase64': pcm_b64})
-            self.assertEqual(r_grok, {'text': 'Hello from Grok Transcribe', 'provider': 'grok'})
-
-            r_fo = inbox.transcribe({'agent': 'fo', 'wavBase64': wav_b64, 'pcmBase64': pcm_b64})
-            self.assertEqual(r_fo, {'text': 'Hello from Grok Transcribe', 'provider': 'grok'})
-            self.assertEqual(inbox.nuncio.transcribe.call_args.kwargs['route'], 'grok')
-
-            # 3. Grok failing, or no Grok recording, is the 503 the core reads.
-            inbox.nuncio.transcribe.side_effect = inbox_server.GrokError('Grok signed out')
+            for body in ({'agent': 'grok', 'wavBase64': wav_b64, 'pcmBase64': pcm_b64},
+                         {'agent': 'dot', 'wavBase64': wav_b64}):
+                with self.assertRaises(inbox_server.InboxError) as failed:
+                    inbox.transcribe(body)
+                self.assertEqual((str(failed.exception), failed.exception.status),
+                                 ('Connect a Dot (ChatGPT) or Grok account to transcribe speech.', 503))
             with self.assertRaises(inbox_server.InboxError) as failed:
-                inbox.transcribe({'agent': 'boardy', 'wavBase64': wav_b64, 'pcmBase64': pcm_b64})
-            self.assertEqual((str(failed.exception), failed.exception.status), ('Grok signed out', 503))
-            with self.assertRaises(inbox_server.InboxError) as failed:
-                inbox.transcribe({'agent': 'dot', 'wavBase64': wav_b64})
-            self.assertEqual((str(failed.exception), failed.exception.status),
-                             ('Connect a Dot (ChatGPT) or Grok account to transcribe speech.', 503))
+                inbox.transcribe({'agent': 'fo'})
+            self.assertEqual((str(failed.exception), failed.exception.status), ('No audio was recorded.', 400))
         finally:
             inbox.hub.stop_all()
 

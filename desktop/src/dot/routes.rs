@@ -369,8 +369,7 @@ pub struct DotCore {
     session: tokio::sync::Mutex<(Option<String>, Option<Instant>)>,
     /// The process secret the Tauri shell sends as `X-Mossline-Native`.
     native_key: Option<String>,
-    /// The core's Grok, with `CLOVY_GROK_CORE=1`: it then transcribes for Grok instead of
-    /// Agent Hub.
+    /// The core's Grok, which transcribes for Grok.
     grok: std::sync::OnceLock<Arc<crate::grok::service::Grok>>,
 }
 
@@ -617,8 +616,8 @@ impl DotCore {
     }
 
     /// `POST /api/transcribe`: Agent Hub's checks and provider order. ChatGPT is asked here
-    /// with a Dot account; Grok is the core's own with `CLOVY_GROK_CORE=1`, else Agent
-    /// Hub's, which gets the same body.
+    /// with a Dot account, Grok with the core's own Grok, else Agent Hub's, which gets the
+    /// same body.
     async fn transcribe(&self, request: Request<Incoming>, hub_port: u16) -> Reply {
         let forwarded: Vec<_> = [HOST, COOKIE, ORIGIN, CONTENT_TYPE]
             .into_iter()
@@ -1555,7 +1554,14 @@ mod served {
             vec!["http://127.0.0.1:1421".into()],
             Some(NATIVE_KEY.into()),
         );
-        crate::core::start_with(listener, hub_port, core, None).unwrap();
+        crate::core::start_with(
+            listener,
+            hub_port,
+            core,
+            None,
+            crate::slack::SlackCore::idle(),
+        )
+        .unwrap();
         Served {
             port,
             hub,

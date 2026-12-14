@@ -1,6 +1,6 @@
 """Unified bridge runtime for Clovy's Agent Hub.
 
-Consolidates shared bridge infrastructure across Grok, Fo, Slack, and
+Consolidates shared bridge infrastructure across Fo, Slack, and
 iMessage/Beeper into one stdlib-only core:
 - HttpPool: thread-safe HTTP/HTTPS keep-alive connection pool with redirect
   blocking, response size caps, and reuse telemetry.
@@ -8,24 +8,19 @@ iMessage/Beeper into one stdlib-only core:
   notifications across all bridges.
 - BridgeHub: unified adapter registry, health/metrics snapshot, and clean
   lifecycle teardown.
-- NodeBridgeWorker: persistent multiplexed JSON-RPC supervisor for the single
-  warm Node.js bridge worker (bridge_worker.mjs), eliminating per-request V8
-  cold starts for Grok and Slack.
-- Clovy's data folders, shared atomic private file I/O, bounded reads, NoRedirect, and
-  process reaping.
+- Clovy's data folder, shared atomic private file I/O, bounded reads and NoRedirect.
 """
 
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import http.client
 import json
 import os
 from pathlib import Path
 import select
 import ssl
-import subprocess
 import sys
 import tempfile
 import threading
@@ -82,16 +77,8 @@ def _support_dir():
     return (Path(xdg) if xdg else Path.home() / '.local/share') / 'mossline'
 
 
-def _runtime_dir():
-    override = os.environ.get('MOSS_RUNTIME_DIR', '').strip()
-    if override:
-        return Path(override)
-    return SUPPORT / 'runtime'
-
-
-# Clovy's data folder, and the folder of runtimes it ships (grokbot).
+# Clovy's data folder.
 SUPPORT = _support_dir()
-RUNTIME = _runtime_dir()
 
 
 def write_private_json(path, data, *, compact=False):
@@ -119,26 +106,6 @@ def read_bounded(stream, limit: int = DEFAULT_MAX_BYTES) -> bytes:
     if len(data) > limit:
         raise ValueError(f"Response exceeded {limit} byte safety cap.")
     return data
-
-
-def reap_process(proc, timeout: float = 3.0):
-    """Gracefully terminate a subprocess, escalating to kill() if it does not exit."""
-    if proc is None:
-        return
-    try:
-        if proc.poll() is not None:
-            return
-        proc.terminate()
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-    except OSError:
-        pass
 
 
 class HttpPoolError(RuntimeError):
@@ -394,7 +361,7 @@ class BridgeRegistration:
 
 
 class BridgeHub:
-    """Unified registry for all Clovy agent bridges (Dot, Grok, Fo, Slack, iMessage)."""
+    """Unified registry for Agent Hub's bridges (Fo, Slack, iMessage)."""
 
     def __init__(self, http_pool: HttpPool | None = None, event_bus: EventBus | None = None):
         self.http = http_pool or SHARED_HTTP_POOL
@@ -402,7 +369,6 @@ class BridgeHub:
         self.events = event_bus or EventBus()
         self._lock = threading.Lock()
         self._bridges: dict[str, BridgeRegistration] = {}
-        self._worker: NodeBridgeWorker | None = None
 
     def register(
         self,
@@ -421,14 +387,9 @@ class BridgeHub:
                 stop_fn=stop_fn,
             )
 
-    def attach_worker(self, worker: "NodeBridgeWorker"):
-        with self._lock:
-            self._worker = worker
-
     def snapshot(self) -> dict:
         with self._lock:
             entries = list(self._bridges.values())
-            worker = self._worker
         bridges = {}
         for entry in entries:
             try:
@@ -445,225 +406,17 @@ class BridgeHub:
             "bridges": bridges,
             "httpPool": self.http.stats(),
             "eventBus": self.events.stats(),
-            "nodeWorker": worker.stats() if worker else {"running": False},
         }
 
     def stop_all(self):
         self.events.close()
         with self._lock:
             entries = list(self._bridges.values())
-            worker = self._worker
         for entry in entries:
             if callable(entry.stop_fn):
                 try:
                     entry.stop_fn()
                 except Exception:
                     pass
-        if worker is not None:
-            try:
-                worker.stop()
-            except Exception:
-                pass
         if self._owns_http:
             self.http.close()
-
-
-class NodeBridgeError(RuntimeError):
-    """Raised when the persistent Node bridge worker returns an error or crashes."""
-
-    def __init__(self, message: str, code: str = "worker_error"):
-        super().__init__(message)
-        self.code = code
-
-
-@dataclass
-class _PendingRpc:
-    event: threading.Event = field(default_factory=threading.Event)
-    result: object = None
-    error: NodeBridgeError | None = None
-
-
-class NodeBridgeWorker:
-    """Supervises ONE persistent warm Node.js bridge worker (bridge_worker.mjs).
-
-    Multiplexes JSON-RPC calls (Grok reader, attachment, profile, voice) and
-    long-lived live streams (Grok feed, Slack Socket Mode) over a single
-    stdin/stdout NDJSON pipe — eliminating per-call Node.js cold starts.
-    """
-
-    def __init__(self, node_bin: str, worker_script: Path, env: dict[str, str] | None = None):
-        self._node = node_bin
-        self._script = Path(worker_script)
-        self._env = env
-        self._lock = threading.Lock()
-        self._write_lock = threading.Lock()
-        self._proc: subprocess.Popen | None = None
-        self._reader: threading.Thread | None = None
-        self._next_id = 0
-        self._pending: dict[int, _PendingRpc] = {}
-        self._stream_handlers: dict[str, list] = {}
-        self._stopped = False
-        self._calls = 0
-        self._restarts = 0
-
-    def available(self) -> bool:
-        return bool(self._node and self._script.is_file())
-
-    def on_stream(self, stream_name: str, callback):
-        with self._lock:
-            self._stream_handlers.setdefault(stream_name, []).append(callback)
-
-    def _ensure_started(self):
-        with self._lock:
-            if self._stopped:
-                raise NodeBridgeError("Bridge worker is stopped.", "stopped")
-            if self._proc is not None and self._proc.poll() is None:
-                return self._proc
-            if not self.available():
-                raise NodeBridgeError("Node bridge worker is unavailable.", "unavailable")
-            proc = subprocess.Popen(
-                [self._node, str(self._script)],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                env=self._env,
-            )
-            self._proc = proc
-            self._restarts += 1
-            reader = threading.Thread(
-                target=self._read_loop,
-                args=(proc,),
-                name="clovy-node-bridge",
-                daemon=True,
-            )
-            self._reader = reader
-            reader.start()
-            return proc
-
-    def _read_loop(self, proc: subprocess.Popen):
-        stdout = proc.stdout
-        try:
-            if stdout is None:
-                return
-            for raw_line in stdout:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    msg = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(msg, dict):
-                    continue
-                if "id" in msg and isinstance(msg["id"], int):
-                    req_id = msg["id"]
-                    with self._lock:
-                        slot = self._pending.pop(req_id, None)
-                    if slot is not None:
-                        if "error" in msg and msg["error"] is not None:
-                            err = msg["error"]
-                            if isinstance(err, dict):
-                                slot.error = NodeBridgeError(
-                                    str(err.get("message") or "Bridge worker error."),
-                                    str(err.get("code") or "worker_error"),
-                                )
-                            else:
-                                slot.error = NodeBridgeError(str(err))
-                        else:
-                            slot.result = msg.get("result")
-                        slot.event.set()
-                elif "stream" in msg and isinstance(msg.get("stream"), str):
-                    stream_name = msg["stream"]
-                    event = msg.get("event")
-                    with self._lock:
-                        handlers = list(self._stream_handlers.get(stream_name, ()))
-                    for handler in handlers:
-                        try:
-                            handler(event)
-                        except Exception:
-                            pass
-        finally:
-            if stdout is not None:
-                try:
-                    stdout.close()
-                except OSError:
-                    pass
-            with self._lock:
-                current = self._proc is proc
-                if current:
-                    self._proc = None
-                pending = list(self._pending.values())
-                self._pending.clear()
-                # Live streams (Grok feed, Slack watch) die with the process:
-                # tell their owners so they start again on a new worker.
-                exited = current and not self._stopped
-                handlers = [h for hs in self._stream_handlers.values() for h in hs] if exited else []
-            for slot in pending:
-                slot.error = NodeBridgeError("Bridge worker exited unexpectedly.", "worker_exited")
-                slot.event.set()
-            for handler in handlers:
-                try:
-                    handler({"workerExited": True})
-                except Exception:
-                    pass
-
-    def call(self, method: str, params: dict | None = None, timeout: float = 20.0):
-        proc = self._ensure_started()
-        with self._lock:
-            self._next_id += 1
-            req_id = self._next_id
-            slot = _PendingRpc()
-            self._pending[req_id] = slot
-            self._calls += 1
-        payload = json.dumps({"id": req_id, "method": method, "params": params or {}}) + "\n"
-        try:
-            with self._write_lock:
-                if proc.stdin is None:
-                    raise NodeBridgeError("Bridge worker stdin closed.", "worker_closed")
-                proc.stdin.write(payload)
-                proc.stdin.flush()
-        except Exception as exc:
-            with self._lock:
-                self._pending.pop(req_id, None)
-            reap_process(proc, timeout=1.0)
-            raise NodeBridgeError(f"Bridge worker write failed: {exc}", "write_failed") from exc
-
-        if not slot.event.wait(timeout=timeout):
-            with self._lock:
-                self._pending.pop(req_id, None)
-            raise NodeBridgeError(f"Bridge worker timed out on {method}.", "timeout")
-        if slot.error is not None:
-            raise slot.error
-        return slot.result
-
-    def stats(self) -> dict:
-        with self._lock:
-            running = self._proc is not None and self._proc.poll() is None
-            return {
-                "running": running,
-                "calls": self._calls,
-                "starts": self._restarts,
-                "inFlight": len(self._pending),
-            }
-
-    def stop(self):
-        with self._lock:
-            self._stopped = True
-            proc = self._proc
-            self._proc = None
-            pending = list(self._pending.values())
-            self._pending.clear()
-        for slot in pending:
-            slot.error = NodeBridgeError("Bridge worker stopped.", "stopped")
-            slot.event.set()
-        if proc is not None:
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-            except OSError:
-                pass
-            reap_process(proc, timeout=2.0)

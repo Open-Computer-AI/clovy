@@ -30,7 +30,8 @@ The original `engine.es.js` and its runtime chunk come from the published
 The Grok connector in Clovy's Rust core (`desktop/src/grok/`) ports logic from
 `grokbot-core` 0.5.1 (<https://github.com/Nuncio-hq/grokbot-cli>): the Connect
 wire, the transcript parser, the sign-in stores and token refresh. grokbot-core
-is licensed under the MIT License, Copyright (c) 2026 Nuncio.
+is licensed under the MIT License, Copyright (c) 2026 Nuncio. Clovy no longer
+bundles the grokbot CLI or a Node.js runtime; only the ported logic ships.
 
 ## Agent icons
 

@@ -292,6 +292,14 @@ stops and the user decides.
   exercised on the real account on purpose: sign-out, deletes, renames,
   routine toggles, voice calls. Next: Slack's live socket into the core, then
   delete Node and Agent Hub's Grok code, release.
+- Grok stage (stage 4): Node removed. The Grok core is the only Grok path;
+  Agent Hub's Grok code, the grokbot runtime and every Node file Clovy ran are
+  deleted. Slack's live socket moved into the core with the smallest seam: the
+  core holds the Socket Mode connection (`POST /api/core/slack/watch`, process
+  secret, one JSON line per event) and Agent Hub keeps the rest of Slack until
+  stage 2. Checked live: no Node process under Clovy, every connection as
+  before, Grok served by the core, Slack `live: true`, and a test reply in the
+  Instinct DM came back as a socket event.
 
 ## 6. Risks and open questions
 

@@ -26,7 +26,7 @@
 - **Live animated avatars** — Interactive 3D ChatGPT Dot characters (with preset character picker, idle animations, working reactions, and cursor gaze) and live Grok Bot SVG avatars.
 - **Rich attachments & file opening** — Send and receive files (`.xlsx`, `.csv`, `.pdf`, images, code, etc.) across Dot, Grok, and iMessage with one-click local download & open.
 - **Guided first-run onboarding** — Connects your accounts cleanly on a fresh machine without terminal setup.
-- **100% standalone desktop installers** — Bundles the native Tauri shell, React frontend, Python Agent Hub backend, portable Python 3.13, `grokbot`, and fallback Node.js 22. ChatGPT Dots are served by the Rust core itself, with no extra runtime.
+- **100% standalone desktop installers** — Bundles the native Tauri shell, React frontend, Python Agent Hub backend, and portable Python 3.13. ChatGPT Dots, Grok and Slack's live socket are served by the Rust core itself, with no extra runtime and no Node.js.
 
 ---
 
@@ -111,7 +111,7 @@ node scripts/package-linux-docker.mjs amd64
 node scripts/package-linux-docker.mjs arm64
 ```
 
-Outputs to `.mossline/release/linux-amd64/` and `.mossline/release/linux-arm64/`. Each build compiles and bundles native Linux Python 3.13, `grokbot`, and fallback Node.js 22.
+Outputs to `.mossline/release/linux-amd64/` and `.mossline/release/linux-arm64/`. Each build compiles and bundles native Linux Python 3.13.
 
 Automated cross-platform builds are also configured in [`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml).
 
