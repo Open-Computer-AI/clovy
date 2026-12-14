@@ -101,7 +101,7 @@ impl Pair {
     }
 
     /// `parseTokenPair`: both tokens non-empty strings.
-    fn from_json(value: &Value) -> Option<Self> {
+    pub fn from_json(value: &Value) -> Option<Self> {
         let access = value
             .get("accessToken")?
             .as_str()
@@ -166,6 +166,12 @@ pub trait PairStore: Send + Sync {
     fn load(&self) -> Result<Option<Pair>, AuthError>;
     fn save(&self, pair: &Pair) -> Result<(), AuthError>;
     fn clear(&self);
+    /// Signs out: true when a sign-in was removed, false when there was none.
+    fn remove(&self) -> Result<bool, AuthError> {
+        let had = self.load().ok().flatten().is_some();
+        self.clear();
+        Ok(had)
+    }
 }
 
 /// How a run ended, as grokbot's runner reports it: a code, 127 when `security` could not
@@ -339,6 +345,27 @@ impl PairStore for CliStore {
         ];
         let _ = self.run.run(SECURITY, &args, None, SILENT_TIMEOUT);
     }
+
+    /// `grokbot logout`: true when the item was deleted, false when there was none (or
+    /// off macOS); any other `security` failure is an error.
+    fn remove(&self) -> Result<bool, AuthError> {
+        if !self.mac {
+            return Ok(false);
+        }
+        *lock(&self.cached) = None;
+        let args = [
+            "delete-generic-password",
+            "-a",
+            CLI_ACCOUNT,
+            "-s",
+            CLI_SERVICE,
+        ];
+        match code_of(&self.run.run(SECURITY, &args, None, SILENT_TIMEOUT)) {
+            Some(0) => Ok(true),
+            Some(NOT_FOUND) => Ok(false),
+            _ => Err(AuthError::Keychain),
+        }
+    }
 }
 
 /// An extra account's pair, as Agent Hub keeps it: a Keychain item (padded base64 JSON)
@@ -430,6 +457,20 @@ impl PairStore for ExtraStore {
             EXTRA_SERVICE,
         ];
         let _ = self.run.run(SECURITY, &args, None, SILENT_TIMEOUT);
+    }
+
+    fn remove(&self) -> Result<bool, AuthError> {
+        if !self.mac {
+            return Ok(std::fs::remove_file(self.file()).is_ok());
+        }
+        let args = [
+            "delete-generic-password",
+            "-a",
+            &self.account,
+            "-s",
+            EXTRA_SERVICE,
+        ];
+        Ok(code_of(&self.run.run(SECURITY, &args, None, SILENT_TIMEOUT)) == Some(0))
     }
 }
 
@@ -592,7 +633,16 @@ pub struct Refresher {
 /// The auth API: `GROKBOT_API_BASE_URL` when it is https (or http on localhost), else
 /// the backend. Origin only.
 pub fn auth_base() -> String {
-    std::env::var("GROKBOT_API_BASE_URL")
+    safe_base("GROKBOT_API_BASE_URL", super::wire::BACKEND)
+}
+
+/// The sign-in page's site: `GROKBOT_WEBSITE_URL` by the same rule, else cursor.com.
+pub fn website() -> String {
+    safe_base("GROKBOT_WEBSITE_URL", super::wire::ORIGIN)
+}
+
+fn safe_base(name: &str, default: &str) -> String {
+    std::env::var(name)
         .ok()
         .and_then(|raw| reqwest::Url::parse(raw.trim()).ok())
         .filter(|url| {
@@ -601,7 +651,7 @@ pub fn auth_base() -> String {
                     && matches!(url.host_str(), Some("localhost" | "127.0.0.1")))
         })
         .map_or_else(
-            || super::wire::BACKEND.to_string(),
+            || default.to_string(),
             |url| url.origin().ascii_serialization(),
         )
 }
@@ -724,6 +774,22 @@ impl TokenSource {
     /// Forget the reused token, after the backend refused it.
     pub fn forget(&self) {
         *lock(&self.reused) = None;
+    }
+
+    /// Keeps a new sign-in's pair (a finished browser sign-in).
+    pub async fn save(&self, pair: Pair) -> Result<(), AuthError> {
+        let store = self.store.clone();
+        let saved = blocking(move || store.save(&pair)).await;
+        self.forget();
+        saved
+    }
+
+    /// Removes the stored sign-in: whether there was one.
+    pub async fn remove(&self) -> Result<bool, AuthError> {
+        let store = self.store.clone();
+        let removed = blocking(move || store.remove()).await;
+        self.forget();
+        removed
     }
 
     pub async fn token(&self) -> Result<String, AuthError> {

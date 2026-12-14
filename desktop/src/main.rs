@@ -119,9 +119,9 @@ fn dot_core(native_key: Option<String>) -> Result<std::sync::Arc<dot::routes::Do
     Ok(dot::routes::DotCore::new(service, origins, native_key))
 }
 
-/// `CLOVY_GROK_CORE=1` moves Grok's messages, sends and live feed into the core; Agent
-/// Hub then runs no Grok feed of its own (`--no-grok-feed`) and keeps every other Grok
-/// route. Read once, so the core and Agent Hub always agree.
+/// `CLOVY_GROK_CORE=1` moves all of Grok into the core; Agent Hub then runs with
+/// `--no-grok`: no Nuncio, no Grok sign-in, no Grok feed, and every Grok route 404s there.
+/// Read once, so the core and Agent Hub always agree.
 static GROK_CORE: OnceLock<bool> = OnceLock::new();
 
 fn grok_core_on() -> bool {
@@ -148,8 +148,9 @@ fn grok_core(
         Some(Arc::new(AppKeychain::new(run.clone(), mac, &home))),
         refresher.clone(),
     );
+    let (extra_run, extra_home) = (run.clone(), home.clone());
     let extra = Box::new(move |account: &str| {
-        let store = ExtraStore::new(run.clone(), mac, &home, account)?;
+        let store = ExtraStore::new(extra_run.clone(), mac, &extra_home, account)?;
         Some(TokenSource::new(Arc::new(store), None, refresher.clone()))
     });
     let config = grok::service::Config {
@@ -161,6 +162,13 @@ fn grok_core(
         accounts_path: support.join("grok").join("accounts.json"),
         timing: grok::service::Timing::live(),
         locale: grok::service::system_locale(),
+        files_dir: support.join("grok").join("files"),
+        home,
+        mac,
+        run,
+        auth_base: accounts::auth_base(),
+        website: accounts::website(),
+        relay: None,
     };
     let service = grok::service::Grok::new(
         grok::wire::Wire::new(http, grok::wire::BACKEND),
@@ -358,7 +366,7 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
     #[cfg(target_os = "macos")]
     cmd.arg("--mac-messages");
     if grok_core_on() {
-        cmd.arg("--no-grok-feed");
+        cmd.arg("--no-grok");
     }
     let child = cmd
         .spawn()

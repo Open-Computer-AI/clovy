@@ -243,7 +243,50 @@ impl Wire {
             .await
             .map_err(|error| transport(method, &error))?;
         if !sent.status().is_success() {
-            return Err(failure(method, sent, token).await);
+            return Err(failure(method, sent, &[token]).await);
+        }
+        let raw = read_body(sent, FRAME_LIMIT)
+            .await
+            .map_err(|error| error.named(method))?;
+        if raw.is_empty() {
+            return Ok(Value::Object(Default::default()));
+        }
+        serde_json::from_slice(&raw).map_err(|_| {
+            WireError::new(
+                Kind::Protocol,
+                format!("{method} returned a non-JSON body."),
+            )
+        })
+    }
+
+    /// The HTTP client, for the few requests that are not RPCs (uploads, viewer files).
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// One JSON POST to `url` with only `headers` (the Box gateway's `postJson`): any 2xx is
+    /// success and an empty body is `{}`. Every one of `secrets` is cut from an error.
+    pub async fn post(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &[(String, String)],
+        body: &Value,
+        timeout: Duration,
+        secrets: &[&str],
+    ) -> Result<Value, WireError> {
+        let mut request = self.http.post(url).timeout(timeout);
+        for (name, value) in headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        let sent = request
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .map_err(|error| transport(method, &error))?;
+        if !sent.status().is_success() {
+            return Err(failure(method, sent, secrets).await);
         }
         let raw = read_body(sent, FRAME_LIMIT)
             .await
@@ -276,7 +319,7 @@ impl Wire {
             .await
             .map_err(|error| transport(method, &error))?;
         if !sent.status().is_success() {
-            return Err(failure(method, sent, token).await);
+            return Err(failure(method, sent, &[token]).await);
         }
         Ok(Stream {
             response: sent,
@@ -397,13 +440,13 @@ fn transport(method: &str, error: &reqwest::Error) -> WireError {
     }
 }
 
-async fn failure(method: &str, response: reqwest::Response, token: &str) -> WireError {
+async fn failure(method: &str, response: reqwest::Response, secrets: &[&str]) -> WireError {
     let status = response.status().as_u16();
     let raw = match read_body(response, ERROR_READ).await {
         Ok(raw) => String::from_utf8_lossy(&raw).into_owned(),
         Err(_) => String::new(),
     };
-    let text: String = redact(&raw, &[token]).chars().take(ERROR_CHARS).collect();
+    let text: String = redact(&raw, secrets).chars().take(ERROR_CHARS).collect();
     let detail = if text.is_empty() {
         format!("HTTP {status}")
     } else {

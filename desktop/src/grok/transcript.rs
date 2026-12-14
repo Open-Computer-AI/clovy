@@ -18,8 +18,33 @@ use serde_json::{json, Map, Value};
 // Python and JavaScript value rules.
 
 /// Python's `str.strip()` whitespace.
-fn py_space(c: char) -> bool {
+pub(crate) fn py_space(c: char) -> bool {
     c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
+}
+
+/// Python's `text.strip()`.
+pub(crate) fn strip(text: &str) -> &str {
+    text.trim_matches(py_space)
+}
+
+/// The length of `json.dumps(value, ensure_ascii=False).encode()`: Python's separators
+/// are `", "` and `": "`.
+pub(crate) fn py_dumps_len(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => {
+            2 + items.iter().map(py_dumps_len).sum::<usize>() + 2 * items.len().saturating_sub(1)
+        }
+        Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(key, value)| {
+                    Value::String(key.clone()).to_string().len() + 2 + py_dumps_len(value)
+                })
+                .sum::<usize>()
+                + 2 * map.len().saturating_sub(1)
+        }
+        other => other.to_string().len(),
+    }
 }
 
 /// `value.strip()[:limit] if isinstance(value, str) else ''`.
@@ -43,7 +68,7 @@ pub fn py_truthy(value: Option<&Value>) -> bool {
 }
 
 /// JavaScript's `Boolean(value)`: objects and arrays are always true.
-fn js_truthy(value: Option<&Value>) -> bool {
+pub(crate) fn js_truthy(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -159,7 +184,7 @@ pub fn parse_int64(value: Option<&Value>) -> Result<String, BadRow> {
 }
 
 /// Node's lenient `Buffer.from(text, "base64")`: other characters are skipped.
-fn loose_base64(text: &str) -> Vec<u8> {
+pub(crate) fn loose_base64(text: &str) -> Vec<u8> {
     const LOOSE: GeneralPurpose = GeneralPurpose::new(
         &base64::alphabet::STANDARD,
         GeneralPurposeConfig::new()

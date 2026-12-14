@@ -219,6 +219,20 @@ class RouteTests(unittest.TestCase):
                 handler.route()
             self.assertEqual(reply.call_args.args[0]['agents'], agents, header)
 
+    def test_the_report_counts_the_grok_bots_clovy_core_names(self):
+        # With CLOVY_GROK_CORE=1 the core serves Grok and names its ready bots; Agent
+        # Hub's own Grok entries are then not counted.
+        inbox = Inbox('http://127.0.0.1:4391', None, None)
+        found = {'statuses': {'grok': {'ready': True}, 'instinct': {'ready': True}}}
+        for header, agents in (('3', ['Grok ×3', 'Instinct (iMessage)']), ('0', ['Instinct (iMessage)']),
+                               ('x', ['Instinct (iMessage)']), (None, ['Grok ×1', 'Instinct (iMessage)'])):
+            handler = self.handler(inbox, 'GET', '/api/report-bug/details')
+            if header is not None:
+                handler.headers['X-Clovy-Grok-Ready'] = header
+            with patch.object(handler, 'json') as reply, patch.object(Inbox, 'connections', return_value=found):
+                handler.route()
+            self.assertEqual(reply.call_args.args[0]['agents'], agents, header)
+
     def test_only_the_cores_header_counts_dots(self):
         # A Dot entry from anywhere else is not counted: the core's header is the only source.
         inbox = Inbox('http://127.0.0.1:4391', None, None)

@@ -66,6 +66,11 @@ GROK_SIGN_IN_ROUTES = {('POST', '/api/grok/signin/start'): 'start',
                        ('GET', '/api/grok/signin/account'): 'account',
                        ('POST', '/api/grok/signin/check'): 'check'}
 GROK_ROUTE = re.compile(r'grok-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}')
+# What `--no-grok` turns away: every route that serves Grok's chats, accounts, sign-in or
+# features. Clovy's core answers all of them before they reach this service.
+NO_GROK_PATHS = re.compile(
+    r'/api/(?:grok/.*|messages/grok(?:-[0-9a-f-]{36})?|grok(?:-[0-9a-f-]{36})?/(?:history|card|file|profile))'
+)
 
 
 def is_grok_agent(value):
@@ -266,8 +271,11 @@ STATIC_MIME = {
 class Inbox:
     def __init__(self, origin, grokbot, grok_agent, frontend_origin=None, mac_messages=None,
                  nuncio=None, native_key=None, slack=None, fo=None,
-                 grok_signin=None, open_url=None, static_dir=None, internal_host=None):
+                 grok_signin=None, open_url=None, static_dir=None, internal_host=None, no_grok=False):
         self.origin = origin
+        # Behind Clovy's core with CLOVY_GROK_CORE=1 the core serves Grok itself: this
+        # service then has no Grok at all.
+        self.no_grok = no_grok
         # Behind Clovy's core the window uses `origin`, and the core reaches this
         # service on its own private loopback address. Both are accepted.
         self.hosts = {urlsplit(origin).netloc, internal_host} - {None}
@@ -585,7 +593,8 @@ try {
                 token = self.token
             statuses = {agent: status('Connect Beeper', 'Open Connections to authorize Beeper Desktop.')
                         for agent in NAMES}
-            statuses['grok'] = status('Nuncio configured', ready=True) if self.grokbot else status('Set up Nuncio', 'Start the local service with a Nuncio CLI path to enable Grok Bot.')
+            if not self.no_grok:
+                statuses['grok'] = status('Nuncio configured', ready=True) if self.grokbot else status('Set up Nuncio', 'Start the local service with a Nuncio CLI path to enable Grok Bot.')
             grok_bots = []
             if self.nuncio:
                 statuses['grok'] = status(*self.nuncio.connection(force))
@@ -794,14 +803,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def report_connections(self):
         """The connections a bug report counts. Clovy's core serves Dot and names how many
-        of its Dots are ready in X-Clovy-Dot-Ready; this service has none."""
+        of its Dots are ready in X-Clovy-Dot-Ready; this service has none. With
+        CLOVY_GROK_CORE=1 it serves Grok too, and names its ready Grok bots in
+        X-Clovy-Grok-Ready."""
         found = self.inbox.connections()
-        raw = self.headers.get('X-Clovy-Dot-Ready', '')
-        ready = int(raw) if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 2 else 0
+
+        def ready(header):
+            raw = self.headers.get(header, '')
+            return int(raw) if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 2 else 0
+
+        dots, groks = ready('X-Clovy-Dot-Ready'), ready('X-Clovy-Grok-Ready')
+        core_grok = self.headers.get('X-Clovy-Grok-Ready') is not None
         statuses = {route: state for route, state in (found.get('statuses') or {}).items()
-                    if route.split('-', 1)[0] != 'dot'}
-        if 0 < ready <= 64:
-            statuses.update({f'dot-core-{index}': {'ready': True} for index in range(ready)})
+                    if route.split('-', 1)[0] != 'dot'
+                    and not (core_grok and route.split('-', 1)[0] == 'grok')}
+        if 0 < dots <= 64:
+            statuses.update({f'dot-core-{index}': {'ready': True} for index in range(dots)})
+        if 0 < groks <= 64:
+            statuses.update({f'grok-core-{index}': {'ready': True} for index in range(groks)})
         return {**found, 'statuses': statuses}
 
     def do_GET(self):
@@ -851,6 +870,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.headers.get('Host') not in self.inbox.hosts:
             self.json({'error': 'Open the inbox using its loopback URL.'}, 403)
+            return
+        if self.inbox.no_grok and NO_GROK_PATHS.fullmatch(url.path):
+            self.json({'error': 'This inbox route does not exist.'}, 404)
             return
         try:
             if self.command in ('GET', 'HEAD') and url.path == '/api/session':
@@ -1380,6 +1402,8 @@ def main():
     parser.add_argument('--static-dir', help='Serve a built frontend dist/ directory on the same origin.')
     parser.add_argument('--no-grok-feed', action='store_true',
                         help="Clovy's core watches Grok and serves its messages; do not run a second feed.")
+    parser.add_argument('--no-grok', action='store_true',
+                        help="Leave Grok to Clovy's core: no Nuncio, Grok sign-in, feed or Grok routes.")
     parser.add_argument('--watch-stdin', action='store_true', help='Shut down when stdin reaches EOF (parent exited).')
     args = parser.parse_args()
     if args.frontend_origin and not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}', args.frontend_origin):
@@ -1396,6 +1420,8 @@ def main():
     )
     if native_key and not grokbot:
         grokbot = shutil.which(INSTALLED)
+    if args.no_grok:
+        grokbot = None
     nuncio = Nuncio(grokbot, args.grok_agent, worker=node_worker,
                     feed=not args.no_grok_feed) if native_key and grokbot else None
     grok_signin = GrokSignIn(grokbot, on_change=lambda: nuncio.check()) if nuncio else None
@@ -1424,6 +1450,7 @@ def main():
             MacMessages() if args.mac_messages else None, nuncio, native_key, slack, fo,
             grok_signin, static_dir=args.static_dir,
             internal_host=f'127.0.0.1:{server.server_port}' if args.public_port else None,
+            no_grok=args.no_grok,
         )
         if node_worker is not None:
             inbox.hub.attach_worker(node_worker)

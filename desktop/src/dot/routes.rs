@@ -369,6 +369,9 @@ pub struct DotCore {
     session: tokio::sync::Mutex<(Option<String>, Option<Instant>)>,
     /// The process secret the Tauri shell sends as `X-Mossline-Native`.
     native_key: Option<String>,
+    /// The core's Grok, with `CLOVY_GROK_CORE=1`: it then transcribes for Grok instead of
+    /// Agent Hub.
+    grok: std::sync::OnceLock<Arc<crate::grok::service::Grok>>,
 }
 
 impl DotCore {
@@ -384,7 +387,18 @@ impl DotCore {
             hub_with_body: Client::builder(TokioExecutor::new()).build_http(),
             session: tokio::sync::Mutex::new((None, None)),
             native_key: native_key.filter(|key| !key.is_empty()),
+            grok: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Transcribe for Grok with the core's Grok from now on.
+    pub fn use_grok(&self, grok: Arc<crate::grok::service::Grok>) {
+        let _ = self.grok.set(grok);
+    }
+
+    /// The write origins besides the window's own.
+    pub fn origins(&self) -> &[String] {
+        &self.origins
     }
 
     pub fn service(&self) -> &Arc<Service> {
@@ -603,7 +617,8 @@ impl DotCore {
     }
 
     /// `POST /api/transcribe`: Agent Hub's checks and provider order. ChatGPT is asked here
-    /// with a Dot account; Grok still lives in Agent Hub, which gets the same body.
+    /// with a Dot account; Grok is the core's own with `CLOVY_GROK_CORE=1`, else Agent
+    /// Hub's, which gets the same body.
     async fn transcribe(&self, request: Request<Incoming>, hub_port: u16) -> Reply {
         let forwarded: Vec<_> = [HOST, COOKIE, ORIGIN, CONTENT_TYPE]
             .into_iter()
@@ -647,13 +662,17 @@ impl DotCore {
                 Some(Err(error)) => Some(error),
                 None => None,
             };
-            let answer = self.hub_transcribe(&forwarded, raw, hub_port).await;
+            let answer = self
+                .grok_transcribe(&forwarded, raw, hub_port, agent, pcm_text, language)
+                .await;
             return match (answer.status().as_u16(), error) {
                 (503, Some(error)) => error_reply(Refusal(503, error)),
                 _ => answer,
             };
         }
-        let answer = self.hub_transcribe(&forwarded, raw, hub_port).await;
+        let answer = self
+            .grok_transcribe(&forwarded, raw, hub_port, agent, pcm_text, language)
+            .await;
         if answer.status().as_u16() != 503 {
             return answer;
         }
@@ -664,6 +683,34 @@ impl DotCore {
                 error_reply(Refusal(503, error))
             }
             _ => answer_with(503, hub_error.unwrap_or_else(|| NO_TRANSCRIBER.into())),
+        }
+    }
+
+    /// Grok's half of `/api/transcribe`: the core's Grok when it has one (Agent Hub's
+    /// `transcribe` for Grok), else the same request at Agent Hub.
+    async fn grok_transcribe(
+        &self,
+        headers: &[(hyper::header::HeaderName, HeaderValue)],
+        raw: Bytes,
+        hub_port: u16,
+        agent: &str,
+        pcm: &str,
+        language: &str,
+    ) -> Reply {
+        let Some(grok) = self.grok.get() else {
+            return self.hub_transcribe(headers, raw, hub_port).await;
+        };
+        if pcm.is_empty() {
+            return error_reply(refusal(503, NO_TRANSCRIBER));
+        }
+        let route = if agent == "grok" || grok_route(agent) {
+            agent
+        } else {
+            "grok"
+        };
+        match grok.transcribe(pcm, route, language).await {
+            Ok(found) => reply(200, &found),
+            Err(crate::grok::service::GrokError(text)) => error_reply(Refusal(503, text)),
         }
     }
 
@@ -903,7 +950,9 @@ async fn read_json(
 }
 
 /// `read_attachment`: one `file` part and an optional UTF-8 `text` caption.
-async fn read_attachment(request: Request<Incoming>) -> Result<(String, Upload), Refusal> {
+pub(crate) async fn read_attachment(
+    request: Request<Incoming>,
+) -> Result<(String, Upload), Refusal> {
     let size = match content_length(&request) {
         None => 0,
         Some(Ok(size)) => size,

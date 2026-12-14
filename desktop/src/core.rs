@@ -150,6 +150,8 @@ pub fn start_with(
 
 /// How many of the core's Dots are ready, for Agent Hub's bug report.
 const READY_DOTS: &str = "x-clovy-dot-ready";
+/// How many of the core's Grok bots are ready, likewise.
+const READY_GROKS: &str = "x-clovy-grok-ready";
 
 async fn handle(
     request: Request<Incoming>,
@@ -166,10 +168,17 @@ async fn handle(
     if let Some(response) = answer(&request, public) {
         return Ok(response);
     }
-    // Agent Hub counts the core's Dots in a bug report by this header, which only the
-    // core may set.
+    // The Grok computer viewer, on `localhost` rather than the window's origin.
+    if let Some(grok) = &grok {
+        if let Some(reply) = grok.viewer(&request, public).await {
+            return Ok(routes::boxed(reply));
+        }
+    }
+    // Agent Hub counts the core's Dots and Grok bots in a bug report by these headers,
+    // which only the core may set.
     let mut request = request;
     request.headers_mut().remove(READY_DOTS);
+    request.headers_mut().remove(READY_GROKS);
     if matches!(
         request.uri().path(),
         "/api/report-bug" | "/api/report-bug/details"
@@ -178,6 +187,12 @@ async fn handle(
         request
             .headers_mut()
             .insert(READY_DOTS, HeaderValue::from(ready));
+        if let Some(grok) = &grok {
+            let ready = grok.grok().ready_count().min(64);
+            request
+                .headers_mut()
+                .insert(READY_GROKS, HeaderValue::from(ready));
+        }
     }
     if let Some(grok) = &grok {
         let kind = request
@@ -191,20 +206,7 @@ async fn handle(
         }
     }
     match routes::claim(request.method(), request.uri().path()) {
-        None => {
-            let (method, path) = (request.method().clone(), request.uri().path().to_string());
-            let response = forward(request, &client, hub_port).await;
-            let Some(grok) = &grok else {
-                return Ok(response);
-            };
-            if grok::routes::may_link(&method, &path) {
-                return Ok(grok.watch_link(response).await);
-            }
-            if response.status().is_success() && grok::routes::changes_grok(&method, &path) {
-                grok.grok().check();
-            }
-            Ok(response)
-        }
+        None => Ok(forward(request, &client, hub_port).await),
         Some(routes::Claim::Status) => {
             let force = request
                 .uri()

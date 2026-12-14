@@ -433,6 +433,45 @@ class InboxTests(unittest.TestCase):
                     else:
                         self.assertEqual(refused.call_args.args[1], 403)
 
+    def test_no_grok_leaves_every_grok_route_and_status_to_clovys_core(self):
+        inbox = Inbox('http://127.0.0.1:4391', '/test/grokbot', None, internal_host='127.0.0.1:4393',
+                      native_key='native', no_grok=True)
+        self.assertNotIn('grok', inbox.connections(force=True)['statuses'])
+        handler = Handler.__new__(Handler)
+        handler.server = type('Server', (), {'inbox': inbox})()
+        uuid = 'grok-0123abcd-0123-4567-89ab-0123456789ab'
+        for command, path in [('GET', '/api/messages/grok'), ('POST', f'/api/messages/{uuid}'),
+                              ('GET', '/api/grok/updates'), ('GET', '/api/grok/accounts'),
+                              ('POST', '/api/grok/accounts/add/start'),
+                              ('POST', '/api/grok/accounts/acct-0123456789ab/remove'),
+                              ('GET', '/api/grok/signin/status'), ('POST', '/api/grok/signin/signout'),
+                              ('GET', f'/api/{uuid}/history'), ('POST', '/api/grok/card'),
+                              ('POST', '/api/grok/file'), ('GET', f'/api/{uuid}/profile'),
+                              ('GET', '/api/grok/inspector'), ('POST', '/api/grok/routines/toggle'),
+                              ('POST', '/api/grok/files/delete'), ('POST', '/api/grok/interrupt'),
+                              ('POST', '/api/grok/voice/session'), ('POST', '/api/grok/voice/tool'),
+                              ('POST', '/api/grok/voice/end'), ('POST', '/api/grok/voice/set'),
+                              ('POST', '/api/grok/computer')]:
+            with self.subTest(path=path):
+                handler.command, handler.path = command, path
+                handler.headers = {'Host': '127.0.0.1:4393', 'X-Mossline-Native': 'native',
+                                   'Cookie': f'inbox_session={inbox.session}', 'Origin': 'http://127.0.0.1:4391'}
+                with patch.object(handler, 'json') as reply:
+                    handler.route()
+                self.assertEqual(reply.call_args.args, ({'error': 'This inbox route does not exist.'}, 404))
+        # The viewer's own host has nothing to serve either.
+        handler.command, handler.path = 'GET', '/grok-viewer/' + 'a' * 32 + '/index.html'
+        handler.headers = {'Host': 'localhost:4391'}
+        with patch.object(handler, 'json') as reply:
+            handler.route()
+        self.assertEqual(reply.call_args.args[1], 404)
+        # The rest of the service still answers.
+        handler.command, handler.path = 'GET', '/api/session'
+        handler.headers = {'Host': '127.0.0.1:4393'}
+        with patch.object(handler, 'respond') as response:
+            handler.route()
+        self.assertEqual(response.call_args.args[0], 200)
+
     def test_every_dot_route_and_status_is_left_to_clovys_core(self):
         inbox = Inbox('http://127.0.0.1:4391', None, None, internal_host='127.0.0.1:4393',
                       native_key='native')

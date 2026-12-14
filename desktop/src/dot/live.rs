@@ -202,7 +202,7 @@ enum Ended {
     Failed,
 }
 
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 fn tls() -> Option<Arc<rustls::ClientConfig>> {
@@ -219,7 +219,7 @@ fn tls() -> Option<Arc<rustls::ClientConfig>> {
 }
 
 /// A TCP (and for `wss://`, TLS) stream to `url`'s host. Plain `ws://` only in tests.
-async fn open(url: &str) -> Option<Box<dyn Io>> {
+pub(crate) async fn open(url: &str) -> Option<Box<dyn Io>> {
     let (secure, rest) = match url.strip_prefix("wss://") {
         Some(rest) => (true, rest),
         None if cfg!(test) => (false, url.strip_prefix("ws://")?),

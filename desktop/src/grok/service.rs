@@ -1,11 +1,14 @@
 //! The Grok connector's state: which bots there are (G4), their transcripts and the
-//! history cache (G5), the live feed (G6) and sending text (G7).
+//! history cache (G5), the live feed (G6) and sending text (G7). The rest of the window's
+//! Grok features live in the submodules: files and attachments (G8), cards (G9), the
+//! profile, inspector and bot actions (G10, G11), voice and transcription (G12), the
+//! computer viewer (G13) and sign-in (G14).
 //!
 //! A port of `Nuncio` in `agent-hub/grok_nuncio.py` and the feed in
 //! `agent-hub/bridge_worker.mjs`, calling the Grok Bot backend directly instead of the
 //! grokbot CLI. Texts the window shows are Agent Hub's, unchanged.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -16,7 +19,15 @@ use serde_json::{json, Map, Value};
 use super::accounts::{load_extras, AuthError, Extra, TokenSource};
 use super::transcript::{self, Event};
 use super::wire::{Kind, Wire, WireError};
-use crate::dot::accounts::{random_bytes, write_private};
+use crate::dot::accounts::{random_bytes, write_private, Run};
+
+mod actions;
+mod computer;
+mod files;
+mod signin;
+mod voice;
+
+pub use computer::Asset;
 
 pub const CACHE_VERSION: u64 = 4;
 const PAGE: usize = 50;
@@ -25,6 +36,7 @@ const FEED_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const EXTRA_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const SEND_TIMEOUT: Duration = Duration::from_secs(20);
+const OLDER_KEPT: usize = 2000;
 
 pub const CHECKING: &str = "Checking the local Nuncio sign-in.";
 pub const SIGN_IN: &str = "Sign in to Nuncio to reconnect Grok Bot.";
@@ -54,6 +66,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrokError(pub String);
 
+/// A failure with its own HTTP status, as Agent Hub's `InboxError`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status(pub u16, pub String);
+
+impl From<GrokError> for Status {
+    fn from(GrokError(text): GrokError) -> Self {
+        Self(409, text)
+    }
+}
+
+pub(crate) fn status(code: u16, text: &str) -> Status {
+    Status(code, text.into())
+}
+
 fn refused(text: &str) -> GrokError {
     GrokError(text.into())
 }
@@ -66,6 +92,11 @@ pub struct Timing {
     pub retry_max: Duration,
     pub healthy: Duration,
     pub updates: Duration,
+    /// How long a browser sign-in may wait before it times out.
+    pub login_life: Duration,
+    /// The sign-in poll's first and longest delay.
+    pub poll_first: Duration,
+    pub poll_most: Duration,
 }
 
 impl Timing {
@@ -76,8 +107,21 @@ impl Timing {
             retry_max: Duration::from_secs(30),
             healthy: Duration::from_secs(60),
             updates: Duration::from_secs(20),
+            login_life: Duration::from_secs(15 * 60),
+            poll_first: Duration::from_secs(1),
+            poll_most: Duration::from_secs(10),
         }
     }
+}
+
+/// Tests only: where requests to hosts Grok names (upload, gateway, viewer and voice
+/// addresses) go instead, after the same checks. Never set in the app.
+#[derive(Clone)]
+pub struct Relay {
+    /// An `http://127.0.0.1:<port>` origin for https requests.
+    pub http: String,
+    /// A `ws://127.0.0.1:<port>` origin for wss sockets.
+    pub ws: String,
 }
 
 /// What a sent message carries besides its text.
@@ -94,6 +138,17 @@ pub struct Config {
     pub accounts_path: PathBuf,
     pub timing: Timing,
     pub locale: Locale,
+    /// `SUPPORT/grok/files`: the bots' files, downloaded to open them.
+    pub files_dir: PathBuf,
+    /// The home folder: grokbot's `~/.grokbot` and the Grok Bot app's files are in it.
+    pub home: PathBuf,
+    pub mac: bool,
+    /// Runs `open`, `xattr` and `security`; tests record instead.
+    pub run: Arc<dyn Run>,
+    /// The sign-in poll's API origin and the sign-in page's origin.
+    pub auth_base: String,
+    pub website: String,
+    pub relay: Option<Relay>,
 }
 
 /// Makes an extra account's token source, None for an id that cannot be one.
@@ -212,6 +267,14 @@ struct State {
     feed: HashMap<String, Map<String, Value>>,
     updated: HashMap<String, i64>,
     transcripts: HashMap<String, Transcript>,
+    /// Rows of older pages, by bot and entry id (at most 2000 a bot), so cards and files
+    /// on them can still be answered and opened.
+    older: HashMap<String, Vec<(String, Value)>>,
+    /// The file name of each attachment sent lately, by bot and message id (at most 100),
+    /// so its echo shows the name.
+    sends: VecDeque<(String, String, String)>,
+    /// Each bot's profile as last read or saved, and when.
+    profiles: HashMap<String, (Instant, Value)>,
     /// Bumped when the bots change: a feed task of an older generation stops.
     generation: u64,
     watchers: Vec<tokio::task::JoinHandle<()>>,
@@ -276,6 +339,10 @@ pub struct Grok {
     cache_written: Mutex<u64>,
     /// Tells the window to read `/api/status` again.
     on_status: Box<dyn Fn() + Send + Sync>,
+    voice: Mutex<voice::Calls>,
+    viewers: Mutex<Vec<computer::Viewer>>,
+    logins: Mutex<signin::Logins>,
+    gateways: tokio::sync::Mutex<HashMap<String, actions::Gateway>>,
 }
 
 impl Grok {
@@ -298,6 +365,10 @@ impl Grok {
             cache_seq: AtomicU64::new(0),
             cache_written: Mutex::new(0),
             on_status,
+            voice: Mutex::default(),
+            viewers: Mutex::default(),
+            logins: Mutex::default(),
+            gateways: tokio::sync::Mutex::default(),
         })
     }
 
@@ -504,6 +575,21 @@ impl Grok {
     }
 
     /// `accounts_summary`.
+    /// How many Grok connections a bug report counts as ready: each bot, or the sign-in
+    /// alone while it has none.
+    pub fn ready_count(&self) -> usize {
+        let state = lock(&self.state);
+        match state.bots.len() {
+            0 => usize::from(state.connection().ready),
+            bots => bots,
+        }
+    }
+
+    /// Tells the window to read `/api/status` again.
+    pub fn status_changed(&self) {
+        (self.on_status)();
+    }
+
     pub fn accounts_summary(&self) -> Vec<Value> {
         let state = lock(&self.state);
         let count = |account: &str| {
@@ -937,11 +1023,22 @@ impl Grok {
             let Some(seq) = object.get("seq").and_then(transcript::py_int) else {
                 continue;
             };
-            let name = rows
-                .get(&seq)
-                .and_then(|row| row.get("attachmentName"))
+            let sent = object
+                .get("clientNonce")
                 .and_then(Value::as_str)
-                .map(String::from);
+                .and_then(|nonce| {
+                    let at = state
+                        .sends
+                        .iter()
+                        .position(|(bot, id, _)| bot == agent && id == nonce)?;
+                    state.sends.remove(at).map(|(_, _, name)| name)
+                });
+            let name = sent.or_else(|| {
+                rows.get(&seq)
+                    .and_then(|row| row.get("attachmentName"))
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            });
             match transcript::cached_entry(entry, name.as_deref()) {
                 Some(row) => {
                     rows.insert(seq, row);
@@ -1082,6 +1179,25 @@ impl Grok {
 
     // Reading (G5) and sending (G7).
 
+    /// `known_row`: a row of the live conversation, else of an older page read since.
+    fn known_row(&self, agent: &str, entry: &str) -> Option<Value> {
+        let state = lock(&self.state);
+        let live = state.transcripts.get(agent).and_then(|saved| {
+            saved
+                .rows
+                .values()
+                .find(|row| row.get("entryId").and_then(Value::as_str) == Some(entry))
+        });
+        live.cloned().or_else(|| {
+            state
+                .older
+                .get(agent)?
+                .iter()
+                .find(|(id, _)| id == entry)
+                .map(|(_, row)| row.clone())
+        })
+    }
+
     fn target(&self, route: &str) -> Result<(String, String), GrokError> {
         let state = lock(&self.state);
         let agent = state.resolve(route)?;
@@ -1159,7 +1275,20 @@ impl Grok {
             .iter()
             .filter_map(|entry| transcript::cached_entry(entry, None))
             .collect();
-        let state = lock(&self.state);
+        let mut state = lock(&self.state);
+        let kept = state.older.entry(agent.clone()).or_default();
+        for row in &rows {
+            let Some(id) = row.get("entryId").and_then(Value::as_str) else {
+                continue;
+            };
+            match kept.iter_mut().find(|(seen, _)| seen == id) {
+                Some(slot) => slot.1 = row.clone(),
+                None => kept.push((id.to_string(), row.clone())),
+            }
+        }
+        let over = kept.len().saturating_sub(OLDER_KEPT);
+        kept.drain(..over);
+        let state = &*state;
         let route = |id: &str| state.route(id);
         Ok(
             json!({"messages": transcript::grok_messages(&rows, Some(&route)), "more": count >= PAGE}),
@@ -1352,6 +1481,7 @@ pub mod testing {
         pub dir: PathBuf,
         pub statuses: Arc<AtomicUsize>,
         pub primary: Arc<Memory>,
+        pub programs: Arc<Programs>,
     }
 
     impl Drop for World {
@@ -1396,6 +1526,42 @@ pub mod testing {
             retry_max: Duration::from_millis(120),
             healthy: Duration::from_secs(60),
             updates: Duration::from_millis(300),
+            login_life: Duration::from_secs(15 * 60),
+            poll_first: Duration::from_millis(5),
+            poll_most: Duration::from_millis(20),
+        }
+    }
+
+    /// Records the programs it is asked to run, answering with `codes` by program name
+    /// (0 when none is given).
+    #[derive(Default)]
+    pub struct Programs {
+        pub ran: Mutex<Vec<Vec<String>>>,
+        pub codes: Mutex<HashMap<String, i32>>,
+    }
+
+    impl Programs {
+        pub fn lines(&self) -> Vec<Vec<String>> {
+            lock(&self.ran).clone()
+        }
+    }
+
+    impl Run for Programs {
+        fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _: Option<&str>,
+            _: Duration,
+        ) -> std::io::Result<crate::dot::accounts::Ran> {
+            let mut line = vec![program.to_string()];
+            line.extend(args.iter().map(|a| a.to_string()));
+            lock(&self.ran).push(line);
+            let code = lock(&self.codes).get(program).copied().unwrap_or(0);
+            Ok(crate::dot::accounts::Ran {
+                code: Some(code),
+                stdout: Vec::new(),
+            })
         }
     }
 
@@ -1403,6 +1569,17 @@ pub mod testing {
         extras: &[&str],
         signed_in: bool,
         backend: impl Fn(&Seen) -> Reply + Send + Sync + 'static,
+    ) -> World {
+        world_with(extras, signed_in, backend, |_| {})
+    }
+
+    /// A world whose config `tweak` changes before the service starts. Requests to hosts
+    /// Grok names go to the fake backend.
+    pub fn world_with(
+        extras: &[&str],
+        signed_in: bool,
+        backend: impl Fn(&Seen) -> Reply + Send + Sync + 'static,
+        tweak: impl FnOnce(&mut Config),
     ) -> World {
         let dir =
             std::env::temp_dir().join(format!("grok-core-{}", crate::dot::accounts::random_hex(8)));
@@ -1428,19 +1605,32 @@ pub mod testing {
         });
         let statuses = Arc::new(AtomicUsize::new(0));
         let counted = statuses.clone();
+        let programs = Arc::new(Programs::default());
+        let mut config = Config {
+            selector: "Grok Bot".into(),
+            cache_path: dir.join("history-cache.json"),
+            accounts_path: dir.join("accounts.json"),
+            timing: fast(),
+            locale: Locale {
+                time_zone: Some("Europe/Berlin".into()),
+                language: Some("de".into()),
+            },
+            files_dir: dir.join("files"),
+            home: dir.join("home"),
+            mac: true,
+            run: programs.clone(),
+            auth_base: fake.origin.clone(),
+            website: "https://cursor.example".into(),
+            relay: Some(Relay {
+                http: fake.origin.clone(),
+                ws: fake.origin.replace("http://", "ws://"),
+            }),
+        };
+        tweak(&mut config);
         let grok = Grok::new(
             Wire::new(crate::grok::wire::test_client(), &fake.origin),
             Accounts::new(source, extra),
-            Config {
-                selector: "Grok Bot".into(),
-                cache_path: dir.join("history-cache.json"),
-                accounts_path: dir.join("accounts.json"),
-                timing: fast(),
-                locale: Locale {
-                    time_zone: Some("Europe/Berlin".into()),
-                    language: Some("de".into()),
-                },
-            },
+            config,
             Box::new(move || {
                 counted.fetch_add(1, Ordering::SeqCst);
             }),
@@ -1451,6 +1641,7 @@ pub mod testing {
             dir,
             statuses,
             primary,
+            programs,
         }
     }
 
