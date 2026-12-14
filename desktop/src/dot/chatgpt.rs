@@ -331,6 +331,25 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 
 /// ChatGPT's reason from an error body, the way the bridge's `newHTTPError` reads it; dropped
 /// if it could hold a token.
+/// Why a request to ChatGPT failed, for the log: the error and its causes, without the URL.
+pub(crate) fn why(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut text = error.to_string();
+    let mut cause = std::error::Error::source(&error);
+    while let Some(next) = cause {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        cause = next.source();
+    }
+    text.chars().take(DETAIL_LIMIT).collect()
+}
+
+/// Logs why a request failed and answers `Transport`.
+fn transport(error: reqwest::Error) -> Error {
+    crate::base::log::error("dot", &format!("ChatGPT request failed: {}", why(error)));
+    Error::Transport
+}
+
 fn detail(raw: &[u8], credentials: &Credentials) -> String {
     let parsed: Value = serde_json::from_slice(raw).unwrap_or(Value::Null);
     let message = |value: Option<&Value>| {
@@ -507,7 +526,7 @@ impl ChatGpt {
             }
             None => {}
         }
-        let response = request.send().await.map_err(|_| Error::Transport)?;
+        let response = request.send().await.map_err(transport)?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
             let raw = read_limited(response, MAX_ERROR).await.unwrap_or_default();
@@ -754,7 +773,7 @@ impl ChatGpt {
             .header(USER_AGENT, AGENT)
             .send()
             .await
-            .map_err(|_| Error::Transport)?;
+            .map_err(transport)?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(Error::Upstream {
@@ -1142,6 +1161,24 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn a_failed_request_says_why_without_its_url() {
+        let rt = runtime();
+        let url = format!(
+            "{}/backend-api/messaging/rooms/room-secret/messages",
+            dead_origin()
+        );
+        let error = rt
+            .block_on(async { test_client().get(&url).send().await })
+            .unwrap_err();
+        let text = why(error);
+        assert!(text.contains("connect"), "{text}");
+        assert!(
+            !text.contains("room-secret") && !text.contains("127.0.0.1"),
+            "{text}"
+        );
     }
 
     fn state() -> Value {

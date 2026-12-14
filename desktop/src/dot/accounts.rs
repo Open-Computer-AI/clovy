@@ -1202,7 +1202,11 @@ pub(crate) async fn read_limited(
                 body.extend_from_slice(&chunk);
             }
             Ok(None) => return Ok(body),
-            Err(_) => return Err(ReadFailure::Transport),
+            Err(error) => {
+                let why = super::chatgpt::why(error);
+                crate::base::log::error("dot", &format!("ChatGPT answer could not be read: {why}"));
+                return Err(ReadFailure::Transport);
+            }
         }
     }
 }
