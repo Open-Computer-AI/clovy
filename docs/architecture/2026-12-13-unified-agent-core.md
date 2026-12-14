@@ -274,6 +274,12 @@ stops and the user decides.
   (these Dots had not answered recent messages before the switch either).
   Bundle baseline (v0.2.4): app.tar.gz 128 MiB, dmg 188 MiB, amd64 AppImage
   211 MiB, amd64 deb 181 MiB.
+- Dot stage (stage 5): done (`d6f5f887`). The core is Dot's only path;
+  Synapse, the Go bridge and Agent Hub's Dot code (about 7,000 lines) are
+  deleted. Gate: 117 Rust, 130 Python, 1966 vitest (3 known failures),
+  typecheck and Biome clean; dev app and packaged app run with no Synapse or
+  bridge process and the same Dots connected. macOS dmg 188 MiB to 99 MiB.
+  Released as 0.2.5. Next: Grok (stage 4), which removes Node.
 
 ## 6. Risks and open questions
 
