@@ -22,6 +22,7 @@ type HubClient = Client<HttpConnector, Incoming>;
 use crate::dot::routes::{self, DotCore};
 use crate::fo::routes::FoCore;
 use crate::grok::{self, routes::GrokCore};
+use crate::slack::routes::SlackRoutes;
 use crate::slack::SlackCore;
 
 /// How often the event stream says it is still there when nothing happens.
@@ -109,7 +110,8 @@ pub fn watch_messages() {
 }
 
 /// Serves the window on `listener`, answering Dot's, Grok's and the Fo account's routes with
-/// `dot`, `grok` and `fo`, Slack's live socket for Agent Hub with `slack`, and passing what
+/// `dot`, `grok` and `fo`, all of Slack's routes with `slack_routes` (when
+/// `CLOVY_SLACK_CORE=1`), Slack's live socket for Agent Hub with `slack`, and passing what
 /// Rust doesn't answer to Agent Hub on `hub_port`.
 pub fn start_with(
     listener: TcpListener,
@@ -117,6 +119,7 @@ pub fn start_with(
     dot: Arc<DotCore>,
     grok: Option<Arc<GrokCore>>,
     fo: Option<Arc<FoCore>>,
+    slack_routes: Option<Arc<SlackRoutes>>,
     slack: Arc<SlackCore>,
 ) -> std::io::Result<()> {
     let public = listener.local_addr()?.port();
@@ -134,6 +137,7 @@ pub fn start_with(
             let dot = dot.clone();
             let grok = grok.clone();
             let fo = fo.clone();
+            let slack_routes = slack_routes.clone();
             let slack = slack.clone();
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |request| {
@@ -144,7 +148,7 @@ pub fn start_with(
                         dot.clone(),
                         grok.clone(),
                         fo.clone(),
-                        slack.clone(),
+                        (slack_routes.clone(), slack.clone()),
                     )
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -171,7 +175,7 @@ async fn handle(
     dot: Arc<DotCore>,
     grok: Option<Arc<GrokCore>>,
     fo: Option<Arc<FoCore>>,
-    slack: Arc<SlackCore>,
+    (slack_routes, slack): (Option<Arc<SlackRoutes>>, Arc<SlackCore>),
 ) -> Result<Response<Body>, Infallible> {
     if trace() {
         // The path only: queries can carry OAuth codes.
@@ -236,6 +240,12 @@ async fn handle(
         if let Some(claim) = crate::fo::routes::claim(request.method(), request.uri().path(), kind)
         {
             let reply = fo.answer(request, claim, public, hub_port).await;
+            return Ok(routes::boxed(reply));
+        }
+    }
+    if let Some(routes) = &slack_routes {
+        if crate::slack::routes::claims(request.method(), request.uri().path()) {
+            let reply = routes.answer(request, public, hub_port).await;
             return Ok(routes::boxed(reply));
         }
     }
@@ -426,6 +436,7 @@ mod tests {
             listener,
             hub,
             dot,
+            None,
             None,
             None,
             crate::slack::SlackCore::idle(),

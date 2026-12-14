@@ -83,6 +83,7 @@ impl Feed {
         self.lock().live
     }
 
+    #[cfg(test)]
     pub fn revision(&self) -> u64 {
         self.lock().revision
     }

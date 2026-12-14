@@ -1,7 +1,8 @@
 //! Slack's live socket (Socket Mode) in the core, so Clovy needs no Node for it.
 //!
-//! Agent Hub still owns the rest of Slack (the saved connection, history, sends and the
-//! `/api/slack/updates` long poll the window reads). It starts a watch here with
+//! Unless `CLOVY_SLACK_CORE=1` (then the core serves all of Slack: see `routes`, `service`
+//! and `feed`), Agent Hub owns the rest of Slack (the saved connection, history, sends and
+//! the `/api/slack/updates` long poll the window reads). It starts a watch here with
 //! `POST /api/core/slack/watch`, sending the app token, channel, team and actor, and reads
 //! back one JSON event per line, the same lines `slack_socket.mjs` wrote:
 //! `{"live":true,"reset":true}` once the socket says hello, `{"thread","ts","incoming"}` per
@@ -11,17 +12,13 @@
 //! the watch, and a new watch replaces the old one, because Slack hands each event to only
 //! one of an app's sockets.
 
-// Batch A of the Slack port (contract: docs/architecture/ports/slack.md section 7): pure
-// pieces the service and routes of batch B build on. Nothing here is wired in yet.
-#[allow(dead_code)]
 pub mod api;
 #[cfg(test)]
 mod fake;
-#[allow(dead_code)]
 pub mod feed;
-#[allow(dead_code)]
+pub mod routes;
+pub mod service;
 pub mod store;
-#[allow(dead_code)]
 pub mod wire;
 
 use std::pin::pin;

@@ -668,6 +668,12 @@ class InboxServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
+def make_slack(native_key, core, no_slack=False):
+    """Slack's connector, or none: with `--no-slack` (CLOVY_SLACK_CORE=1) Clovy's core serves
+    Slack, so nothing here may open a second socket or answer its routes."""
+    return SlackDirect(core=core, key=native_key) if native_key and not no_slack else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=4391)
@@ -676,6 +682,8 @@ def main():
     parser.add_argument('--frontend-origin', help='Allow writes from one additional loopback frontend origin.')
     parser.add_argument('--mac-messages', action='store_true', help='Use local Apple Messages for Instinct and Fo.')
     parser.add_argument('--static-dir', help='Serve a built frontend dist/ directory on the same origin.')
+    parser.add_argument('--no-slack', action='store_true',
+                        help="Leave all of Slack to Clovy's core: no Slack routes and no socket here.")
     parser.add_argument('--watch-stdin', action='store_true', help='Shut down when stdin reaches EOF (parent exited).')
     args = parser.parse_args()
     if args.frontend_origin and not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}', args.frontend_origin):
@@ -683,7 +691,7 @@ def main():
     native_key = os.getenv('MOSS_DOT_NATIVE_KEY')
     # Clovy's core runs Slack's live socket; it serves the window on the public port.
     core = f'127.0.0.1:{args.public_port}' if args.public_port else None
-    slack = SlackDirect(core=core, key=native_key) if native_key else None
+    slack = make_slack(native_key, core, args.no_slack)
     stopping = threading.Event()
     server_ref = [None]
 

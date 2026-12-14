@@ -756,6 +756,7 @@ mod tests {
             dot,
             Some(grok),
             None,
+            None,
             crate::slack::SlackCore::idle(),
         )
         .unwrap();

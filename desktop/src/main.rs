@@ -190,6 +190,37 @@ fn fo_core(
     Some(fo::routes::FoCore::new(service, dot.clone()))
 }
 
+/// `CLOVY_SLACK_CORE=1` moves all of Slack into the core: its routes, the saved connection
+/// and the live socket. Agent Hub then runs with `--no-slack`, so only one socket exists.
+/// Read once, so the core and Agent Hub always agree.
+static SLACK_CORE: OnceLock<bool> = OnceLock::new();
+
+fn slack_core_on() -> bool {
+    *SLACK_CORE.get_or_init(|| std::env::var("CLOVY_SLACK_CORE").is_ok_and(|value| value == "1"))
+}
+
+/// The core's Slack routes, when the switch is on. The connection is read from where Agent
+/// Hub kept it (the Keychain item, or its file off macOS) and followed from launch.
+fn slack_routes(
+    dot: &std::sync::Arc<dot::routes::DotCore>,
+) -> Option<std::sync::Arc<slack::routes::SlackRoutes>> {
+    if !slack_core_on() {
+        return None;
+    }
+    let http = grok::wire::http_client();
+    let service = slack::service::Slack::new(
+        slack::api::Api::live(http.clone()),
+        slack::store::Store::system(),
+        slack::feed::Feed::new(slack::feed::WAIT),
+        http,
+        slack::Endpoints::live(),
+        slack::Timing::live(),
+    );
+    let launch = service.clone();
+    tauri::async_runtime::spawn(async move { launch.start().await });
+    Some(slack::routes::SlackRoutes::new(service, dot.clone()))
+}
+
 /// Slack's live socket, for Agent Hub, which owns the rest of Slack.
 fn slack_core(native_key: Option<String>) -> std::sync::Arc<slack::SlackCore> {
     slack::SlackCore::new(
@@ -220,7 +251,8 @@ fn start_dev_core() -> Result<(), String> {
     let dot = dot_core(native_key)?;
     let grok = grok_core(&dot);
     let fo = fo_core(&dot);
-    core::start_with(listener, hub, dot, grok, fo, slack)
+    let slack_routes = slack_routes(&dot);
+    core::start_with(listener, hub, dot, grok, fo, slack_routes, slack)
         .map_err(|e| format!("Could not start Clovy's core: {e}"))
 }
 
@@ -369,6 +401,9 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
     }
     #[cfg(target_os = "macos")]
     cmd.arg("--mac-messages");
+    if slack_core_on() {
+        cmd.arg("--no-slack");
+    }
     let child = cmd
         .spawn()
         .map_err(|e| format!("Could not start Clovy local service ({python}): {e}"))?;
@@ -378,8 +413,9 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
     let dot = dot_core(Some(key.clone()))?;
     let grok = grok_core(&dot);
     let fo = fo_core(&dot);
+    let slack_routes = slack_routes(&dot);
     let slack = slack_core(Some(key.clone()));
-    core::start_with(window, hub_port, dot, grok, fo, slack)
+    core::start_with(window, hub_port, dot, grok, fo, slack_routes, slack)
         .map_err(|e| format!("Could not start Clovy's core: {e}"))?;
     let _ = HUB_CONFIG.set(HubConfig { port, key });
     wait_for_hub(port)?;

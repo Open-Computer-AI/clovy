@@ -1572,6 +1572,7 @@ mod served {
             core,
             None,
             None,
+            None,
             crate::slack::SlackCore::idle(),
         )
         .unwrap();

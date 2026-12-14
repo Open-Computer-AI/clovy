@@ -202,6 +202,49 @@ class InboxTests(unittest.TestCase):
         # /api/bridges has no Fo entry.
         self.assertNotIn('fo', inbox.hub.snapshot()['bridges'])
 
+    def test_no_slack_leaves_every_slack_route_to_clovys_core_and_changes_nothing_else(self):
+        import inbox_server
+        with patch.object(inbox_server, 'SlackDirect') as direct:
+            self.assertIsNone(inbox_server.make_slack('native', '127.0.0.1:4391', no_slack=True))
+            direct.assert_not_called()
+            self.assertIs(inbox_server.make_slack('native', '127.0.0.1:4391'), direct.return_value)
+            direct.assert_called_once_with(core='127.0.0.1:4391', key='native')
+            self.assertIsNone(inbox_server.make_slack(None, None))
+        inbox = Inbox('http://127.0.0.1:4391', internal_host='127.0.0.1:4393',
+                      native_key='native', slack=None)
+        handler = Handler.__new__(Handler)
+        handler.server = type('Server', (), {'inbox': inbox})()
+        for command, path in [('GET', '/api/slack/status'), ('POST', '/api/slack/connect'),
+                              ('GET', '/api/slack/threads'), ('GET', '/api/slack/updates?after=0'),
+                              ('GET', '/api/slack/threads/1769767200.000001'),
+                              ('POST', '/api/slack/threads/1769767200.000001'),
+                              ('GET', '/api/slack/threads/1769767200.000001/composer')]:
+            with self.subTest(path=path):
+                handler.command, handler.path = command, path
+                handler.headers = {'Host': '127.0.0.1:4393', 'Cookie': f'inbox_session={inbox.session}',
+                                   'Origin': 'http://127.0.0.1:4391'}
+                with patch.object(handler, 'json') as reply:
+                    handler.route()
+                self.assertEqual(reply.call_args.args, ({'error': 'This inbox route does not exist.'}, 404))
+        # Nothing else changes: the session route and the Instinct and Fo chats are still here.
+        handler.command, handler.path = 'GET', '/api/session'
+        handler.headers = {'Host': '127.0.0.1:4393'}
+        with patch.object(handler, 'respond') as response:
+            handler.route()
+        self.assertEqual(response.call_args.args[0], 200)
+        inbox.mac_messages = MagicMock()
+        inbox.mac_messages.history.return_value = [{'id': '1', 'text': 'Hi', 'self': True, 'timestamp': None}]
+        handler.command, handler.path = 'GET', '/api/messages/fo'
+        handler.headers = {'Host': '127.0.0.1:4393', 'X-Mossline-Native': 'native',
+                           'Cookie': f'inbox_session={inbox.session}', 'Origin': 'http://127.0.0.1:4391'}
+        with patch.object(handler, 'json') as reply:
+            handler.route()
+        self.assertEqual(reply.call_args.args[0][0]['text'], 'Hi')
+        # Without the flag, a Slack connector exists and its status is on /api/bridges.
+        with_slack = Inbox('http://127.0.0.1:4391', slack=MagicMock())
+        self.assertIn('slack', with_slack.hub.snapshot()['bridges'])
+        self.assertNotIn('slack', inbox.hub.snapshot()['bridges'])
+
     def test_every_dot_route_and_status_is_left_to_clovys_core(self):
         inbox = Inbox('http://127.0.0.1:4391', internal_host='127.0.0.1:4393',
                       native_key='native')
