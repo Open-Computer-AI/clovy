@@ -26,7 +26,7 @@
 - **Live animated avatars** — Interactive 3D ChatGPT Dot characters (with preset character picker, idle animations, working reactions, and cursor gaze) and live Grok Bot SVG avatars.
 - **Rich attachments & file opening** — Send and receive files (`.xlsx`, `.csv`, `.pdf`, images, code, etc.) across Dot, Grok, and iMessage with one-click local download & open.
 - **Guided first-run onboarding** — Connects your accounts cleanly on a fresh machine without terminal setup.
-- **100% standalone desktop installers** — Bundles the native Tauri shell, React frontend, Python Agent Hub backend, and portable Python 3.13. ChatGPT Dots, Grok, Fo, Slack and iMessage are served by the Rust core itself, with no extra runtime and no Node.js.
+- **100% standalone desktop installers** — Bundles the native Tauri shell and the React frontend. One Rust process serves the window, ChatGPT Dots, Grok, Fo, Slack and iMessage, with no Python, Node.js or other runtime.
 
 ---
 
@@ -53,7 +53,6 @@ Because local release builds are ad-hoc signed, right-click **Clovy.app → Open
 
 ### Prerequisites
 - **Node.js** 22+ and **pnpm** (`corepack enable`)
-- **Python** 3.9+ (Agent Hub also runs on the system `python3` that ships with macOS)
 - **Rust** toolchain (`rustup`) — for native Tauri builds
 - **Linux build libs** (if building natively on Linux): `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev libsoup-3.0-dev patchelf`
 
@@ -64,10 +63,13 @@ git clone https://github.com/Open-Computer-AI/clovy
 cd clovy
 pnpm install
 
-# Launch the native Tauri desktop app (starts Agent Hub + Vite + Tauri shell)
+# Launch the native Tauri desktop app (builds the shell, starts Vite, then the app;
+# the app's Rust core serves the API on 127.0.0.1:4391)
 pnpm tauri:dev
 
-# Or run in a regular browser tab
+# Or preview the UI in a browser tab with sample data (Vite only, no API):
+# open http://127.0.0.1:1421/?preview. For live data in a browser tab, run
+# pnpm tauri:dev and open http://127.0.0.1:1421 instead.
 pnpm mossline:preview
 ```
 
@@ -79,9 +81,6 @@ pnpm build
 
 # Frontend tests (Mossline inbox, onboarding, Dot/Grok/Fo/Slack/iMessage)
 pnpm test:mossline
-
-# Agent Hub backend tests (Python + Node helper suites)
-pnpm test:agent-hub
 
 # Lint + format check
 pnpm check:mossline
@@ -111,7 +110,7 @@ node scripts/package-linux-docker.mjs amd64
 node scripts/package-linux-docker.mjs arm64
 ```
 
-Outputs to `.mossline/release/linux-amd64/` and `.mossline/release/linux-arm64/`. Each build compiles and bundles native Linux Python 3.13.
+Outputs to `.mossline/release/linux-amd64/` and `.mossline/release/linux-arm64/`. Each build compiles the Rust shell natively for Linux; the packages depend only on `xdg-utils`.
 
 Automated cross-platform builds are also configured in [`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml).
 
@@ -123,8 +122,7 @@ Automated cross-platform builds are also configured in [`.github/workflows/relea
 .
 ├── src/mossline/          # React inbox UI, onboarding, 3D Dot & Grok avatars, agent editor
 ├── src/components/        # Shared Clovy UI primitives, chat turns, markdown renderer
-├── desktop/               # Standalone Tauri 2 Rust shell and local core (Dot, Grok, Fo, Slack and iMessage in desktop/src/)
-├── agent-hub/             # Local Python service (window session, static files, bug reports)
+├── desktop/               # Standalone Tauri 2 Rust shell and local core (Dot, Grok, Fo, Slack, iMessage, and the session, window files and bug report in desktop/src/base/)
 ├── scripts/               # Dev launcher (mossline-desktop.mjs) and macOS/Linux packagers
 ├── public/                # App icons, wordmark, static assets
 └── .github/workflows/     # Release workflow for macOS and Linux installers

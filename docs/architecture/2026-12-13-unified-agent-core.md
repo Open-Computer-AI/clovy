@@ -410,3 +410,13 @@ uncommitted sits under `desktop/src/<stage>/`; gate it before committing.
   routes are 404, bug report preview matches Agent Hub's (no home path), `clovy.log`
   is 0600. Agent Hub still starts but nothing talks to it. Next: batch 2, delete
   Agent Hub, Python and the shell's hub code, then the packaged check and release.
+- Stage 6 (Agent Hub and Python): done. `agent-hub/` is deleted, the shell starts only
+  the core (`start_packaged_core` needs only `Resources/dist`), the dev launcher waits
+  for Vite only, and neither packager bundles Python; both fail the build if
+  `agent-hub`, `runtime` or `python3*` reappears. Gate: 452 Rust tests, clippy and fmt
+  clean, vitest only the 3 known failures. Dev: no Python and nothing on 4393, every
+  agent as before, bug report preview shows the agents and "No recent errors".
+  Packaged Mac app: 24 MB (dmg 9.7 MiB, was 56 MiB), window served by the core at
+  4391 with CSP, COOP/COEP and the session cookie, immutable assets, `localhost`
+  Host refused, statuses as in 0.2.8, quit leaves no process. Goal met: one Rust
+  process, no Node, Python, Go or Synapse. Released as 0.2.9.

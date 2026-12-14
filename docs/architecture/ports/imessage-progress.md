@@ -46,3 +46,6 @@ Modules and files:
 Shell side still tied to Agent Hub: `desktop/src/main.rs` (`start_packaged_hub`, `wait_for_hub`, `hub_log_file`, `enriched_path`, `stop_packaged_hub`, `HUB_CHILD`), bundled CPython 3.13 in `scripts/package-desktop.mjs` and `scripts/package-linux-docker.mjs`, and the dev launcher `scripts/mossline-desktop.mjs`.
 
 Dead in the window, not touched here: `Settings.tsx:256` compares `connections.dot?.label` with "Connect Beeper".
+
+Stage 6 moved all of the above into the core and deleted it, with the shell's hub code and the
+bundled CPython: see [agent-hub.md](agent-hub.md) and [agent-hub-progress.md](agent-hub-progress.md).

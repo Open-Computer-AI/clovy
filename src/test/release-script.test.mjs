@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+  bundleLeftovers,
   checkVersion,
   installerPaths,
   isNewer,
@@ -136,6 +139,58 @@ describe("pnpm release", () => {
     expect(wipe).toBeLessThan(
       source.indexOf('"tauri build --config /work/tauri.conf.json --bundles deb"'),
     );
+  });
+
+  it("bundles no Python, no runtime and no Agent Hub", () => {
+    // Clovy is one Rust process: the packaged app ships only its window files.
+    for (const file of ["scripts/package-linux-docker.mjs", "scripts/package-desktop.mjs"]) {
+      const source = readFileSync(file, "utf8");
+      expect(source).not.toContain('"resources/agent-hub"');
+      expect(source).not.toContain('"resources/runtime"');
+      expect(source).not.toContain("copyCleanAgentHub");
+      expect(source).not.toContain("clovy-runtime");
+      expect(source).not.toContain("uv python install");
+      expect(source).not.toContain("MOSS_PYTHON_HOME");
+      expect(source).not.toContain("MOSS_RUNTIME_SOURCE");
+      expect(source).not.toMatch(/depends:\s*\[[^\]]*"python3"/);
+      expect(source).toContain('"resources/dist": "dist"');
+    }
+  });
+
+  it("fails a build whose bundle still holds Python or Agent Hub", () => {
+    const mac = readFileSync("scripts/package-desktop.mjs", "utf8");
+    const check = mac.indexOf("bundleLeftovers(");
+    expect(check).toBeGreaterThan(mac.indexOf("await run(tauriBin"));
+    expect(check).toBeLessThan(mac.indexOf("await signApp("));
+    const linux = readFileSync("scripts/package-linux-docker.mjs", "utf8");
+    const leftover = linux.indexOf("Clovy bundle still holds");
+    expect(leftover).toBeGreaterThan(linux.indexOf("--bundles appimage; then"));
+    expect(leftover).toBeLessThan(linux.indexOf('"ls -lh /out/"'));
+  });
+
+  it("finds Python, a runtime and Agent Hub anywhere in a bundle", () => {
+    const app = mkdtempSync(join(tmpdir(), "clovy-bundle-"));
+    try {
+      mkdirSync(join(app, "Contents", "Resources", "dist", "assets"), { recursive: true });
+      writeFileSync(join(app, "Contents", "Resources", "dist", "index.html"), "");
+      writeFileSync(join(app, "Contents", "Resources", "dist", "assets", "runtime-x.js"), "");
+      expect(bundleLeftovers(app)).toEqual([]);
+      mkdirSync(join(app, "Contents", "Resources", "agent-hub"));
+      mkdirSync(join(app, "Contents", "Resources", "runtime", "python", "bin"), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(app, "Contents", "Resources", "runtime", "python", "bin", "Python3.13"),
+        "",
+      );
+      expect(bundleLeftovers(app)).toEqual([
+        "Contents/Resources/agent-hub",
+        "Contents/Resources/runtime",
+        "Contents/Resources/runtime/python/bin/Python3.13",
+      ]);
+    } finally {
+      rmSync(app, { recursive: true, force: true });
+    }
   });
 
   it("names the five installers", () => {

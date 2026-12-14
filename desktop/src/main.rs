@@ -1,9 +1,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::ipc::{InvokeBody, Request};
 use tauri::webview::NewWindowResponse;
 use tauri::{
@@ -22,16 +22,19 @@ mod imessage;
 mod slack;
 mod tray;
 
-struct HubConfig {
+/// Where the shell's sign-in steps reach Clovy's core: the window's port and the
+/// process secret they carry.
+struct CoreConfig {
     port: u16,
     key: String,
 }
 
-static HUB_CONFIG: OnceLock<HubConfig> = OnceLock::new();
-static HUB_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+static CORE_CONFIG: OnceLock<CoreConfig> = OnceLock::new();
 
-fn active_hub() -> Option<(u16, String)> {
-    if let Some(cfg) = HUB_CONFIG.get() {
+/// The core's port and native key: the packaged app's own, or in development the ones
+/// the dev script names (`MOSS_HUB_PORT`, default 4391, and `MOSS_DOT_NATIVE_KEY`).
+fn active_core() -> Option<(u16, String)> {
+    if let Some(cfg) = CORE_CONFIG.get() {
         return Some((cfg.port, cfg.key.clone()));
     }
     let key = std::env::var("MOSS_DOT_NATIVE_KEY")
@@ -60,14 +63,6 @@ fn bind_window_port() -> Result<TcpListener, String> {
     TcpListener::bind(("127.0.0.1", 4391))
         .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
         .map_err(|e| format!("Could not open a local port for Clovy: {e}"))
-}
-
-/// A free loopback port for Agent Hub, which sits behind Clovy's core.
-fn free_port() -> Result<u16, String> {
-    TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|listener| listener.local_addr())
-        .map(|addr| addr.port())
-        .map_err(|e| format!("Could not find a local port for Agent Hub: {e}"))
 }
 
 /// Clovy's Dot data folder: the old Dots bridge's files, which the core imports
@@ -113,7 +108,7 @@ fn dot_core(
         dot::service::Config::live(dir),
         Box::new(|| core::events().publish("status")),
     );
-    // The dev frontend (Vite) is the one other origin Agent Hub takes writes from.
+    // The dev frontend (Vite) is the one other origin the core takes writes from.
     let origins = std::env::var("MOSS_FRONTEND_ORIGIN")
         .ok()
         .filter(|origin| {
@@ -177,8 +172,8 @@ fn grok_core(
     Some(grok::routes::GrokCore::new(service, dot.clone()))
 }
 
-/// The core's Fo account routes (Wajo), Fo's only path; Agent Hub keeps only the iMessage
-/// Fo. Sign-ins are read where Agent Hub kept them.
+/// The core's Fo account routes (Wajo), Fo's only path. Sign-ins are read where the old
+/// Agent Hub kept them.
 fn fo_core(
     dot: &std::sync::Arc<dot::routes::DotCore>,
 ) -> Option<std::sync::Arc<fo::routes::FoCore>> {
@@ -198,8 +193,8 @@ fn fo_core(
 }
 
 /// The core's Apple Messages routes, the only iMessage path. Linked chats are read where
-/// Agent Hub kept them (`imessage.json`), and Messages' own database is only ever opened
-/// read-only.
+/// the old Agent Hub kept them (`imessage.json`), and Messages' own database is only ever
+/// opened read-only.
 fn imessage_core(
     dot: &std::sync::Arc<dot::routes::DotCore>,
 ) -> Option<std::sync::Arc<imessage::routes::ImessageRoutes>> {
@@ -214,7 +209,7 @@ fn imessage_core(
     Some(imessage::routes::ImessageRoutes::new(service, dot.clone()))
 }
 
-/// The core's Slack routes. The connection is read from where Agent Hub kept it (the
+/// The core's Slack routes. The connection is read from where the old Agent Hub kept it (the
 /// Keychain item, or its file off macOS) and followed from launch.
 fn slack_routes(
     dot: &std::sync::Arc<dot::routes::DotCore>,
@@ -233,115 +228,53 @@ fn slack_routes(
     slack::routes::SlackRoutes::new(service, dot.clone())
 }
 
-/// In development the dev script runs Agent Hub on its own port and names
-/// both ports; the core then takes the window's port in front of it.
-fn start_dev_core() -> Result<(), String> {
-    let port = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .and_then(|value| value.parse::<u16>().ok())
-            .filter(|&port| port > 0)
-    };
-    let (Some(window), Some(_)) = (port("MOSS_HUB_PORT"), port("MOSS_CORE_HUB_PORT")) else {
-        return Ok(());
-    };
-    let listener = TcpListener::bind(("127.0.0.1", window))
-        .map_err(|e| format!("Could not open Clovy's port {window}: {e}"))?;
-    // The dev script gives Agent Hub and the shell the same process secret.
-    let native_key = active_hub().map(|(_, key)| key);
+/// Every route owner, built around one launch's session and native key, then the core
+/// itself on `listener`. `dist` is the packaged window's own files; `None` in development,
+/// where Vite serves them.
+fn start_core(
+    listener: TcpListener,
+    native_key: Option<String>,
+    dist: Option<PathBuf>,
+) -> Result<(), String> {
     let session = base::new_session().ok_or("Could not make Clovy's local session.")?;
     let dot = dot_core(native_key, session)?;
     let grok = grok_core(&dot);
     let fo = fo_core(&dot);
     let imessage = imessage_core(&dot);
     let slack = slack_routes(&dot);
-    let base = base::routes::Base::live(dot.clone(), None);
+    let base = base::routes::Base::live(dot.clone(), dist);
     core::start_with(listener, dot, grok, fo, imessage, slack, base)
         .map_err(|e| format!("Could not start Clovy's core: {e}"))
 }
 
-fn hub_log_file() -> Option<std::fs::File> {
-    let home = std::env::var("HOME").ok()?;
-    #[cfg(target_os = "macos")]
-    let dir = std::path::PathBuf::from(home).join("Library/Logs/Clovy");
-    #[cfg(not(target_os = "macos"))]
-    let dir = std::path::PathBuf::from(home).join(".local/share/mossline/logs");
-    std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join("agent-hub.log");
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 2 * 1024 * 1024 {
-            let _ = std::fs::write(&path, b"");
-        }
-    }
-    // The log can hold message previews and account names: keep it readable
-    // by this user only, including a log an older version created as 0644.
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(&path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Some(file)
+/// In development the dev script names the window's port (`MOSS_HUB_PORT`) and the core
+/// takes it; Vite on its own port proxies the window's requests to it.
+fn start_dev_core() -> Result<(), String> {
+    let Some(window) = std::env::var("MOSS_HUB_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|&port| port > 0)
+    else {
+        return Ok(());
+    };
+    let listener = TcpListener::bind(("127.0.0.1", window))
+        .map_err(|e| format!("Could not open Clovy's port {window}: {e}"))?;
+    // The dev script gives the shell its process secret.
+    let native_key = active_core().map(|(_, key)| key);
+    start_core(listener, native_key, None)
 }
 
-fn wait_for_hub(port: u16) -> Result<(), String> {
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if let Ok(mut slot) = HUB_CHILD.lock() {
-            if let Some(child) = slot.as_mut() {
-                if let Ok(Some(status)) = child.try_wait() {
-                    return Err(format!(
-                        "Clovy local service exited during startup ({status}). Check agent-hub.log."
-                    ));
-                }
-            }
-        }
-        if let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(300)) {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-            let req = format!(
-                "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-            );
-            if stream.write_all(req.as_bytes()).is_ok() {
-                let mut line = String::new();
-                if BufReader::new(stream).read_line(&mut line).is_ok()
-                    && line.split_whitespace().nth(1) == Some("200")
-                {
-                    return Ok(());
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(120));
-    }
-    Err(format!("Clovy local service did not start on port {port}."))
+/// The packaged window's files, `<Resources>/dist`, and nothing else: Clovy runs no
+/// second process, so a packaged app needs only these. `None` when the folder is missing.
+fn packaged_dist(resources: &Path) -> Option<PathBuf> {
+    let dist = resources.join("dist");
+    dist.is_dir().then_some(dist)
 }
 
-/// Agent Hub's PATH: the user's own tools first, then the system's, for the programs Python
-/// runs (`open`, `security`, `osascript` and the like).
-fn enriched_path() -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        parts.push(format!("{home}/.local/bin"));
-    }
-    parts.push("/opt/homebrew/bin".into());
-    parts.push("/usr/local/bin".into());
-    if let Ok(current) = std::env::var("PATH") {
-        if !current.is_empty() {
-            parts.push(current);
-        }
-    }
-    parts.join(":")
-}
-
-fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
-    // Dev mode (scripts/mossline-desktop.mjs) already runs Agent Hub + Vite.
+/// The packaged app: the core takes the window's port, serves `dist` and every API, and
+/// the window loads it from there. `None` in development, where the dev core starts.
+fn start_packaged_core(app: &AppHandle) -> Result<Option<Url>, String> {
+    // Development: the dev script names a native key and the dev core starts instead.
     if std::env::var("MOSS_DOT_NATIVE_KEY").is_ok() {
         return Ok(None);
     }
@@ -349,109 +282,27 @@ fn start_packaged_hub(app: &AppHandle) -> Result<Option<Url>, String> {
         .path()
         .resource_dir()
         .map_err(|e| format!("Missing app resources directory: {e}"))?;
-    let service = resources.join("agent-hub").join("inbox_server.py");
-    let dist = resources.join("dist");
-    if !service.is_file() || !dist.is_dir() {
+    let Some(dist) = packaged_dist(&resources) else {
         return Ok(None);
-    }
+    };
     let key = generate_native_key()?;
     let window = bind_window_port()?;
     let port = window
         .local_addr()
         .map_err(|e| format!("Could not read Clovy's local port: {e}"))?
         .port();
-    let hub_port = free_port()?;
-    let runtime = resources.join("runtime");
-    let bundled_python = runtime.join("python").join("bin").join("python3");
-    let custom_python = std::env::var("MOSS_PYTHON")
-        .ok()
-        .filter(|value| !value.trim().is_empty());
-    let using_bundled_python = custom_python.is_none() && bundled_python.is_file();
-    let python = custom_python.unwrap_or_else(|| {
-        if using_bundled_python {
-            bundled_python.to_string_lossy().into_owned()
-        } else {
-            "python3".into()
-        }
-    });
-    let mut cmd = Command::new(&python);
-    cmd.arg("-B")
-        .arg(&service)
-        .arg("--port")
-        .arg(hub_port.to_string())
-        .arg("--public-port")
-        .arg(port.to_string())
-        .arg("--static-dir")
-        .arg(&dist)
-        .arg("--watch-stdin")
-        .stdin(Stdio::piped())
-        .env("PATH", enriched_path())
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("MOSS_DOT_NATIVE_KEY", &key)
-        .env_remove("PYTHONHOME")
-        .env_remove("PYTHONPATH");
-    if let Some(log) = hub_log_file() {
-        if let Ok(err_log) = log.try_clone() {
-            cmd.stdout(Stdio::from(log)).stderr(Stdio::from(err_log));
-        }
-    }
-    if using_bundled_python {
-        cmd.env("PYTHONHOME", runtime.join("python"));
-    } else {
-        // AppImage's AppRun exports LD_LIBRARY_PATH pointing inside the mount,
-        // which can break system python3's shared libraries.
-        #[cfg(target_os = "linux")]
-        cmd.env_remove("LD_LIBRARY_PATH");
-    }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Could not start Clovy local service ({python}): {e}"))?;
-    if let Ok(mut slot) = HUB_CHILD.lock() {
-        *slot = Some(child);
-    }
-    let session = base::new_session().ok_or("Could not make Clovy's local session.")?;
-    let dot = dot_core(Some(key.clone()), session)?;
-    let grok = grok_core(&dot);
-    let fo = fo_core(&dot);
-    let imessage = imessage_core(&dot);
-    let slack = slack_routes(&dot);
-    // The core serves the window's own files; Agent Hub is no longer asked anything.
-    let base = base::routes::Base::live(dot.clone(), Some(dist.clone()));
-    core::start_with(window, dot, grok, fo, imessage, slack, base)
-        .map_err(|e| format!("Could not start Clovy's core: {e}"))?;
-    let _ = HUB_CONFIG.set(HubConfig { port, key });
-    wait_for_hub(port)?;
+    // The listener is bound already, so the window's first request waits for the core
+    // rather than failing.
+    start_core(window, Some(key.clone()), Some(dist))?;
+    let _ = CORE_CONFIG.set(CoreConfig { port, key });
     let url = format!("http://127.0.0.1:{port}/")
         .parse::<Url>()
         .map_err(|e| format!("Invalid local URL: {e}"))?;
     Ok(Some(url))
 }
 
-fn stop_packaged_hub() {
-    if let Ok(mut slot) = HUB_CHILD.lock() {
-        if let Some(mut child) = slot.take() {
-            // Closing stdin triggers `--watch-stdin` clean shutdown in inbox_server.py.
-            drop(child.stdin.take());
-            let deadline = Instant::now() + Duration::from_millis(1500);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(40));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return;
-                    }
-                }
-            }
-        }
-    }
-}
-
 async fn dot_request(endpoint: &'static str, body: String) -> Result<(), String> {
-    hub_request(
+    core_request(
         "dot",
         endpoint,
         body,
@@ -462,9 +313,9 @@ async fn dot_request(endpoint: &'static str, body: String) -> Result<(), String>
     .map(|_| ())
 }
 
-/// One sign-in step sent to Agent Hub with the process secret. On success it
-/// gives back the reply's headers and body; on failure, Agent Hub's reason.
-async fn hub_request(
+/// One sign-in step sent to Clovy's core with the process secret. On success it
+/// gives back the reply's headers and body; on failure, the core's reason.
+async fn core_request(
     service: &'static str,
     endpoint: &'static str,
     body: String,
@@ -474,7 +325,7 @@ async fn hub_request(
     tauri::async_runtime::spawn_blocking(move || {
         let unavailable = format!("The local {name} service is unavailable.");
         let unreachable = format!("Could not reach the local {name} service.");
-        let (port, key) = active_hub().ok_or(unavailable.clone())?;
+        let (port, key) = active_core().ok_or(unavailable.clone())?;
         let address = SocketAddr::from(([127, 0, 0, 1], port));
         let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(3))
             .map_err(|_| unavailable.clone())?;
@@ -493,7 +344,7 @@ async fn hub_request(
         reader
             .read_line(&mut status)
             .map_err(|_| format!("The local {name} service did not respond."))?;
-        // Agent Hub says why in its JSON reply, in words meant for the person.
+        // The core says why in its JSON reply, in words meant for the person.
         let mut rest = String::new();
         let _ = reader.take(65536).read_to_string(&mut rest);
         if status.split_whitespace().nth(1) == Some("200") {
@@ -505,12 +356,12 @@ async fn hub_request(
     .map_err(|_| format!("The local {name} service is unavailable."))?
 }
 
-/// The `error` text of an Agent Hub JSON reply, from its headers and body.
+/// The `error` text of a core JSON reply, from its headers and body.
 fn error_text(response: &str) -> Option<String> {
     json_text(response, "error").map(|text| text.chars().take(300).collect())
 }
 
-/// One string field of an Agent Hub JSON reply, from its headers and body.
+/// One string field of a core JSON reply, from its headers and body.
 /// Supports both compact (`"k":"v"`) and spaced (`"k": "v"`) JSON without truncating URLs.
 fn json_text(response: &str, field: &str) -> Option<String> {
     let body = response.split_once("\r\n\r\n")?.1;
@@ -673,10 +524,9 @@ fn quit_and_install(app: &AppHandle) -> bool {
     std::thread::spawn(move || {
         // Give the window a moment to show the message.
         std::thread::sleep(Duration::from_millis(400));
-        // Agent Hub keeps running meanwhile: the window is served by it, and
-        // stopping it first would reset the window and drop the message.
-        // Moving the new app into place leaves running files alone, and the
-        // exit below stops Agent Hub as usual.
+        // The core keeps running meanwhile: it serves the window, and the window
+        // must keep showing the message. Moving the new app into place leaves
+        // running files alone.
         if let Err(error) = install_ready_update() {
             log_update_error("install on quit", &error);
         }
@@ -717,8 +567,6 @@ fn use_own_quit_item(app: &AppHandle) -> tauri::Result<()> {
 /// Install the downloaded update and restart into it.
 #[tauri::command]
 fn restart_to_update(app: AppHandle) -> Result<(), String> {
-    // Agent Hub runs from inside the old app: stop it before replacing the app.
-    stop_packaged_hub();
     match install_ready_update() {
         Ok(true) => {}
         Ok(false) => return Err("No update is ready yet.".into()),
@@ -756,23 +604,23 @@ async fn open_dot_login(app: AppHandle, window: WebviewWindow) -> Result<(), Str
     {
         Ok(window) => window,
         Err(_) => {
-            let _ = hub_request("dot", "window/closed", "{}".into(), "Dot", "").await;
+            let _ = core_request("dot", "window/closed", "{}".into(), "Dot", "").await;
             return Err("Could not open the ChatGPT sign-in window.".to_string());
         }
     };
     // A window closed without finishing must not keep holding off the other
-    // ways to link a Dot, so tell Agent Hub it is gone.
+    // ways to link a Dot, so tell the core it is gone.
     dialog.on_window_event(|event| {
         if matches!(event, WindowEvent::Destroyed) {
             tauri::async_runtime::spawn(async {
-                let _ = hub_request("dot", "window/closed", "{}".into(), "Dot", "").await;
+                let _ = core_request("dot", "window/closed", "{}".into(), "Dot", "").await;
             });
         }
     });
     Ok(())
 }
 
-/// The JSON body of an Agent Hub reply, for the web view. Never holds a token:
+/// The JSON body of a core reply, for the web view. Never holds a token:
 /// the Dot sign-in routes answer with emails, codes and states only.
 fn reply_body(response: &str) -> String {
     response
@@ -788,7 +636,7 @@ async fn dot_sign_in(window: &WebviewWindow, endpoint: &'static str) -> Result<S
     if window.label() != "main" {
         return Err("Start Dot sign-in from Clovy Settings.".into());
     }
-    let reply = hub_request(
+    let reply = core_request(
         "dot",
         endpoint,
         "{}".into(),
@@ -874,7 +722,7 @@ fn json_string(value: &str) -> String {
 
 /// Fo's sign-in page in its own window. Fo ends sign-in by sending the page
 /// to `wajo://auth?code=…`; the window stops there and hands that address to
-/// Agent Hub, which holds the matching verifier. Resolves once you are signed
+/// the core, which holds the matching verifier. Resolves once you are signed
 /// in, or with the reason you are not (including closing the window).
 #[tauri::command]
 async fn open_fo_login(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
@@ -885,7 +733,7 @@ async fn open_fo_login(app: AppHandle, window: WebviewWindow) -> Result<(), Stri
         let _ = dialog.set_focus();
         return Err("Finish signing in to Fo in the open window.".into());
     }
-    let reply = hub_request(
+    let reply = core_request(
         "fo",
         "start",
         "{}".into(),
@@ -933,7 +781,7 @@ async fn open_fo_login(app: AppHandle, window: WebviewWindow) -> Result<(), Stri
     let Some(callback) = callback else {
         return Err("Fo sign-in was closed before it finished.".into());
     };
-    let result = hub_request(
+    let result = core_request(
         "fo",
         "finish",
         format!("{{\"callback\": {}}}", json_string(&callback)),
@@ -1256,7 +1104,7 @@ fn main() {
             }
         })
         .setup(|app| {
-            let packaged_url = start_packaged_hub(app.handle())?;
+            let packaged_url = start_packaged_core(app.handle())?;
             if packaged_url.is_none() {
                 start_dev_core()?;
             }
@@ -1331,7 +1179,6 @@ fn main() {
                 }
             }
             RunEvent::Exit => {
-                stop_packaged_hub();
                 // An update downloaded but not yet installed goes in on quit,
                 // so the next launch is already the new version.
                 if let Err(error) = install_ready_update() {
@@ -1352,10 +1199,35 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{error_text, json_string, json_text, reply_body};
+    use super::{error_text, json_string, json_text, packaged_dist, reply_body};
 
     #[test]
-    fn reads_and_writes_the_strings_agent_hub_trades() {
+    fn a_packaged_app_needs_only_its_window_files() {
+        let resources = std::env::temp_dir().join(format!(
+            "clovy-resources-{}",
+            crate::dot::accounts::random_hex(8)
+        ));
+        // No folder, or a file where the folder should be: not a packaged app.
+        std::fs::create_dir_all(&resources).unwrap();
+        assert_eq!(packaged_dist(&resources), None);
+        std::fs::write(resources.join("dist"), b"").unwrap();
+        assert_eq!(packaged_dist(&resources), None);
+        std::fs::remove_file(resources.join("dist")).unwrap();
+        // `dist` alone is enough: no Python service, no runtime beside it.
+        std::fs::create_dir_all(resources.join("dist")).unwrap();
+        std::fs::write(
+            resources.join("dist").join("index.html"),
+            b"<!doctype html>",
+        )
+        .unwrap();
+        assert_eq!(packaged_dist(&resources), Some(resources.join("dist")));
+        assert!(!resources.join("agent-hub").exists());
+        assert!(!resources.join("runtime").exists());
+        std::fs::remove_dir_all(&resources).unwrap();
+    }
+
+    #[test]
+    fn reads_and_writes_the_strings_the_core_trades() {
         let reply = "\r\n\r\n{\"url\": \"https://login.wajo.ai/?return_to=wajo%3A%2F%2Fauth\"}";
         assert_eq!(
             json_text(reply, "url").as_deref(),
@@ -1377,7 +1249,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_reason_agent_hub_gives() {
+    fn reads_the_reason_the_core_gives() {
         let reply = "Content-Type: application/json\r\nContent-Length: 99\r\n\r\n{\"error\": \"No Dot is selected in ChatGPT. Pick your Dot at chatgpt.com/dots, then \\\"connect\\\" again.\"}";
         assert_eq!(
             error_text(reply).as_deref(),
@@ -1394,7 +1266,7 @@ mod tests {
     }
 
     #[test]
-    fn hands_the_web_view_only_agent_hubs_json() {
+    fn hands_the_web_view_only_the_cores_json() {
         let reply = "Content-Type: application/json\r\nContent-Length: 40\r\n\r\n{\"email\": \"me@example.com\", \"linked\": false}";
         assert_eq!(
             reply_body(reply),

@@ -4,25 +4,18 @@
  *   - macOS: Clovy.app + .dmg
  *   - Linux: .deb + .AppImage + .rpm
  *
- * Stages desktop/, dist/, and a clean agent-hub/ inside .mossline/package/
- * and invokes `tauri build` without mutating tracked files.
+ * Stages desktop/ and dist/ inside .mossline/package/ and invokes
+ * `tauri build` without mutating tracked files. Clovy is one Rust process:
+ * the bundle holds no Python, runtime or Agent Hub, and the build fails if it
+ * does.
  */
 import { execFileSync, spawn } from "node:child_process";
-import {
-  access,
-  cp,
-  mkdir,
-  readdir,
-  readFile,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
+import { cp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { bundleLeftovers } from "./release-lib.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const stage = join(root, ".mossline", "package");
@@ -42,38 +35,6 @@ const SIGNING_CERT = join(homedir(), ".tauri", "clovy-codesign.p12");
 const SIGNING_NAME = "Clovy Release";
 
 /** The Clovy certificate and its password, or null when this Mac lacks it. */
-/**
- * The home of a standalone CPython 3.13 to bundle: `<runtime>/python`, then
- * MOSS_PYTHON_HOME, then the newest uv-managed CPython 3.13 for this Mac's
- * architecture.
- */
-async function portablePython(runtimeSource) {
-  const usable = async (home) => {
-    await access(join(home, "bin", "python3.13"));
-    return realpath(home);
-  };
-  const candidates = [join(runtimeSource, "python")];
-  if (process.env.MOSS_PYTHON_HOME) candidates.push(process.env.MOSS_PYTHON_HOME);
-  const uv = join(homedir(), ".local", "share", "uv", "python");
-  const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
-  try {
-    const found = (await readdir(uv))
-      .filter((name) => name.startsWith("cpython-3.13") && name.includes(`-macos-${arch}-`))
-      .sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
-    candidates.push(...found.map((name) => join(uv, name)));
-  } catch {
-    /* No uv-managed Pythons on this build host. */
-  }
-  for (const home of candidates) {
-    try {
-      return await usable(home);
-    } catch {
-      /* Try the next one. */
-    }
-  }
-  throw new Error("No standalone Python 3.13 found (set MOSS_PYTHON_HOME).");
-}
-
 async function macSigning() {
   if (process.platform !== "darwin") return null;
   try {
@@ -170,28 +131,6 @@ function run(command, args, options = {}) {
   });
 }
 
-async function copyCleanAgentHub(src, dest) {
-  await mkdir(dest, { recursive: true });
-  const entries = await readdir(src, { withFileTypes: true });
-  for (const entry of entries) {
-    const name = entry.name;
-    if (
-      name === "__pycache__" ||
-      name === ".pytest_cache" ||
-      name === ".DS_Store" ||
-      name === "output" ||
-      name === ".gitignore" ||
-      name.startsWith("test_") ||
-      name.endsWith(".patch") ||
-      name.endsWith(".pyc") ||
-      name.endsWith(".md")
-    ) {
-      continue;
-    }
-    await cp(join(src, name), join(dest, name), { recursive: true });
-  }
-}
-
 async function main() {
   const args = process.argv.slice(2);
   const skipFrontend = args.includes("--skip-frontend");
@@ -231,62 +170,7 @@ async function main() {
     await cp(join(root, "src-tauri", "icons", icon), join(stage, "icons", icon));
   }
 
-  await copyCleanAgentHub(join(root, "agent-hub"), join(stage, "resources", "agent-hub"));
   await cp(join(root, "dist"), join(stage, "resources", "dist"), { recursive: true });
-
-  // Where the portable Python comes from. Dot, Grok and Slack's live socket need no
-  // runtime: they live in Clovy's core.
-  const defaultRuntimeSources =
-    process.platform === "darwin"
-      ? [
-          join(homedir(), "Library", "Application Support", "Mossline", "runtime"),
-          "/Applications/Clovy.app/Contents/Resources/runtime",
-        ]
-      : [join(homedir(), ".local", "share", "mossline", "runtime")];
-  const runtimeCandidates = process.env.MOSS_RUNTIME_SOURCE
-    ? [process.env.MOSS_RUNTIME_SOURCE, ...defaultRuntimeSources]
-    : defaultRuntimeSources;
-  let runtimeSource = runtimeCandidates[0];
-  for (const candidate of runtimeCandidates) {
-    try {
-      await access(candidate);
-      runtimeSource = candidate;
-      break;
-    } catch {
-      /* Try next candidate. */
-    }
-  }
-  const runtimeDest = join(stage, "resources", "runtime");
-  let hasBundledRuntime = false;
-
-  // Bundle a portable standalone Python 3.13 on macOS so fresh machines can run
-  // Agent Hub out of the box.
-  if (process.platform === "darwin") {
-    try {
-      const pythonDest = join(runtimeDest, "python");
-      const pythonHomeSrc = await portablePython(runtimeSource);
-      await mkdir(pythonDest, { recursive: true });
-      const skipPython = (p) =>
-        !p.includes("/__pycache__") &&
-        !p.includes("/lib/python3.13/test") &&
-        !p.includes("/lib/python3.13/idlelib") &&
-        !p.includes("/lib/python3.13/tkinter") &&
-        !p.includes("/lib/python3.13/ensurepip") &&
-        !p.includes("/lib/python3.13/turtledemo") &&
-        !p.endsWith(".pyc");
-      await cp(join(pythonHomeSrc, "bin"), join(pythonDest, "bin"), {
-        recursive: true,
-        filter: skipPython,
-      });
-      await cp(join(pythonHomeSrc, "lib"), join(pythonDest, "lib"), {
-        recursive: true,
-        filter: skipPython,
-      });
-      hasBundledRuntime = true;
-    } catch (err) {
-      console.warn("Skipping portable Python bundle:", err instanceof Error ? err.message : err);
-    }
-  }
 
   const baseConfig = JSON.parse(await readFile(join(root, "desktop", "tauri.conf.json"), "utf8"));
   const defaultBundles =
@@ -322,9 +206,7 @@ async function main() {
         "icons/icon.ico",
       ],
       resources: {
-        "resources/agent-hub": "agent-hub",
         "resources/dist": "dist",
-        ...(hasBundledRuntime ? { "resources/runtime": "runtime" } : {}),
       },
       macOS: {
         minimumSystemVersion: "13.0",
@@ -333,10 +215,10 @@ async function main() {
       },
       linux: {
         deb: {
-          depends: ["python3", "xdg-utils"],
+          depends: ["xdg-utils"],
         },
         rpm: {
-          depends: ["python3", "xdg-utils"],
+          depends: ["xdg-utils"],
         },
       },
     },
@@ -363,6 +245,15 @@ async function main() {
   });
 
   const bundleDir = resolve(targetDir, "release", "bundle");
+  // The target dir is reused by every build: fail rather than ship a bundle that
+  // still holds the Python service or its runtime.
+  const built = process.platform === "darwin" ? join(bundleDir, "macos") : bundleDir;
+  const leftovers = bundleLeftovers(built);
+  if (leftovers.length > 0) {
+    throw new Error(
+      `The Clovy bundle still holds Python or Agent Hub:\n  ${leftovers.join("\n  ")}`,
+    );
+  }
   if (signing) {
     const app = join(bundleDir, "macos", "Clovy.app");
     console.log(`Signing Clovy.app with the ${SIGNING_NAME} certificate...`);

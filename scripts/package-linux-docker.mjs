@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 /**
  * Builds standalone Linux (.deb + .AppImage) packages for Clovy using Docker
- * (ubuntu:24.04) so macOS hosts can produce Linux installers locally.
+ * (ubuntu:24.04) so macOS hosts can produce Linux installers locally. Clovy is
+ * one Rust process: the packages hold no Python, runtime or Agent Hub, and the
+ * build fails if they do.
  *
  * Usage:
  *   node scripts/package-linux-docker.mjs arm64
  *   node scripts/package-linux-docker.mjs amd64
  */
 import { spawn } from "node:child_process";
-import { access, cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -29,24 +31,6 @@ function run(command, args, options = {}) {
   });
 }
 
-async function copyCleanAgentHub(src, dest) {
-  await mkdir(dest, { recursive: true });
-  for (const entry of await readdir(src, { withFileTypes: true })) {
-    const name = entry.name;
-    if (
-      name === "__pycache__" ||
-      name === "output" ||
-      name === ".gitignore" ||
-      name.startsWith("test_") ||
-      name.endsWith(".patch") ||
-      name.endsWith(".md")
-    ) {
-      continue;
-    }
-    await cp(join(src, name), join(dest, name), { recursive: true });
-  }
-}
-
 async function main() {
   // Ensure dist/ exists
   try {
@@ -63,7 +47,6 @@ async function main() {
   for (const icon of ["32x32.png", "128x128.png", "128x128@2x.png", "icon.png"]) {
     await cp(join(root, "src-tauri", "icons", icon), join(stage, "icons", icon));
   }
-  await copyCleanAgentHub(join(root, "agent-hub"), join(stage, "resources", "agent-hub"));
   await cp(join(root, "dist"), join(stage, "resources", "dist"), { recursive: true });
 
   const baseConfig = JSON.parse(await readFile(join(root, "desktop", "tauri.conf.json"), "utf8"));
@@ -81,9 +64,7 @@ async function main() {
       targets: ["deb", "appimage"],
       icon: ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.png"],
       resources: {
-        "resources/agent-hub": "agent-hub",
         "resources/dist": "dist",
-        "resources/runtime": "runtime",
       },
       linux: {
         deb: { depends: ["xdg-utils"] },
@@ -106,21 +87,6 @@ RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
 ENV PATH="/root/.local/bin:/root/.cargo/bin:\${PATH}"
 RUN npm install -g @tauri-apps/cli@^2.10
 RUN rustc -vV && cargo --version && tauri --version && node --version
-
-# Build standalone portable Linux runtime (Python 3.13 for Agent Hub)
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh
-RUN uv python install 3.13 \\
-    && PY_BIN="$(uv python find 3.13)" \\
-    && PY_HOME="$(dirname "$(dirname "$(readlink -f "$PY_BIN")")")" \\
-    && mkdir -p /opt/clovy-runtime/python \\
-    && cp -a "$PY_HOME/bin" "$PY_HOME/lib" /opt/clovy-runtime/python/ \\
-    && rm -rf /opt/clovy-runtime/python/lib/python3.13/test \\
-              /opt/clovy-runtime/python/lib/python3.13/idlelib \\
-              /opt/clovy-runtime/python/lib/python3.13/tkinter \\
-              /opt/clovy-runtime/python/lib/python3.13/ensurepip \\
-              /opt/clovy-runtime/python/lib/python3.13/turtledemo \\
-    && find /opt/clovy-runtime/python -name __pycache__ -type d -exec rm -rf {} + \\
-    && env -i PATH=/usr/bin:/bin /opt/clovy-runtime/python/bin/python3 -c "import sqlite3, ssl; print('LINUX_PYTHON_OK')"
 
 WORKDIR /work
 `;
@@ -148,8 +114,6 @@ WORKDIR /work
   const buildCmd = [
     "set -euo pipefail",
     "cp -a /src/. /work/",
-    "mkdir -p /work/resources/runtime",
-    "cp -a /opt/clovy-runtime/. /work/resources/runtime/",
     "export CARGO_TARGET_DIR=/tmp/target",
     "export APPIMAGE_EXTRACT_AND_RUN=1",
     "export NO_STRIP=true",
@@ -166,6 +130,9 @@ WORKDIR /work
     "else",
     "  cp -a /tmp/target/release/bundle/appimage/*.AppImage /out/",
     "fi",
+    // Clovy is one Rust process: fail rather than ship Python or Agent Hub.
+    "LEFT=$(find /tmp/target/release/bundle/deb /tmp/target/release/bundle/appimage/Clovy.AppDir \\( -name agent-hub -o -path '*/usr/lib/Clovy/runtime' -o -iname 'python3*' \\) -print || true)",
+    'if [ -n "$LEFT" ]; then echo "Clovy bundle still holds Python or Agent Hub:"; echo "$LEFT"; exit 1; fi',
     "ls -lh /out/",
   ].join("\n");
 

@@ -1,4 +1,5 @@
-// Pure helpers for scripts/release.mjs, kept apart so they can be tested.
+// Helpers for scripts/release.mjs and the packagers, kept apart so they can be tested.
+import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 export const REPO = "Open-Computer-AI/clovy";
@@ -168,4 +169,28 @@ export function updateManifest({ version, date, signed }) {
     pub_date: date.toISOString(),
     platforms,
   };
+}
+
+/**
+ * What a built bundle must not hold now that Clovy is one Rust process: an
+ * `agent-hub` or `runtime` folder, or anything named `python3*`, anywhere
+ * under `dir`. Paths are relative to `dir`, in walk order; symlinks are not
+ * followed. A missing `dir` holds nothing.
+ */
+export function bundleLeftovers(dir) {
+  const found = [];
+  if (!existsSync(dir)) return found;
+  const walk = (folder, prefix) => {
+    const entries = readdirSync(folder, { withFileTypes: true }).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
+    for (const entry of entries) {
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.name === "agent-hub" || entry.name === "runtime" || /^python3/i.test(entry.name))
+        found.push(path);
+      if (entry.isDirectory()) walk(join(folder, entry.name), path);
+    }
+  };
+  walk(dir, "");
+  return found;
 }

@@ -19,10 +19,10 @@ export type GateInput = {
   settling: boolean;
 };
 
-/** The labels Agent Hub reports while it is still finding out (see inbox_server.py). */
+/** The labels the core reports while it is still finding out. */
 const settlingLabels = new Set(["Checking", "Starting", "Waiting for Dot"]);
 
-/** How long a just-started Agent Hub gets to settle before onboarding decides anyway. */
+/** How long a just-started core gets to settle before onboarding decides anyway. */
 export const SETTLE_LIMIT_MS = 15_000;
 
 export function statusSettling(connections: Connections, slackKnown: boolean): boolean {
@@ -38,14 +38,14 @@ export function onboardingGate(input: GateInput): "show" | "wait" | "skip" | "ma
   if (input.forced) return "show";
   if (input.mode === "sample" || input.stored >= ONBOARDING_VERSION) return "skip";
   if (input.statusState === "pending") return "wait";
-  // Agent Hub did not answer: open the inbox and its error, and try again on
+  // The core did not answer: open the inbox and its error, and try again on
   // the next launch rather than saving anything.
   if (input.statusState === "failed") return "skip";
   // Quit halfway: pick up where they left off, even if they connected something.
   if (input.inProgress) return "show";
   // Someone who already has an agent working is not new here.
   if (input.anyConnected) return "mark-done";
-  // A just-started Agent Hub still checking Grok or Dot, or Slack not answered
+  // A just-started core still checking Grok or Dot, or Slack not answered
   // yet: an existing person may look new for a moment.
   return input.settling ? "wait" : "show";
 }

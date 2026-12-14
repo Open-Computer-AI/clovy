@@ -2,18 +2,13 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { cp, mkdir, access, rm } from "node:fs/promises";
 import { createServer } from "node:net";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const scratch = join(root, ".mossline", "native");
 const target = join(root, ".mossline", "target");
 const site = "http://127.0.0.1:1421";
-const api = "http://127.0.0.1:4391";
-/** Agent Hub's own port in the desktop app, behind Clovy's core on 4391. */
-const hubPort = 4393;
-const python = process.env.MOSS_PYTHON || "python3";
-const service = resolve(root, process.env.MOSS_SERVICE || "agent-hub/inbox_server.py");
 const vite = join(root, "node_modules", "vite", "bin", "vite.js");
 const children = new Set();
 let ending = false;
@@ -93,11 +88,13 @@ async function desktopExecutable() {
 }
 
 async function run() {
+  const browser = process.argv.includes("--browser");
   await access(vite);
-  await access(service);
   await checkPort(1421);
-  await checkPort(4391);
-  if (!process.argv.includes("--browser")) {
+  // The browser preview is Vite alone: no cargo, no core, no API.
+  if (!browser) {
+    // Clovy's core, inside the app, takes the window's port.
+    await checkPort(4391);
     await mkdir(scratch, { recursive: true });
     // A copy only adds files: clear the staged source so a moved or deleted
     // module (slack.rs becoming slack/mod.rs) cannot linger and break the build.
@@ -121,24 +118,6 @@ async function run() {
     );
     if (built || ending) return built || 1;
   }
-  const browser = process.argv.includes("--browser");
-  const env = browser
-    ? process.env
-    : {
-        ...process.env,
-        MOSS_DOT_NATIVE_KEY: randomBytes(32).toString("hex"),
-        // Clovy's core takes 4391 in front of Agent Hub on its own port.
-        MOSS_HUB_PORT: "4391",
-        MOSS_CORE_HUB_PORT: String(hubPort),
-        // The core answers Dot and takes writes from Vite too.
-        MOSS_FRONTEND_ORIGIN: site,
-      };
-  // Dot lives in Clovy's core, so the browser preview (Agent Hub alone) has no Dot.
-  if (!browser) await checkPort(hubPort);
-  const hubArgs = browser
-    ? ["--port", "4391"]
-    : ["--port", String(hubPort), "--public-port", "4391"];
-  const serve = managed(python, ["-B", service, ...hubArgs, "--frontend-origin", site], env);
   const preview = managed(process.execPath, [
     vite,
     "--host",
@@ -147,16 +126,25 @@ async function run() {
     "1421",
     "--strictPort",
   ]);
-  const services = Promise.race([serve, preview]).then((code) => {
-    if (!ending) throw new Error(`A local service exited before Clovy (${code}).`);
+  const services = preview.then((code) => {
+    if (!ending) throw new Error(`Vite exited before Clovy (${code}).`);
     return code;
   });
-  const hub = browser ? api : `http://127.0.0.1:${hubPort}`;
-  await Promise.race([services, Promise.all([ready(site), ready(`${hub}/api/session`)])]);
-  if (process.argv.includes("--browser")) {
-    console.log(`Clovy in-app browser preview: ${site}`);
+  await Promise.race([services, ready(site)]);
+  if (browser) {
+    console.log(`Clovy browser preview (sample data, no API): ${site}/?preview`);
+    console.log(`For live data in a browser tab, run \`pnpm tauri:dev\` instead and open ${site}`);
     return services;
   }
+  const env = {
+    ...process.env,
+    // The shell's process secret for its sign-in steps to the core.
+    MOSS_DOT_NATIVE_KEY: randomBytes(32).toString("hex"),
+    // The window's port, which Clovy's core takes (Vite proxies /api to it).
+    MOSS_HUB_PORT: "4391",
+    // The core takes writes from Vite too.
+    MOSS_FRONTEND_ORIGIN: site,
+  };
   return Promise.race([services, managed(await desktopExecutable(), [], env)]);
 }
 
