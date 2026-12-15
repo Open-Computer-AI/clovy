@@ -57,7 +57,8 @@ describe("Onboarding", () => {
     expect(
       screen.getByText("All your agents in one inbox. Connect the ones you use."),
     ).toBeTruthy();
-    expect(container.querySelectorAll("[data-face]")).toHaveLength(5);
+    expect(container.querySelector(".mossline-welcome-blossom")).not.toBeNull();
+    expect(container.querySelectorAll("[data-face]")).toHaveLength(0);
     expect(container.querySelector(".onboarding-progress")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Get started" }));
     expect(screen.getByText("Agents step")).toBeTruthy();
@@ -121,6 +122,12 @@ describe("Onboarding", () => {
     expect(onFinish).toHaveBeenCalledWith("instinctSlack");
   });
 
+  it("without WebGL2 the welcome blossom falls back to the Clovy tile", () => {
+    const { container } = setup();
+    expect(container.querySelector(".mossline-welcome-blossom canvas")).toBeNull();
+    expect(container.querySelector(".mossline-welcome-blossom .clovy-app-tile")).not.toBeNull();
+  });
+
   it("reduced motion shows the faces without animation", () => {
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({
       matches: query.includes("reduce"),
@@ -129,11 +136,16 @@ describe("Onboarding", () => {
       removeEventListener: vi.fn(),
     })) as unknown as typeof window.matchMedia;
     const { container } = setup();
+    fireEvent.click(screen.getByRole("button", { name: "Get started" }));
+    fireEvent.click(screen.getByRole("button", { name: "Agents continue" }));
+    expect(container.querySelectorAll("[data-face]")).toHaveLength(5);
     expect(container.querySelectorAll("[data-animate]")).toHaveLength(0);
   });
 
   it("faces arrive one after another", () => {
     const { container } = setup();
+    fireEvent.click(screen.getByRole("button", { name: "Get started" }));
+    fireEvent.click(screen.getByRole("button", { name: "Agents continue" }));
     const delays = [...container.querySelectorAll<HTMLElement>("[data-animate]")].map(
       (n) => n.style.animationDelay,
     );

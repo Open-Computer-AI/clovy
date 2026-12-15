@@ -1328,6 +1328,54 @@ body {
 .mossline-onboarding .welcome-card {
   max-width: min(100%, 28rem);
 }
+/* Welcome: the Clovy blossom opens from a bud, then the words rise in beneath
+ * it as it settles. The canvas frames the flower with room to breathe, so it
+ * tucks into the card's gap. The timings match BLOOM_MS in WelcomeBlossom. */
+.mossline-welcome-blossom {
+  display: grid;
+  justify-items: center;
+}
+.mossline-welcome-blossom canvas {
+  display: block;
+  width: 240px;
+  height: 240px;
+  margin: calc(-1 * var(--sp-6)) 0 calc(-1 * var(--sp-8));
+  /* Its clear margin overlaps the title: let clicks and selection through. */
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .mossline-welcome-blossom[data-bloom] canvas {
+    animation:
+      mossline-welcome-fade 600ms var(--ease-out) both,
+      mossline-welcome-grow 1600ms var(--ease-out) both;
+  }
+  .mossline-onboarding-welcome:has(.mossline-welcome-blossom[data-bloom])
+    :is(.welcome-title, .welcome-subtitle, .welcome-providers) {
+    animation: mossline-welcome-rise 500ms var(--ease-out) 1100ms both;
+  }
+  .mossline-onboarding-welcome:has(.mossline-welcome-blossom[data-bloom]) .welcome-subtitle {
+    animation-delay: 1200ms;
+  }
+  .mossline-onboarding-welcome:has(.mossline-welcome-blossom[data-bloom]) .welcome-providers {
+    animation-delay: 1350ms;
+  }
+}
+@keyframes mossline-welcome-fade {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes mossline-welcome-grow {
+  from {
+    transform: scale(0.9);
+  }
+}
+@keyframes mossline-welcome-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
 .mossline-onboarding .mossline-onboarding-agents {
   width: min(100%, 29rem);
   max-width: min(100%, 36rem);

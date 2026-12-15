@@ -13,6 +13,7 @@ export function StepCard({
   title,
   subtitle,
   mark,
+  hero,
   wide,
   className,
   children,
@@ -21,6 +22,8 @@ export function StepCard({
   subtitle?: ReactNode;
   /** Show the Clovy mark above the title (the welcome screen). */
   mark?: boolean;
+  /** Something larger than the mark to lead the card, above the title. */
+  hero?: ReactNode;
   /** Steps with a demo card or timeline get a little more room. */
   wide?: boolean;
   /** Extra class on the card for step-specific layout (e.g. the welcome grid). */
@@ -34,6 +37,7 @@ export function StepCard({
       }`}
     >
       {mark ? <ClovyAppTile className="welcome-brand-mark" /> : null}
+      {hero}
       <h1 className="welcome-title">{title}</h1>
       {subtitle ? <p className="welcome-subtitle">{subtitle}</p> : null}
       {children}

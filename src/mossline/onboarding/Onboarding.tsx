@@ -2,6 +2,7 @@ import { type ReactNode, useState } from "react";
 import { StepActions, StepCard } from "../../components/onboarding/StepChrome";
 import { type AgentId, localValue, saveValue } from "../model";
 import { AgentsStep } from "./AgentsStep";
+import { WelcomeBlossom } from "./WelcomeBlossom";
 import {
   agentConnected,
   type ConnectInput,
@@ -97,8 +98,8 @@ export function Onboarding({
           title="Welcome to Clovy"
           subtitle="All your agents in one inbox. Connect the ones you use."
           className="mossline-onboarding-welcome"
+          hero={<WelcomeBlossom />}
         >
-          <Faces ids={onboardingAgents} face={face} />
           <StepActions
             continueLabel="Get started"
             onContinue={() => {
