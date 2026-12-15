@@ -36,6 +36,16 @@ const UNDO = "The version commit is local only. Undo it with: git reset --hard H
 
 // The updater key lives outside the repo; its password is in this Mac's Keychain.
 const UPDATE_KEY = join(homedir(), ".tauri", "clovy-updater.key");
+// Clovy isn't notarized, so macOS blocks a downloaded copy until it is allowed
+// once. GitHub puts this above the generated changelog on each release page.
+const MAC_FIRST_OPEN = `### Opening Clovy on a Mac for the first time
+
+Clovy isn't notarized by Apple yet, so the first time you open it macOS says it can't verify Clovy.
+
+1. Drag **Clovy** to **Applications** and open it. When the warning appears, press **Done**.
+2. Open **System Settings → Privacy & Security**, scroll down to **Security**, and press **Open Anyway** next to the Clovy message. Confirm with your password or Touch ID.
+
+You only do this once per Mac. Updates from inside Clovy install without it.`;
 
 const git = (...gitArgs) => execFileSync("git", gitArgs, { cwd: root, encoding: "utf8" }).trim();
 
@@ -203,6 +213,8 @@ function main() {
       REPO,
       "--title",
       `Clovy ${version}`,
+      "--notes",
+      MAC_FIRST_OPEN,
       "--generate-notes",
       ...installers,
       ...updates,

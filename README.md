@@ -36,16 +36,21 @@ Grab the latest standalone installer from **[Releases](https://github.com/Open-C
 
 | Platform | Architecture | Installer |
 |---|---|---|
-| **macOS** | Apple Silicon (`arm64`) | `Clovy_0.1.0_aarch64.dmg` |
-| **Linux** | `x86_64` (`amd64`) | `Clovy_0.1.0_amd64.deb` · `Clovy_0.1.0_amd64.AppImage` |
-| **Linux** | `ARM64` (`aarch64`) | `Clovy_0.1.0_arm64.deb` · `Clovy_0.1.0_aarch64.AppImage` |
+| **macOS** | Apple Silicon (`arm64`) | `Clovy_<version>_aarch64.dmg` |
+| **Linux** | `x86_64` (`amd64`) | `Clovy_<version>_amd64.deb` · `Clovy_<version>_amd64.AppImage` |
+| **Linux** | `ARM64` (`aarch64`) | `Clovy_<version>_arm64.deb` · `Clovy_<version>_aarch64.AppImage` |
 
 ### macOS first launch
-Because local release builds are ad-hoc signed, right-click **Clovy.app → Open** on first launch (or run `xattr -cr /Applications/Clovy.app`).
+Clovy isn't notarized by Apple yet, so the first time you open it macOS says it can't verify Clovy. To open it:
+
+1. Drag **Clovy** to **Applications** and open it. When the warning appears, press **Done**.
+2. Open **System Settings → Privacy & Security**, scroll down to **Security**, and press **Open Anyway** next to the Clovy message. Confirm with your password or Touch ID.
+
+You only do this once per Mac. Updates from inside Clovy install without it. If you'd rather use Terminal, `xattr -dr com.apple.quarantine /Applications/Clovy.app` does the same.
 
 ### Linux first launch
-- **`.deb`:** `sudo apt install ./Clovy_0.1.0_amd64.deb` (or `arm64.deb`)
-- **`.AppImage`:** `chmod +x Clovy_0.1.0_amd64.AppImage && ./Clovy_0.1.0_amd64.AppImage`
+- **`.deb`:** `sudo apt install ./Clovy_<version>_amd64.deb` (or `arm64.deb`)
+- **`.AppImage`:** `chmod +x Clovy_<version>_amd64.AppImage && ./Clovy_<version>_amd64.AppImage`
 
 ---
 
