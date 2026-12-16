@@ -4,6 +4,7 @@ import { IconPlusSmall } from "central-icons/IconPlusSmall";
 import { IconTrashCan } from "central-icons/IconTrashCan";
 import { useEffect, useRef, useState } from "react";
 import { HoverTip } from "../components/ui/HoverTip";
+import { signInHome } from "../lib/platform";
 import type { FoAccountInfo, FoRoute, FoState } from "./model";
 import { inboxRequest } from "./useInbox";
 
@@ -267,7 +268,7 @@ export function FoAccount({ fo, recheck }: { fo?: FoState; recheck: () => void }
       )}
       <p className="mossline-account-note">
         {native
-          ? "Connect as many Fo accounts as you want. Clovy keeps each sign-in in your Mac's Keychain."
+          ? `Connect as many Fo accounts as you want. Clovy keeps each sign-in in ${signInHome()}.`
           : "Open the Clovy desktop app to sign in to your Fo account."}
       </p>
     </div>

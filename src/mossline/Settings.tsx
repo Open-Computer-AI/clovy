@@ -198,7 +198,7 @@ function LiveSetup({
         title={providers[id].label}
         subtitle={
           id === "grok"
-            ? "Connect as many Grok accounts as you want — every bot appears in Clovy."
+            ? "Connect as many Grok accounts as you want. Every bot appears in Clovy."
             : id === "imessage"
               ? "Link the chats you already use in Apple Messages on this Mac."
               : id === "fo"

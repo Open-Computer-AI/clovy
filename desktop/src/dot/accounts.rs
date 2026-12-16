@@ -336,7 +336,9 @@ impl Run for System {
         stdin: Option<&str>,
         timeout: Duration,
     ) -> std::io::Result<Ran> {
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        crate::base::host::host_environment(&mut command);
+        let mut child = command
             .args(args)
             .stdin(if stdin.is_some() {
                 Stdio::piped()

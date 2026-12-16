@@ -6,6 +6,7 @@ import { FoAccount } from "../FoAccount";
 import { GrokSignIn } from "../GrokSignIn";
 import { MessagesLink } from "../MessagesLink";
 import { type AgentId, agentInfo, dotIds } from "../model";
+import { thisDevice } from "../../lib/platform";
 import { inboxRequest } from "../useInbox";
 import {
   agentConnected,
@@ -25,10 +26,10 @@ type Props = {
   onContinue: () => void;
 };
 
-/** "ChatGPT", "ChatGPT and a Grok login": what this Mac already has. */
+/** "ChatGPT", "ChatGPT and a Grok login": what this computer already has. */
 function foundLine(items: string[]) {
   if (items.length === 0) return "";
-  return `Found on this Mac: ${items.join(" and ")}.`;
+  return `Found on ${thisDevice()}: ${items.join(" and ")}.`;
 }
 
 export function AgentsStep(props: Props) {

@@ -17,6 +17,7 @@ import {
   openDevicePage,
   startDevice,
 } from "./dotSignIn";
+import { thisDevice } from "../lib/platform";
 import type { AgentId, Connection, Connections } from "./model";
 import { inboxRequest } from "./useInbox";
 
@@ -225,7 +226,7 @@ export function DotAccounts({
               <IconMacbook size={18} />
             </span>
             <span className="mossline-account-text">
-              <strong>{busy === "mac" ? "Linking…" : "Use ChatGPT on this Mac"}</strong>
+              <strong>{busy === "mac" ? "Linking…" : `Use ChatGPT on ${thisDevice()}`}</strong>
               <span className="mossline-account-detail">{local.email}</span>
             </span>
           </button>
@@ -428,7 +429,8 @@ export function DotAccounts({
         </p>
       )}
       <p className="mossline-account-note">
-        Clovy keeps each account's ChatGPT session on this Mac, so it can reach more than the Dot.
+        Clovy keeps each account's ChatGPT session on {thisDevice()}, so it can reach more than the
+        Dot.
       </p>
     </div>
   );

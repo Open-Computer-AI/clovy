@@ -2,6 +2,7 @@ import { IconPlusSmall } from "central-icons/IconPlusSmall";
 import { IconTrashCan } from "central-icons/IconTrashCan";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { HoverTip } from "../components/ui/HoverTip";
+import { signInHome, thisDevice } from "../lib/platform";
 import type { Connections, GrokAccountInfo } from "./model";
 import { inboxRequest } from "./useInbox";
 
@@ -212,7 +213,7 @@ export function GrokSignIn({
                 <i aria-hidden="true" />
                 {source === "app"
                   ? "Using the Grok Bot app's login on this Mac"
-                  : "Signed in on this Mac"}
+                  : `Signed in on ${thisDevice()}`}
               </span>
             </div>
             <div className="mossline-account-actions">
@@ -442,7 +443,7 @@ export function GrokSignIn({
         </p>
       )}
       <p className="mossline-account-note">
-        Connect as many Grok accounts as you want. Each sign-in stays in your Mac&rsquo;s Keychain.
+        Connect as many Grok accounts as you want. Each sign-in stays in {signInHome()}.
       </p>
     </div>
   );

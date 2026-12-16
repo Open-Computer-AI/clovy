@@ -250,7 +250,9 @@ impl Base {
     }
 
     /// Opens `url` with `/usr/bin/open` on macOS, else `xdg-open`. Its exit status is
-    /// ignored; when it cannot start or takes over 10 s the reply is Agent Hub's 502.
+    /// ignored, and so is outlasting the 10 s wait: `xdg-open` stays until a browser it
+    /// had to start closes, the page already open. When it cannot start the reply is
+    /// Agent Hub's 502.
     async fn open(&self, url: String) -> Result<(), Refusal> {
         let (run, mac) = (self.run.clone(), self.mac);
         let opener = if mac { "/usr/bin/open" } else { "xdg-open" };
@@ -260,6 +262,7 @@ impl Base {
         .await;
         match ran {
             Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::TimedOut => Ok(()),
             _ => Err(refusal(502, CONNECTOR)),
         }
     }
@@ -368,6 +371,8 @@ mod tests {
     struct Machine {
         ran: Mutex<Vec<(String, Vec<String>)>>,
         open_fails: std::sync::atomic::AtomicBool,
+        /// `xdg-open` waits for a browser it had to start, so it can outlast the wait.
+        open_outlasts_wait: std::sync::atomic::AtomicBool,
     }
 
     impl Run for Machine {
@@ -385,6 +390,12 @@ mod tests {
                 "uname" => b"Linux 6.1\n",
                 _ if self.open_fails.load(std::sync::atomic::Ordering::SeqCst) => {
                     return Err(std::io::ErrorKind::NotFound.into())
+                }
+                _ if self
+                    .open_outlasts_wait
+                    .load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    return Err(std::io::ErrorKind::TimedOut.into())
                 }
                 // An opener's exit status is not read.
                 _ => {
@@ -936,6 +947,13 @@ mod tests {
             on.machine.opened()[2].1,
             vec![report::issue_url("It broke", "", Some(&unknown))]
         );
+        // An opener still running when the wait ends has opened the page: a browser it
+        // had to start keeps it waiting.
+        on.machine
+            .open_outlasts_wait
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let slow = on.post("/api/report-bug", json!({"text": "It broke"}));
+        assert_eq!(slow.status, 200);
         // An opener that cannot start is Agent Hub's 502.
         on.machine
             .open_fails

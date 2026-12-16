@@ -67,6 +67,16 @@ export function isMacLikePlatform() {
   return true;
 }
 
+/** "this Mac", else "this computer": for copy about where something lives. */
+export function thisDevice() {
+  return isMacLikePlatform() ? "this Mac" : "this computer";
+}
+
+/** Where Clovy keeps each sign-in: the Keychain on macOS, a private file elsewhere. */
+export function signInHome() {
+  return isMacLikePlatform() ? "your Mac's Keychain" : "a private file on this computer";
+}
+
 export function isWindowsPlatform() {
   return /Windows|Win32|Win64/i.test(platformString());
 }

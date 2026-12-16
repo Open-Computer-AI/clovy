@@ -1,7 +1,8 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Connections, FoState } from "../mossline/model";
 import type { ConnectInput } from "../mossline/onboarding/connected";
+import { pretendPlatform } from "./pretend-platform";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -57,7 +58,10 @@ function head(name: string) {
 }
 
 describe("AgentsStep", () => {
+  let restorePlatform = () => {};
+  afterEach(() => restorePlatform());
   beforeEach(() => {
+    restorePlatform = pretendPlatform("MacIntel");
     mocks.local = '{"linked": false}';
     mocks.grokSource = "none";
     mocks.invoke
@@ -102,6 +106,15 @@ describe("AgentsStep", () => {
     setup();
     await settle();
     expect(screen.getByText("Found on this Mac: ChatGPT.")).toBeTruthy();
+  });
+
+  it("found note says this computer off the Mac", async () => {
+    restorePlatform();
+    restorePlatform = pretendPlatform("Linux x86_64");
+    mocks.grokSource = "cli";
+    setup();
+    await settle();
+    expect(screen.getByText("Found on this computer: a Grok login.")).toBeTruthy();
   });
 
   it("found note names only a grok login", async () => {

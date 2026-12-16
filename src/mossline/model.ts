@@ -6,7 +6,7 @@ export const agents = {
   fo: { name: "Fo", channel: "iMessage", delay: 14800 },
   boardy: { name: "Boardy", channel: "iMessage", delay: 4200 },
   dot: { name: "Dot", channel: "ChatGPT", delay: 4000 },
-  grok: { name: "Grok Bot", channel: "Nuncio", delay: 4500 },
+  grok: { name: "Grok Bot", channel: "Grok", delay: 4500 },
 } as const;
 export type BuiltinAgentId = keyof typeof agents;
 export type DotAgentId = "dot" | `dot-${string}`;
@@ -188,7 +188,7 @@ export const providers = {
   grok: {
     label: "Grok Bot",
     agents: ["grok"],
-    hint: "Reuse your existing Nuncio sign-in on this Mac.",
+    hint: "Reuse your existing Grok sign-in.",
   },
   fo: {
     label: "Fo",

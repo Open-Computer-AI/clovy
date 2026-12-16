@@ -1,6 +1,7 @@
 import { act, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Connections } from "../mossline/model";
+import { pretendPlatform } from "./pretend-platform";
 
 const mocks = vi.hoisted(() => ({ request: vi.fn() }));
 
@@ -9,10 +10,10 @@ vi.mock("../mossline/useInbox", () => ({ inboxRequest: mocks.request }));
 import { checkGrok, GrokSignIn } from "../mossline/GrokSignIn";
 
 const signedOut = {
-  grok: { label: "Sign in", ready: false, detail: "Sign in to Nuncio to reconnect Grok Bot." },
+  grok: { label: "Sign in", ready: false, detail: "Sign in to Grok to reconnect Grok Bot." },
 } as unknown as Connections;
 const connected = {
-  grok: { label: "Connected", ready: true, detail: "Using your existing local Nuncio sign-in." },
+  grok: { label: "Connected", ready: true, detail: "Using your existing Grok sign-in." },
 } as unknown as Connections;
 
 let status: { state: string; canReopen: boolean; detail?: string };
@@ -30,7 +31,9 @@ async function settle() {
 }
 
 describe("Grok sign-in", () => {
+  let restorePlatform = () => {};
   beforeEach(() => {
+    restorePlatform = pretendPlatform("MacIntel");
     vi.useFakeTimers();
     status = { state: "pending", canReopen: true };
     account = { source: "cli" };
@@ -42,7 +45,27 @@ describe("Grok sign-in", () => {
       return status;
     });
   });
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    restorePlatform();
+  });
+
+  it("words where sign-ins live for Linux, not the Mac", async () => {
+    restorePlatform();
+    restorePlatform = pretendPlatform("Linux x86_64");
+    const view = render(<GrokSignIn connections={signedOut} recheck={() => {}} />);
+    await settle();
+    expect(
+      screen.getByText(
+        "Connect as many Grok accounts as you want. Each sign-in stays in a private file on this computer.",
+      ),
+    ).toBeTruthy();
+    expect(view.container.textContent).not.toMatch(/Mac|Keychain/);
+    view.unmount();
+    render(<GrokSignIn connections={connected} recheck={() => {}} />);
+    await settle();
+    expect(screen.getByText("Signed in on this computer")).toBeTruthy();
+  });
 
   it("offers sign out instead of sign in while Grok is connected", () => {
     render(<GrokSignIn connections={connected} recheck={() => {}} />);

@@ -9,6 +9,7 @@
 //! - [`routes`]: the routes, behind the gate Agent Hub applied.
 
 pub mod files;
+pub mod host;
 pub mod log;
 pub mod report;
 pub mod routes;

@@ -325,6 +325,10 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
       { found: number; started?: number; inFlight?: boolean; again?: boolean }
     >();
     let checkingStatus = false;
+    // A read asked for while one was in flight: the one in flight may predate the
+    // change it was asked for, so it runs again once that one ends. Timed checks are
+    // only a fallback and never queue, or a slow read would chain reads forever.
+    let checkAgain = false;
     let initialized = false;
     let forceStatus = false;
     let linkingCheck: ReturnType<typeof setTimeout> | undefined;
@@ -464,13 +468,17 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
      * usual spacing, so replies still arrive while Clovy sits in the menu bar. */
     async function refresh(force = false, background = false) {
       forceStatus ||= force;
+      if (checkingStatus) {
+        if (!background) checkAgain = true;
+        return;
+      }
       if (
         (document.hidden && initialized && !forceStatus && !background) ||
-        checkingStatus ||
         controller.signal.aborted
       )
         return;
       checkingStatus = true;
+      checkAgain = false;
       const forceThisCheck = forceStatus;
       forceStatus = false;
       try {
@@ -563,7 +571,7 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
         }
       } finally {
         checkingStatus = false;
-        if (forceStatus && !controller.signal.aborted) void refresh();
+        if ((forceStatus || checkAgain) && !controller.signal.aborted) void refresh();
       }
     }
     refreshConnections.current = refresh;
@@ -584,7 +592,9 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
         else void syncThread(id, true);
       }
     };
-    const tick = () => void refresh();
+    const tick = () => {
+      if (!checkingStatus) void refresh();
+    };
     const resume = () => {
       if (document.hidden) stopGrokObserver();
       else void refresh(true);
@@ -822,6 +832,10 @@ export function useInbox(active: AgentId, visibleChat: AgentId | null) {
     let source: EventSource | null = null;
     try {
       source = new EventSource("/api/events");
+      // A status that changed before the stream opened sent its event to no one.
+      source.addEventListener("connected", () => {
+        if (!closed) refreshConnections.current(false);
+      });
       source.addEventListener("update", (raw) => {
         if (closed || !(raw instanceof MessageEvent)) return;
         try {

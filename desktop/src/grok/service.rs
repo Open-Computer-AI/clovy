@@ -38,21 +38,21 @@ const EXTRA_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const SEND_TIMEOUT: Duration = Duration::from_secs(20);
 const OLDER_KEPT: usize = 2000;
 
-pub const CHECKING: &str = "Checking the local Nuncio sign-in.";
-pub const SIGN_IN: &str = "Sign in to Nuncio to reconnect Grok Bot.";
-pub const UNREACHABLE: &str = "Nuncio could not reach your Grok Bot account.";
+pub const CHECKING: &str = "Checking your Grok sign-in.";
+pub const SIGN_IN: &str = "Sign in to Grok to reconnect Grok Bot.";
+pub const UNREACHABLE: &str = "Clovy could not reach your Grok Bot account.";
 pub const NO_TRANSCRIPT: &str =
-    "Nuncio did not return a transcript. Check the connection and try again.";
-pub const UNIDENTIFIED: &str = "Nuncio could not identify the Grok Bot.";
-pub const USING_SIGN_IN: &str = "Using your existing local Nuncio sign-in.";
+    "Grok did not return a transcript. Check the connection and try again.";
+pub const UNIDENTIFIED: &str = "Clovy could not identify the Grok Bot.";
+pub const USING_SIGN_IN: &str = "Using your existing Grok sign-in.";
 pub const USING_ACCOUNT: &str = "Using your connected Grok account.";
-pub const CHOOSE: &str = "Select an exact bot name or ID for Nuncio.";
-pub const GONE: &str = "This bot is no longer available in Nuncio.";
+pub const CHOOSE: &str = "Select an exact bot name or ID.";
+pub const GONE: &str = "This bot is no longer available in Grok.";
 pub const BEFORE: &str = "Choose a point in the conversation to load before.";
 pub const SLOW: &str = "Grok did not answer in time. Try again.";
 pub const UNREAD: &str = "Grok sent older messages Clovy could not read.";
 pub const UNREACHED: &str = "Grok could not be reached.";
-pub const NOT_SENT: &str = "Nuncio did not confirm the send. Check Grok Bot before retrying.";
+pub const NOT_SENT: &str = "Grok did not confirm the send. Check Grok Bot before retrying.";
 pub const NOT_SENT_EXTRA: &str = "Grok did not confirm the send.";
 pub const DEFAULT_ACCOUNT: &str = "default";
 

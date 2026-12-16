@@ -526,7 +526,7 @@ function connect(call: Call, setup: Setup, token: number) {
       "error",
       () => {
         settleReject(
-          new Error("Grok voice could not connect. Check the Nuncio sign-in and try again."),
+          new Error("Grok voice could not connect. Check the Grok sign-in and try again."),
         );
       },
       { once: true },

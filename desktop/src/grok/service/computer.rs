@@ -12,7 +12,7 @@ const WINDOW_TIMEOUT: Duration = Duration::from_secs(25);
 const ASSET_TIMEOUT: Duration = Duration::from_secs(8);
 const ASSET_LIMIT: usize = 4 << 20;
 
-const NO_VIEWER: &str = "Nuncio did not return a Grok computer viewer.";
+const NO_VIEWER: &str = "Grok did not return a computer viewer.";
 pub const EXPIRED: &str = "This Grok viewer has expired.";
 pub const UNKNOWN_ASSET: &str = "Unknown Grok viewer asset.";
 pub const UNAVAILABLE: &str = "Grok viewer asset unavailable.";

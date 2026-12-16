@@ -204,12 +204,16 @@ fn access_of(attributes: &str) -> &'static str {
         .unwrap_or("silent")
 }
 
-/// `grokbot login`'s own sign-in: one Keychain item, base64url JSON. macOS only.
+/// `grokbot login`'s own sign-in: one Keychain item, base64url JSON, on macOS. grokbot
+/// has no store elsewhere, so off macOS Clovy keeps the pair in a 0600 JSON file, as it
+/// does for extra accounts.
 pub struct CliStore {
     run: Arc<dyn Run>,
     mac: bool,
     /// `~/.grokbot/grokbot-cli.json`, whose `keychainAccess` a new item takes.
     config: PathBuf,
+    /// `~/.grokbot/credentials.json`: the pair, off macOS.
+    file: PathBuf,
     /// Prompt mode only: one read (one dialog) per process.
     cached: Mutex<Option<Pair>>,
 }
@@ -220,6 +224,7 @@ impl CliStore {
             run,
             mac,
             config: home.join(".grokbot").join("grokbot-cli.json"),
+            file: home.join(".grokbot").join("credentials.json"),
             cached: Mutex::new(None),
         }
     }
@@ -266,7 +271,7 @@ impl CliStore {
 impl PairStore for CliStore {
     fn load(&self) -> Result<Option<Pair>, AuthError> {
         if !self.mac {
-            return Ok(None);
+            return Ok(load_file(&self.file));
         }
         if let Some(pair) = lock(&self.cached).clone() {
             return Ok(Some(pair));
@@ -313,7 +318,8 @@ impl PairStore for CliStore {
 
     fn save(&self, pair: &Pair) -> Result<(), AuthError> {
         if !self.mac {
-            return Err(AuthError::Keychain);
+            return write_private(&self.file, pair.to_json().as_bytes())
+                .map_err(|_| AuthError::Keychain);
         }
         let mode = self
             .item_access()
@@ -333,6 +339,7 @@ impl PairStore for CliStore {
 
     fn clear(&self) {
         if !self.mac {
+            let _ = remove_file(&self.file);
             return;
         }
         *lock(&self.cached) = None;
@@ -346,11 +353,11 @@ impl PairStore for CliStore {
         let _ = self.run.run(SECURITY, &args, None, SILENT_TIMEOUT);
     }
 
-    /// `grokbot logout`: true when the item was deleted, false when there was none (or
-    /// off macOS); any other `security` failure is an error.
+    /// `grokbot logout`: true when the item (or, off macOS, the file) was deleted, false
+    /// when there was none; any other `security` failure is an error.
     fn remove(&self) -> Result<bool, AuthError> {
         if !self.mac {
-            return Ok(false);
+            return remove_file(&self.file);
         }
         *lock(&self.cached) = None;
         let args = [
@@ -366,6 +373,22 @@ impl PairStore for CliStore {
             _ => Err(AuthError::Keychain),
         }
     }
+}
+
+/// Deletes a sign-in file: true when it was deleted, false when there was none. Any
+/// other failure is an error, so a sign-out never reports success while the file stays.
+fn remove_file(path: &Path) -> Result<bool, AuthError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(AuthError::Keychain),
+    }
+}
+
+/// A pair kept as a 0600 JSON file off macOS; None when it is missing or unreadable.
+pub(crate) fn load_file(path: &Path) -> Option<Pair> {
+    let raw = std::fs::read(path).ok()?;
+    Pair::from_json(&serde_json::from_slice::<Value>(&raw).ok()?)
 }
 
 /// An extra account's pair, as Agent Hub keeps it: a Keychain item (padded base64 JSON)
@@ -406,10 +429,7 @@ impl ExtraStore {
 impl PairStore for ExtraStore {
     fn load(&self) -> Result<Option<Pair>, AuthError> {
         if !self.mac {
-            let saved = std::fs::read(self.file())
-                .ok()
-                .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
-            return Ok(saved.and_then(|value| Pair::from_json(&value)));
+            return Ok(load_file(&self.file()));
         }
         let args = [
             "find-generic-password",
@@ -1122,6 +1142,33 @@ mod tests {
         assert_eq!(store(vec![ran(0, ""), ran(0, "%%%")]).load(), Ok(None));
         let off_mac = CliStore::new(Security::answering(vec![]), false, Path::new("/x"));
         assert_eq!(off_mac.load(), Ok(None));
+    }
+
+    #[test]
+    fn off_macos_the_primary_sign_in_is_a_private_file() {
+        let home =
+            std::env::temp_dir().join(format!("grok-home-{}", crate::dot::accounts::random_hex(6)));
+        // No `security` off macOS: any call to it would fail the test.
+        let linux = CliStore::new(Security::answering(vec![]), false, &home);
+        assert_eq!(linux.load(), Ok(None));
+        linux.save(&pair("a", "r")).unwrap();
+        let file = home.join(".grokbot/credentials.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(linux.load(), Ok(Some(pair("a", "r"))));
+        assert_eq!(linux.remove(), Ok(true));
+        assert_eq!(linux.load(), Ok(None));
+        assert_eq!(linux.remove(), Ok(false));
+        // A sign-in that cannot be deleted is an error, never "there was none".
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(linux.remove(), Err(AuthError::Keychain));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

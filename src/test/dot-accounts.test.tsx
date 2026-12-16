@@ -1,6 +1,7 @@
 import { act, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentId, Connections } from "../mossline/model";
+import { pretendPlatform } from "./pretend-platform";
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn() }));
 
@@ -38,12 +39,37 @@ async function settle() {
 }
 
 describe("Dot accounts sign-in", () => {
+  let restorePlatform = () => {};
   beforeEach(() => {
+    restorePlatform = pretendPlatform("MacIntel");
     vi.useFakeTimers();
     mocks.invoke.mockReset();
     mocks.invoke.mockImplementation(async (command: string) => answer(command));
   });
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    restorePlatform();
+  });
+
+  it("offers the ChatGPT account on this computer off the Mac", async () => {
+    restorePlatform();
+    restorePlatform = pretendPlatform("Linux x86_64");
+    const view = render(
+      <DotAccounts
+        ids={["dot"] as AgentId[]}
+        connections={signedOut}
+        open={() => {}}
+        recheck={() => {}}
+      />,
+    );
+    await settle();
+    await act(async () => {
+      screen.getByRole("button", { name: "Sign in again" }).click();
+    });
+    await settle();
+    expect(screen.getByText("Use ChatGPT on this computer")).toBeTruthy();
+    expect(view.container.textContent).not.toMatch(/Mac/);
+  });
 
   it("asks about the account on this Mac again when Sign in again opens", async () => {
     render(

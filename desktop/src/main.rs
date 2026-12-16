@@ -1083,12 +1083,36 @@ fn open_outside(url: Url) -> NewWindowResponse<tauri::Wry> {
         let opener = "/usr/bin/open";
         #[cfg(not(target_os = "macos"))]
         let opener = "xdg-open";
-        let _ = std::process::Command::new(opener).arg(url.as_str()).spawn();
+        let mut command = std::process::Command::new(opener);
+        base::host::host_environment(&mut command);
+        let _ = command.arg(url.as_str()).spawn();
     }
     NewWindowResponse::Deny
 }
 
+/// WebKitGTK settings Clovy sets before its first webview, unless the person set them.
+///
+/// WebKitGTK's DMA-BUF renderer holds the first paint for about four seconds where GPU
+/// buffers cannot be shared (software GL, many VMs, some NVIDIA drivers), and is the
+/// usual cause of blank or crashing WebKitGTK windows there. Without it WebKitGTK hands
+/// frames to the window through shared memory; measured on a VM, first paint went from
+/// 5.6 s to 1.2 s. Anyone who sets the variable themself keeps their own value.
+#[cfg(any(target_os = "linux", test))]
+fn webkit_settings(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'static str, &'static str)> {
+    [("WEBKIT_DISABLE_DMABUF_RENDERER", "1")]
+        .into_iter()
+        .filter(|(name, _)| get(name).is_none())
+        .collect()
+}
+
 fn main() {
+    // Before any thread or webview starts: set_var is only sound while single-threaded.
+    #[cfg(target_os = "linux")]
+    for (name, value) in webkit_settings(|name| std::env::var_os(name)) {
+        std::env::set_var(name, value);
+    }
     // The core's own log, which a bug report reads, and every panic in it.
     if let Some(log) = base::log::path() {
         base::log::init(log);
@@ -1199,7 +1223,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{error_text, json_string, json_text, packaged_dist, reply_body};
+    use super::{error_text, json_string, json_text, packaged_dist, reply_body, webkit_settings};
+
+    #[test]
+    fn linux_webviews_skip_the_gpu_buffer_renderer_unless_the_person_chose() {
+        assert_eq!(
+            webkit_settings(|_| None),
+            vec![("WEBKIT_DISABLE_DMABUF_RENDERER", "1")]
+        );
+        let chosen = |name: &str| (name == "WEBKIT_DISABLE_DMABUF_RENDERER").then(|| "0".into());
+        assert!(webkit_settings(chosen).is_empty());
+    }
 
     #[test]
     fn a_packaged_app_needs_only_its_window_files() {

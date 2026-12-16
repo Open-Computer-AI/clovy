@@ -23,8 +23,6 @@ const FAILED: &str = "Grok sign-in did not finish. Try again.";
 const TIMED_OUT: &str = "The Grok sign-in page timed out. Start again.";
 const NO_SIGN_OUT: &str = "Could not sign out of Grok. Try again.";
 const NOT_LINKED: &str = "That Grok account is not linked.";
-const NEEDS_MAC: &str =
-    "grokbot login stores its sign-in in the macOS Keychain, so it needs macOS.";
 const NO_PAIR: &str = "Sign-in finished but the server returned no token pair.";
 const NOT_IN_TIME: &str =
     "Sign-in was not completed in the browser in time. Run grokbot login again.";
@@ -258,12 +256,9 @@ impl Grok {
         let turn = login.turn;
         let grok = self.clone();
         login.task = Some(tokio::spawn(async move {
-            let done = if grok.config.mac {
-                grok.browser_login(DEFAULT_ACCOUNT, &url, &uuid, &verifier)
-                    .await
-            } else {
-                Err(NEEDS_MAC.into())
-            };
+            let done = grok
+                .browser_login(DEFAULT_ACCOUNT, &url, &uuid, &verifier)
+                .await;
             let linked = {
                 let mut logins = lock(&grok.logins);
                 let login = &mut logins.primary;
@@ -354,11 +349,10 @@ impl Grok {
                 _ => json!({"source": "unknown"}),
             };
         }
-        if home.join(".grokbot/credentials.json").is_file() {
+        // Off macOS only Clovy's own sign-in counts: the Grok Bot app's token is sealed
+        // with a key Clovy cannot read there. A file that holds no pair is no sign-in.
+        if crate::grok::accounts::load_file(&home.join(".grokbot/credentials.json")).is_some() {
             return json!({"source": "cli"});
-        }
-        if app.is_file() || home.join(".config/Grok Bot/sand-secrets.json").is_file() {
-            return json!({"source": "app"});
         }
         json!({"source": "none"})
     }
@@ -387,13 +381,6 @@ impl Grok {
         let mut logins = lock(&self.logins);
         let login = &mut logins.extra;
         login.stop();
-        if !self.config.mac {
-            login.set(
-                json!({"state": "failed", "accountId": account, "canReopen": false,
-                             "detail": NEEDS_MAC}),
-            );
-            return Value::Object(login.state.clone());
-        }
         let (verifier, challenge, uuid) = pkce();
         let url = self.login_url(&challenge, &uuid);
         login.link = Some(url.clone());
@@ -548,9 +535,43 @@ mod tests {
             .programs
             .lines()
             .into_iter()
-            .filter(|line| line[0] == "/usr/bin/open")
+            .filter(|line| line[0] == "/usr/bin/open" || line[0] == "xdg-open")
             .map(|line| line[1].clone())
             .collect()
+    }
+
+    #[test]
+    fn a_linux_sign_in_opens_the_page_and_keeps_the_pair() {
+        let world = world_with(&[], false, backend(script(vec![linked()])), |config| {
+            config.mac = false;
+        });
+        let rt = runtime();
+        let grok = world.grok.clone();
+        let _guard = rt.enter();
+        assert_eq!(
+            grok.signin_start(),
+            json!({"state": "pending", "canReopen": true})
+        );
+        eventually(&rt, || !opened(&world).is_empty());
+        let opener = world.programs.lines()[0][0].clone();
+        assert_eq!(opener, "xdg-open");
+        assert!(opened(&world)[0].contains("/loginDeepControl?"));
+        wait_for(&rt, || grok.signin_status(), "linked");
+        assert_eq!(
+            world.primary.pair.lock().unwrap().clone().unwrap().refresh,
+            "r2"
+        );
+
+        // Another account signs in the same way.
+        let extra = world_with(&[], true, backend(script(vec![linked()])), |config| {
+            config.mac = false;
+        });
+        let started = extra.grok.add_account_start();
+        assert_eq!(started["state"], json!("pending"));
+        let done = wait_for(&rt, || extra.grok.add_account_status(), "linked");
+        assert_eq!(done["accountId"], started["accountId"]);
+        let kept = std::fs::read_to_string(extra.dir.join("accounts.json")).unwrap();
+        assert!(kept.contains(started["accountId"].as_str().unwrap()));
     }
 
     fn wait_for(rt: &tokio::runtime::Runtime, read: impl Fn() -> Value, state: &str) -> Value {
@@ -745,16 +766,31 @@ mod tests {
             rt.block_on(linux.grok.signin_account()),
             json!({"source": "none"})
         );
+        // Off macOS the Grok Bot app's sealed token cannot be read, so its login is no
+        // login Clovy can use, and saying "found" would only send people in circles.
+        let app = linux.dir.join("home/.config/Grok Bot");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("sand-secrets.json"), "{}").unwrap();
+        assert_eq!(
+            rt.block_on(linux.grok.signin_account()),
+            json!({"source": "none"})
+        );
         let cli = linux.dir.join("home/.grokbot");
         std::fs::create_dir_all(&cli).unwrap();
+        // A file that holds no pair would read as signed in while every request fails.
         std::fs::write(cli.join("credentials.json"), "{}").unwrap();
+        assert_eq!(
+            rt.block_on(linux.grok.signin_account()),
+            json!({"source": "none"})
+        );
+        std::fs::write(
+            cli.join("credentials.json"),
+            r#"{"accessToken":"a","refreshToken":"r"}"#,
+        )
+        .unwrap();
         assert_eq!(
             rt.block_on(linux.grok.signin_account()),
             json!({"source": "cli"})
         );
-        // Off macOS, grokbot cannot keep a sign-in.
-        let _guard = rt.enter();
-        let started = linux.grok.add_account_start();
-        assert_eq!(started["detail"], json!(NEEDS_MAC));
     }
 }
