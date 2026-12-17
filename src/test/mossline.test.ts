@@ -13,8 +13,10 @@ import {
   slackTimeBreak,
 } from "../mossline/slackFormat";
 import {
+  indexThread,
   matchesAgent,
   responses,
+  threadMatchesNeedle,
   sampleThreads,
   sidebarLayout,
   unreadCount,
@@ -1204,6 +1206,37 @@ describe("Mossline", () => {
     ).toEqual(["sent 👀", "theirs"]);
   });
 
+  it("indexes thread search text once and reuses it across queries", () => {
+    let reads = 0;
+    const entry = {
+      id: "a",
+      self: false,
+      displayText: "Shown text",
+      get text() {
+        reads += 1;
+        return "Raw Meeting Notes";
+      },
+    };
+    const indexed = indexThread([entry]);
+    const afterIndex = reads;
+    // Searching the index per keystroke must not re-read (and re-lowercase)
+    // the source messages: that re-read is what made Ctrl+K typing lag.
+    for (const needle of ["meeting", "raw", "notes", "absent", "shown"]) {
+      threadMatchesNeedle(indexed, needle);
+      indexed[0].messageLower.indexOf(needle);
+    }
+    expect(reads).toBe(afterIndex);
+    // The agent filter searches raw text; the Messages results search displayText.
+    expect(threadMatchesNeedle(indexed, "meeting")).toBe(true);
+    expect(threadMatchesNeedle(indexed, "shown")).toBe(false);
+    expect(indexed[0].messageText).toBe("Shown text");
+    expect(indexed[0].messageLower).toContain("shown");
+    // Approvals index for Messages but never for the agent filter.
+    const approval = indexThread([{ id: "p", approval: "Review the Draft" }]);
+    expect(approval[0].messageLower).toContain("draft");
+    expect(threadMatchesNeedle(approval, "draft")).toBe(false);
+  });
+
   it("matches cached message text and changes orb motion at stable boundaries", () => {
     expect(matchesAgent("fo", "meeting", sampleThreads.fo)).toBe(true);
     expect(matchesAgent("instinct", "meeting", sampleThreads.instinct)).toBe(false);
@@ -1642,6 +1675,34 @@ describe("Clovy stability and UX upgrades", () => {
     expect(findInput).toBeVisible();
     fireEvent.keyDown(findInput, { key: "Escape" });
     expect(screen.queryByRole("searchbox", { name: "Find in thread" })).toBeNull();
+  });
+
+  it("echoes each palette character without re-rendering the shell behind it", () => {
+    render(createElement(Mossline));
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const palette = screen.getByRole("dialog", { name: "Search" });
+    const input = within(palette).getByRole("textbox", { name: "Search" }) as HTMLInputElement;
+    // The shell's global shortcut effect has no dependency array, so it tears
+    // down and re-adds its window keydown listener on every Mossline render.
+    // Typing in the palette must not re-render Mossline (its query lives in
+    // the prompt now), so no keydown listener churn may appear per character.
+    const addEventListener = vi.spyOn(window, "addEventListener");
+    try {
+      let typed = "";
+      for (const char of "launch") {
+        typed += char;
+        fireEvent.change(input, { target: { value: typed } });
+        expect(input.value).toBe(typed);
+      }
+      const keydownRegistrations = addEventListener.mock.calls.filter(
+        ([type]) => type === "keydown",
+      );
+      expect(keydownRegistrations).toHaveLength(0);
+    } finally {
+      addEventListener.mockRestore();
+    }
+    // Results still follow the final query, messages included.
+    expect(within(palette).getByRole("button", { name: /launch prep/i })).toBeVisible();
   });
 
   it("renders GrokAvatar with visible silver-white ink in dark mode instead of pitch black", async () => {

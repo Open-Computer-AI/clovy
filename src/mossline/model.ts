@@ -576,6 +576,43 @@ export function saveValue<T>(key: string, value: T) {
   }
 }
 
+/** One thread entry with its search text read and lowered once. */
+export type IndexedEntry = {
+  entry: Entry;
+  /** Text the Messages results search and snippet: displayText ?? text, or approval. */
+  messageText: string;
+  messageLower: string;
+  /** Text the agent filter searches: raw text only, never displayText. */
+  agentLower: string;
+};
+
+/**
+ * Read and lowercase each entry's search text once, so searching on every
+ * keystroke reuses these strings instead of re-lowering every message in
+ * every thread for every character typed.
+ */
+export function indexThread(thread: readonly Entry[]): IndexedEntry[] {
+  return thread.map((entry) => {
+    const messageText =
+      "text" in entry
+        ? (entry.displayText ?? entry.text)
+        : "approval" in entry
+          ? entry.approval
+          : "";
+    return {
+      entry,
+      messageText,
+      messageLower: messageText.toLowerCase(),
+      agentLower: "text" in entry ? entry.text.toLowerCase() : "",
+    };
+  });
+}
+
+/** Whether any indexed entry's raw text contains the lowered needle. */
+export function threadMatchesNeedle(thread: readonly IndexedEntry[], needle: string) {
+  return thread.some((indexed) => indexed.agentLower.includes(needle));
+}
+
 export function matchesAgent(
   id: AgentId,
   query: string,
@@ -588,7 +625,7 @@ export function matchesAgent(
   return (
     !needle ||
     `${name} ${channel}`.toLowerCase().includes(needle) ||
-    thread.some((item) => "text" in item && item.text.toLowerCase().includes(needle))
+    threadMatchesNeedle(indexThread(thread), needle)
   );
 }
 

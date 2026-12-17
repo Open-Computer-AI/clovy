@@ -28,6 +28,8 @@ import {
   type FormEvent,
   type MutableRefObject,
   type PointerEvent,
+  type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -130,19 +132,20 @@ import {
   type FoChatId,
   foldFrom,
   type GrokPresentation,
+  indexThread,
   isBuiltinAgent,
   isDot,
   isFoChat,
   isGrok,
   isReply,
   localValue,
-  matchesAgent,
   type Pending,
   type Provider,
   providers,
   quotedReplies,
   saveValue,
   type SidebarFamily,
+  threadMatchesNeedle,
   sidebarLayout,
   syncLabels,
   olderInserted,
@@ -190,7 +193,7 @@ import {
 import { type DropTarget, useAgentDrag } from "./useAgentDrag";
 import { type FailedSend, inboxRequest, useInbox } from "./useInbox";
 import { UnreadCount, unreadLabel } from "./UnreadCount";
-import { useSlackInbox } from "./useSlackInbox";
+import { type SlackThread, useSlackInbox } from "./useSlackInbox";
 
 /** A page in the main panel, or the agent whose conversation is open. */
 type View = "instinctSlack" | "foHistory" | AgentId;
@@ -1325,6 +1328,318 @@ function Thread({
   );
 }
 
+/** One agent as the search prompt needs it, snapshotted when the prompt opens. */
+type SearchAgent = {
+  id: AgentId;
+  label: string;
+  meta: string;
+  /** Lowered alias, so a keystroke never re-lowers it. */
+  aliasLower: string;
+  /** Lowered "name channel", the text the agent filter searches. */
+  nameChannelLower: string;
+  icon: ReactNode;
+  thread: Entry[];
+};
+
+/**
+ * The Ctrl+K prompt, owning its typed query. Keeping the query here (not in
+ * Mossline) means each character re-renders only this prompt: the sidebar and
+ * the open thread behind it stay put. Threads are lowered once per snapshot
+ * (see indexThread); a keystroke is then just includes() over cached strings.
+ */
+function SearchPrompt({
+  agents,
+  slackThreads,
+  slackUnreadTotal,
+  foAccount,
+  sidebarCollapsed,
+  viewerLabel,
+  viewing,
+  inputRef,
+  onClose,
+  onOpenAgent,
+  onOpenMessage,
+  onOpenSlack,
+  onOpenSlackThread,
+  onNewFoChat,
+  onFoHistory,
+  onConnect,
+  onNewGroup,
+  onSettings,
+  onToggleTheme,
+  onToggleSidebar,
+  onShowViewer,
+  onCloseViewer,
+  onOpenShortcuts,
+}: {
+  agents: SearchAgent[];
+  slackThreads: SlackThread[];
+  slackUnreadTotal: number;
+  foAccount: boolean;
+  sidebarCollapsed: boolean;
+  viewerLabel?: string;
+  viewing: boolean;
+  inputRef: RefObject<HTMLInputElement>;
+  onClose: (restoreFocus: boolean) => void;
+  onOpenAgent: (id: AgentId) => void;
+  onOpenMessage: (id: AgentId, entryId: string) => void;
+  onOpenSlack: () => void;
+  onOpenSlackThread: (thread: SlackThread) => void;
+  onNewFoChat: () => void;
+  onFoHistory: () => void;
+  onConnect: (id: AgentId) => void;
+  onNewGroup: () => void;
+  onSettings: () => void;
+  onToggleTheme: () => void;
+  onToggleSidebar: () => void;
+  onShowViewer: () => void;
+  onCloseViewer: () => void;
+  onOpenShortcuts: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [activeResult, setActiveResult] = useState(0);
+  const indexedAgents = useMemo(
+    () => agents.map((agent) => ({ ...agent, indexed: indexThread(agent.thread) })),
+    [agents],
+  );
+  const indexedSlack = useMemo(
+    () => slackThreads.map((thread) => ({ thread, lower: thread.text.toLowerCase() })),
+    [slackThreads],
+  );
+
+  const { searchGroups, searchItems } = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    const groupsOut: CommandPromptGroup[] = [];
+
+    const agentItems: CommandPromptItem[] = indexedAgents
+      .filter(
+        (agent) =>
+          !needle ||
+          agent.aliasLower.includes(needle) ||
+          agent.nameChannelLower.includes(needle) ||
+          threadMatchesNeedle(agent.indexed, needle),
+      )
+      .map((agent) => ({
+        id: `agent:${agent.id}`,
+        label: agent.label,
+        meta: agent.meta,
+        searchText: "",
+        icon: agent.icon,
+        action: () => onOpenAgent(agent.id),
+      }));
+    if (!needle || "instinct slack threads".includes(needle)) {
+      agentItems.push({
+        id: "agent:instinctSlack",
+        label: "Instinct · Slack",
+        meta: slackUnreadTotal > 0 ? `${slackUnreadTotal} unread` : "Slack",
+        searchText: "",
+        icon: <Avatar id="instinct" />,
+        action: onOpenSlack,
+      });
+    }
+    if (agentItems.length) groupsOut.push({ title: "Agents", items: agentItems });
+
+    if (needle.length >= 2) {
+      const messageItems: CommandPromptItem[] = [];
+      for (const agent of indexedAgents) {
+        const { indexed } = agent;
+        for (let i = indexed.length - 1; i >= 0 && messageItems.length < 8; i -= 1) {
+          const { entry, messageText: text, messageLower: lower } = indexed[i];
+          if (!text) continue;
+          const at = lower.indexOf(needle);
+          if (at < 0) continue;
+          const start = Math.max(0, at - 24);
+          const snippet = `${start > 0 ? "…" : ""}${text.slice(start, start + 96).replace(/\s+/g, " ")}${start + 96 < text.length ? "…" : ""}`;
+          messageItems.push({
+            id: `msg:${agent.id}:${entry.id}`,
+            label: snippet,
+            meta: agent.label,
+            searchText: "",
+            icon: agent.icon,
+            action: () => onOpenMessage(agent.id, entry.id),
+          });
+        }
+        if (messageItems.length >= 8) break;
+      }
+      if (messageItems.length) groupsOut.push({ title: "Messages", items: messageItems });
+
+      const slackMatches = indexedSlack
+        .filter(({ lower }) => lower.includes(needle))
+        .slice(0, 5)
+        .map(({ thread }) => ({
+          id: `slack:${thread.id}`,
+          label: thread.text.replace(/\s+/g, " ").slice(0, 96) || "Slack thread",
+          meta: thread.replies > 0 ? `${thread.replies} replies` : "Slack",
+          searchText: "",
+          icon: <Avatar id="instinct" />,
+          action: () => onOpenSlackThread(thread),
+        }));
+      if (slackMatches.length) groupsOut.push({ title: "Slack threads", items: slackMatches });
+    }
+
+    const actions: CommandPromptItem[] = [
+      ...(foAccount
+        ? [
+            {
+              id: "action:new-fo",
+              label: "New Fo chat",
+              meta: "Fo",
+              searchText: "new fo chat start conversation",
+              icon: <IconPlusSmall size={16} />,
+              action: onNewFoChat,
+            },
+            {
+              id: "action:fo-history",
+              label: "View all Fo chats",
+              meta: "Fo",
+              searchText: "view all fo history chats",
+              icon: <IconDotGrid1x3Horizontal size={16} />,
+              action: onFoHistory,
+            },
+          ]
+        : []),
+      {
+        id: "action:add-dot",
+        label: "Add Dot account",
+        meta: "ChatGPT",
+        searchText: "add dot account chatgpt connect new",
+        icon: <IconPlusSmall size={16} />,
+        action: () => onConnect("dot"),
+      },
+      {
+        id: "action:add-grok",
+        label: "Add Grok account",
+        meta: "Grok Bot",
+        searchText: "add grok bot account connect new",
+        icon: <IconPlusSmall size={16} />,
+        action: () => onConnect("grok"),
+      },
+      {
+        id: "action:add-fo",
+        label: "Add Fo account",
+        meta: "Fo",
+        searchText: "add fo wajo account connect new",
+        icon: <IconPlusSmall size={16} />,
+        action: () => onConnect("fo"),
+      },
+      {
+        id: "action:new-group",
+        label: "New group",
+        meta: "Sidebar",
+        searchText: "new group folder organize agents",
+        icon: <IconPlusSmall size={16} />,
+        action: onNewGroup,
+      },
+      {
+        id: "action:settings",
+        label: "Settings",
+        meta: primaryShortcutLabel(","),
+        searchText: "settings preferences connections accounts",
+        icon: <IconSettingsGear4 size={16} />,
+        action: onSettings,
+      },
+      {
+        id: "action:theme",
+        label:
+          document.documentElement.dataset.theme === "dark"
+            ? "Switch to light theme"
+            : "Switch to dark theme",
+        meta: "Appearance",
+        searchText: "theme dark light appearance mode",
+        icon: <IconSettingsGear4 size={16} />,
+        action: onToggleTheme,
+      },
+      {
+        id: "action:sidebar",
+        label: sidebarCollapsed ? "Show sidebar" : "Hide sidebar",
+        meta: primaryShortcutLabel("B"),
+        searchText: "sidebar toggle show hide collapse",
+        icon: <SidebarToggleGlyph />,
+        action: onToggleSidebar,
+      },
+      ...(viewerLabel
+        ? [
+            {
+              id: "action:computer",
+              label: viewing ? "Close computer view" : `Open ${viewerLabel}`,
+              meta: `${primaryShortcutLabel("⇧B")}`,
+              searchText: "computer browser viewer screen",
+              icon: <IconStudioDisplay size={16} />,
+              action: viewing ? onCloseViewer : onShowViewer,
+            },
+          ]
+        : []),
+      {
+        id: "action:shortcuts",
+        label: "Keyboard shortcuts",
+        meta: primaryShortcutLabel("/"),
+        searchText: "keyboard shortcuts hotkeys help keys",
+        icon: <IconMagnifyingGlass size={15} />,
+        action: onOpenShortcuts,
+      },
+    ].filter(
+      (item) =>
+        !needle || item.label.toLowerCase().includes(needle) || item.searchText.includes(needle),
+    );
+    if (actions.length) groupsOut.push({ title: "Actions", items: actions });
+
+    return {
+      searchGroups: groupsOut,
+      searchItems: groupsOut.flatMap((group) => group.items),
+    };
+  }, [
+    query,
+    indexedAgents,
+    indexedSlack,
+    slackUnreadTotal,
+    foAccount,
+    sidebarCollapsed,
+    viewerLabel,
+    viewing,
+    onOpenAgent,
+    onOpenMessage,
+    onOpenSlack,
+    onOpenSlackThread,
+    onNewFoChat,
+    onFoHistory,
+    onConnect,
+    onNewGroup,
+    onSettings,
+    onToggleTheme,
+    onToggleSidebar,
+    onShowViewer,
+    onCloseViewer,
+    onOpenShortcuts,
+  ]);
+
+  const handleClose = useCallback(() => onClose(true), [onClose]);
+  const handleSelect = useCallback(
+    (item: CommandPromptItem) => {
+      onClose(false);
+      item.action();
+    },
+    [onClose],
+  );
+
+  return (
+    <CommandPrompt
+      inputRef={inputRef}
+      placeholder="Search agents, messages, or actions…"
+      query={query}
+      groups={searchGroups}
+      items={searchItems}
+      activeIndex={Math.min(activeResult, Math.max(0, searchItems.length - 1))}
+      onQueryChange={(value) => {
+        setQuery(value);
+        setActiveResult(0);
+      }}
+      onActiveIndexChange={setActiveResult}
+      onClose={handleClose}
+      onSelect={handleSelect}
+    />
+  );
+}
+
 export function Mossline() {
   const nativeTitlebar = isTauri() && isMacLikePlatform();
   const [view, setView] = useState<View>("instinct");
@@ -1338,7 +1653,6 @@ export function Mossline() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sidebarResizing, setSidebarResizing] = useState(false);
   const [sidebarTransition, setSidebarTransition] = useState<"none" | "smooth">("none");
-  const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
@@ -1347,7 +1661,6 @@ export function Mossline() {
   const [unreadDivider, setUnreadDivider] = useState<{ agent: AgentId; entryId: string } | null>(
     null,
   );
-  const [activeResult, setActiveResult] = useState(0);
   const scrollPositions = useRef(new Map<string, number>());
   const recheckTimer = useRef<number | null>(null);
   const [aliases, setAliases] = useState<Partial<Record<AgentId, string>>>(() =>
@@ -1394,14 +1707,11 @@ export function Mossline() {
     setAgentPanel((current) => (current === "editor" ? null : current));
   }, []);
   const openSearch = useCallback(() => {
-    setQuery("");
-    setActiveResult(0);
     setShortcutsOpen(false);
     setSearchOpen(true);
   }, []);
   const closeSearch = useCallback(
     (restoreSearchFocus = true) => {
-      setQuery("");
       setSearchOpen(false);
       if (restoreSearchFocus) {
         (sidebarCollapsed ? sidebarButton.current : search.current)?.focus();
@@ -1886,207 +2196,23 @@ export function Mossline() {
     setNarrowChat(true);
   }, []);
 
-  const { searchGroups, searchItems } = (() => {
-    if (!searchOpen)
-      return { searchGroups: [] as CommandPromptGroup[], searchItems: [] as CommandPromptItem[] };
-    const needle = query.trim().toLowerCase();
-    const groupsOut: CommandPromptGroup[] = [];
-
-    const agentItems: CommandPromptItem[] = allIds
-      .filter(
-        (id) =>
-          !needle ||
-          Boolean(aliases[id]?.toLowerCase().includes(needle)) ||
-          matchesAgent(
-            id,
-            query,
-            inbox.messages(id),
-            named,
-            usingLive ? inbox.connections[id]?.dotProfile : undefined,
-          ),
-      )
-      .map((id) => ({
-        id: `agent:${id}`,
-        label: aliases[id] || identity(id).name,
-        meta: identity(id).channel,
-        searchText: "",
-        icon: <Avatar id={id} dot={inbox.connections[id]?.dotProfile} grok={grok[id]} />,
-        action: () => open(id, true),
-      }));
-    if (!needle || "instinct slack threads".includes(needle)) {
-      agentItems.push({
-        id: "agent:instinctSlack",
-        label: "Instinct · Slack",
-        meta: slack.unreadTotal > 0 ? `${slack.unreadTotal} unread` : "Slack",
-        searchText: "",
-        icon: <Avatar id="instinct" />,
-        action: openInstinctSlack,
-      });
-    }
-    if (agentItems.length) groupsOut.push({ title: "Agents", items: agentItems });
-
-    if (needle.length >= 2) {
-      const messageItems: CommandPromptItem[] = [];
-      for (const id of allIds) {
-        const list = inbox.messages(id);
-        for (let i = list.length - 1; i >= 0 && messageItems.length < 8; i -= 1) {
-          const entry = list[i];
-          const text =
-            "text" in entry
-              ? (entry.displayText ?? entry.text)
-              : "approval" in entry
-                ? entry.approval
-                : "";
-          if (!text) continue;
-          const lower = text.toLowerCase();
-          const at = lower.indexOf(needle);
-          if (at < 0) continue;
-          const start = Math.max(0, at - 24);
-          const snippet = `${start > 0 ? "…" : ""}${text.slice(start, start + 96).replace(/\s+/g, " ")}${start + 96 < text.length ? "…" : ""}`;
-          messageItems.push({
-            id: `msg:${id}:${entry.id}`,
-            label: snippet,
-            meta: aliases[id] || identity(id).name,
-            searchText: "",
-            icon: <Avatar id={id} dot={inbox.connections[id]?.dotProfile} grok={grok[id]} />,
-            action: () => {
-              setJumpTarget({ agent: id, entryId: entry.id });
-              open(id);
-            },
-          });
-        }
-        if (messageItems.length >= 8) break;
-      }
-      if (messageItems.length) groupsOut.push({ title: "Messages", items: messageItems });
-
-      const slackMatches = slack.threads
-        .filter((thread) => thread.text.toLowerCase().includes(needle))
-        .slice(0, 5)
-        .map((thread) => ({
-          id: `slack:${thread.id}`,
-          label: thread.text.replace(/\s+/g, " ").slice(0, 96) || "Slack thread",
-          meta: thread.replies > 0 ? `${thread.replies} replies` : "Slack",
-          searchText: "",
-          icon: <Avatar id="instinct" />,
-          action: () => {
-            openInstinctSlack();
-            changeTabs("slack", (tabs) => openTarget(tabs, thread.id, slackThreadTitle(thread)));
-          },
-        }));
-      if (slackMatches.length) groupsOut.push({ title: "Slack threads", items: slackMatches });
-    }
-
-    const actions: CommandPromptItem[] = [
-      ...(foAccount
-        ? [
-            {
-              id: "action:new-fo",
-              label: "New Fo chat",
-              meta: "Fo",
-              searchText: "new fo chat start conversation",
-              icon: <IconPlusSmall size={16} />,
-              action: () => void newFoChat(),
-            },
-            {
-              id: "action:fo-history",
-              label: "View all Fo chats",
-              meta: "Fo",
-              searchText: "view all fo history chats",
-              icon: <IconDotGrid1x3Horizontal size={16} />,
-              action: foHistory,
-            },
-          ]
-        : []),
-      {
-        id: "action:add-dot",
-        label: "Add Dot account",
-        meta: "ChatGPT",
-        searchText: "add dot account chatgpt connect new",
-        icon: <IconPlusSmall size={16} />,
-        action: () => connect("dot"),
-      },
-      {
-        id: "action:add-grok",
-        label: "Add Grok account",
-        meta: "Grok Bot",
-        searchText: "add grok bot account connect new",
-        icon: <IconPlusSmall size={16} />,
-        action: () => connect("grok"),
-      },
-      {
-        id: "action:add-fo",
-        label: "Add Fo account",
-        meta: "Fo",
-        searchText: "add fo wajo account connect new",
-        icon: <IconPlusSmall size={16} />,
-        action: () => connect("fo"),
-      },
-      {
-        id: "action:new-group",
-        label: "New group",
-        meta: "Sidebar",
-        searchText: "new group folder organize agents",
-        icon: <IconPlusSmall size={16} />,
-        action: () => rearrange(() => newGroup()),
-      },
-      {
-        id: "action:settings",
-        label: "Settings",
-        meta: primaryShortcutLabel(","),
-        searchText: "settings preferences connections accounts",
-        icon: <IconSettingsGear4 size={16} />,
-        action: settings,
-      },
-      {
-        id: "action:theme",
-        label:
-          document.documentElement.dataset.theme === "dark"
-            ? "Switch to light theme"
-            : "Switch to dark theme",
-        meta: "Appearance",
-        searchText: "theme dark light appearance mode",
-        icon: <IconSettingsGear4 size={16} />,
-        action: toggleTheme,
-      },
-      {
-        id: "action:sidebar",
-        label: sidebarCollapsed ? "Show sidebar" : "Hide sidebar",
-        meta: primaryShortcutLabel("B"),
-        searchText: "sidebar toggle show hide collapse",
-        icon: <SidebarToggleGlyph />,
-        action: toggleSidebar,
-      },
-      ...(viewerLabel
-        ? [
-            {
-              id: "action:computer",
-              label: viewing ? "Close computer view" : `Open ${viewerLabel}`,
-              meta: `${primaryShortcutLabel("⇧B")}`,
-              searchText: "computer browser viewer screen",
-              icon: <IconStudioDisplay size={16} />,
-              action: viewing ? closeViewer : showViewer,
-            },
-          ]
-        : []),
-      {
-        id: "action:shortcuts",
-        label: "Keyboard shortcuts",
-        meta: primaryShortcutLabel("/"),
-        searchText: "keyboard shortcuts hotkeys help keys",
-        icon: <IconMagnifyingGlass size={15} />,
-        action: () => setShortcutsOpen(true),
-      },
-    ].filter(
-      (item) =>
-        !needle || item.label.toLowerCase().includes(needle) || item.searchText.includes(needle),
-    );
-    if (actions.length) groupsOut.push({ title: "Actions", items: actions });
-
-    return {
-      searchGroups: groupsOut,
-      searchItems: groupsOut.flatMap((group) => group.items),
-    };
-  })();
+  // Snapshot for the search prompt: labels, lowered alias/name text, icons and
+  // threads, taken once per Mossline render while it is open. The prompt owns
+  // the typed query, so this is not rebuilt per character.
+  const searchAgents: SearchAgent[] = searchOpen
+    ? allIds.map((id) => {
+        const info = identity(id);
+        return {
+          id,
+          label: aliases[id] || info.name,
+          meta: info.channel,
+          aliasLower: aliases[id]?.toLowerCase() ?? "",
+          nameChannelLower: `${info.name} ${info.channel}`.toLowerCase(),
+          icon: <Avatar id={id} dot={inbox.connections[id]?.dotProfile} grok={grok[id]} />,
+          thread: inbox.messages(id),
+        };
+      })
+    : [];
 
   const rename = (label: string) => {
     const next = { ...aliases, [editorAgent]: label || undefined };
@@ -2459,12 +2585,7 @@ export function Mossline() {
             <ClovyWordmark className="sidebar-brand-mark" label="Clovy" variant="mono" />
           </div>
         </header>
-        <SidebarSearch
-          query={query}
-          onQueryChange={setQuery}
-          onOpen={openSearch}
-          inputRef={search}
-        />
+        <SidebarSearch query="" onQueryChange={() => {}} onOpen={openSearch} inputRef={search} />
         {/* Starting a group sits with search, above the list, and stays put
             while the list scrolls. While you drag an agent it is the drop slot. */}
         {dragging ? (
@@ -3396,23 +3517,36 @@ export function Mossline() {
         )}
       </main>
       {searchOpen && (
-        <CommandPrompt
+        <SearchPrompt
+          agents={searchAgents}
+          slackThreads={slack.threads}
+          slackUnreadTotal={slack.unreadTotal}
+          foAccount={foAccount}
+          sidebarCollapsed={sidebarCollapsed}
+          viewerLabel={viewerLabel}
+          viewing={viewing}
           inputRef={searchInput}
-          placeholder="Search agents, messages, or actions…"
-          query={query}
-          groups={searchGroups}
-          items={searchItems}
-          activeIndex={Math.min(activeResult, Math.max(0, searchItems.length - 1))}
-          onQueryChange={(value) => {
-            setQuery(value);
-            setActiveResult(0);
+          onClose={closeSearch}
+          onOpenAgent={(id) => open(id, true)}
+          onOpenMessage={(id, entryId) => {
+            setJumpTarget({ agent: id, entryId });
+            open(id);
           }}
-          onActiveIndexChange={setActiveResult}
-          onClose={() => closeSearch(true)}
-          onSelect={(item) => {
-            closeSearch(false);
-            item.action();
+          onOpenSlack={openInstinctSlack}
+          onOpenSlackThread={(thread) => {
+            openInstinctSlack();
+            changeTabs("slack", (tabs) => openTarget(tabs, thread.id, slackThreadTitle(thread)));
           }}
+          onNewFoChat={() => void newFoChat()}
+          onFoHistory={foHistory}
+          onConnect={connect}
+          onNewGroup={() => rearrange(() => newGroup())}
+          onSettings={settings}
+          onToggleTheme={toggleTheme}
+          onToggleSidebar={toggleSidebar}
+          onShowViewer={showViewer}
+          onCloseViewer={closeViewer}
+          onOpenShortcuts={() => setShortcutsOpen(true)}
         />
       )}
       {shortcutsOpen && (
