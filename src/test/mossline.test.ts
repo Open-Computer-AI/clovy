@@ -1206,11 +1206,15 @@ describe("Mossline", () => {
     expect(inbox.querySelector('[data-shape="blob"]')).toHaveStyle({ color: "rgb(0, 0, 0)" });
     fireEvent.click(screen.getAllByRole("button", { name: "Grok Bot" })[0]);
     expect(screen.getByText("Working")).toBeVisible();
+    const firstAvatar = document.querySelector('.mossline-agent-header [data-shape="blob"]');
+    expect(firstAvatar).toBeInTheDocument();
     fireEvent.change(screen.getByRole("textbox", { name: "Message Grok Bot" }), {
       target: { value: "Main draft" },
     });
     fireEvent.click(screen.getAllByRole("button", { name: "Research Bot" })[0]);
     expect(screen.getByRole("textbox", { name: "Message Research Bot" })).toHaveValue("");
+    expect(firstAvatar).not.toBeInTheDocument();
+    expect(document.querySelector('.mossline-agent-header [data-shape="hex"]')).toBeInTheDocument();
     expect(screen.queryByText("Idle")).toBeNull();
     await act(async () =>
       pushUpdate(

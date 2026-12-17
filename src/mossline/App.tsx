@@ -247,7 +247,10 @@ function Avatar({
   const profile = grok?.profile;
   if (isGrok(id) && profile?.shape && profile.color) {
     return (
+      // The renderer cannot morph every pair of shapes. Start a fresh
+      // controller when switching shapes, but keep activity updates live.
       <GrokAvatar
+        key={profile.shape}
         shape={profile.shape}
         color={profile.color}
         activity={grok?.activity}
