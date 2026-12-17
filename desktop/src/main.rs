@@ -1092,25 +1092,46 @@ fn open_outside(url: Url) -> NewWindowResponse<tauri::Wry> {
 
 /// WebKitGTK settings Clovy sets before its first webview, unless the person set them.
 ///
-/// WebKitGTK's DMA-BUF renderer holds the first paint for about four seconds where GPU
-/// buffers cannot be shared (software GL, many VMs, some NVIDIA drivers), and is the
-/// usual cause of blank or crashing WebKitGTK windows there. Without it WebKitGTK hands
-/// frames to the window through shared memory; measured on a VM, first paint went from
-/// 5.6 s to 1.2 s. Anyone who sets the variable themself keeps their own value.
+/// Without a GPU (software GL, VMs without a virtual GPU) WebKitGTK's DMA-BUF renderer holds the first
+/// paint for about four seconds; skipping it took a VM's first paint from 5.6 s to 1.2 s.
+/// With a GPU the same switch costs far more: WebKitGTK stops compositing, so every
+/// frame is painted on the CPU and typing lags (issue 41, Clovy 0.2.11). So the switch
+/// is only set where there is no GPU to lose. Anyone who sets it themself keeps theirs.
 #[cfg(any(target_os = "linux", test))]
 fn webkit_settings(
     get: impl Fn(&str) -> Option<std::ffi::OsString>,
+    has_gpu: bool,
 ) -> Vec<(&'static str, &'static str)> {
     [("WEBKIT_DISABLE_DMABUF_RENDERER", "1")]
         .into_iter()
-        .filter(|(name, _)| get(name).is_none())
+        .filter(|(name, _)| !has_gpu && get(name).is_none())
         .collect()
+}
+
+/// Whether `dri` (normally /dev/dri) holds a GPU render node this user can open, which
+/// WebKitGTK's GPU renderer draws through. A display card alone, or a node outside the
+/// user's reach (not in the render group), cannot render for it.
+#[cfg(any(target_os = "linux", test))]
+fn has_render_node(dri: &std::path::Path) -> bool {
+    std::fs::read_dir(dri).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_name().to_string_lossy().starts_with("renderD")
+                && std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(entry.path())
+                    .is_ok()
+        })
+    })
 }
 
 fn main() {
     // Before any thread or webview starts: set_var is only sound while single-threaded.
     #[cfg(target_os = "linux")]
-    for (name, value) in webkit_settings(|name| std::env::var_os(name)) {
+    for (name, value) in webkit_settings(
+        |name| std::env::var_os(name),
+        has_render_node(std::path::Path::new("/dev/dri")),
+    ) {
         std::env::set_var(name, value);
     }
     // The core's own log, which a bug report reads, and every panic in it.
@@ -1223,16 +1244,51 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{error_text, json_string, json_text, packaged_dist, reply_body, webkit_settings};
+    use super::{
+        error_text, has_render_node, json_string, json_text, packaged_dist, reply_body,
+        webkit_settings,
+    };
 
     #[test]
-    fn linux_webviews_skip_the_gpu_buffer_renderer_unless_the_person_chose() {
+    fn linux_webviews_skip_the_gpu_buffer_renderer_only_without_a_gpu() {
+        // No GPU: the GPU buffer renderer only stalls the first paint, so skip it.
         assert_eq!(
-            webkit_settings(|_| None),
+            webkit_settings(|_| None, false),
             vec![("WEBKIT_DISABLE_DMABUF_RENDERER", "1")]
         );
+        // A GPU: keep WebKitGTK's own renderer, which composites on the GPU.
+        assert!(webkit_settings(|_| None, true).is_empty());
+        // The person's own choice wins either way.
         let chosen = |name: &str| (name == "WEBKIT_DISABLE_DMABUF_RENDERER").then(|| "0".into());
-        assert!(webkit_settings(chosen).is_empty());
+        assert!(webkit_settings(chosen, false).is_empty());
+    }
+
+    #[test]
+    fn a_gpu_is_a_render_node_under_dri() {
+        let dri =
+            std::env::temp_dir().join(format!("clovy-dri-{}", crate::dot::accounts::random_hex(8)));
+        assert!(!has_render_node(&dri), "no folder: no GPU");
+        std::fs::create_dir_all(&dri).unwrap();
+        std::fs::write(dri.join("card0"), b"").unwrap();
+        assert!(
+            !has_render_node(&dri),
+            "a display card alone cannot render for WebKit"
+        );
+        let node = dri.join("renderD128");
+        std::fs::write(&node, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Outside the render group: the node is listed but cannot be opened.
+            std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(
+                !has_render_node(&dri),
+                "a node this user cannot open is no GPU"
+            );
+            std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(has_render_node(&dri));
+        std::fs::remove_dir_all(&dri).unwrap();
     }
 
     #[test]
