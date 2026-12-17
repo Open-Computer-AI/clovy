@@ -37,6 +37,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createDrafts, type Drafts, useDraft } from "./drafts";
 import { handleSidebarResizeStart } from "../app/sidebar-resize";
 import { AgentThinking } from "../components/agent/AgentThinking";
 import { AgentChatTurnRow } from "../components/agent/chat-turns/AgentChatTurnRow";
@@ -347,11 +348,18 @@ function formatMiB(bytes: number) {
   return Number((bytes / (1024 * 1024)).toFixed(1));
 }
 
+function DraftIndicator({ drafts, draftKey }: { drafts: Drafts; draftKey: string }) {
+  const value = useDraft(drafts, draftKey);
+  return value.trim() ? (
+    <span className="mossline-draft-dot" title="Unsent draft" aria-hidden="true" />
+  ) : null;
+}
+
 function Composer({
   agentId,
   name,
-  value,
-  setValue,
+  drafts,
+  draftKey,
   submit,
   blocked,
   notice,
@@ -367,8 +375,8 @@ function Composer({
 }: {
   agentId: string;
   name: string;
-  value: string;
-  setValue: (text: string) => void;
+  drafts: Drafts;
+  draftKey: string;
   submit: (event: FormEvent) => void;
   blocked: boolean;
   notice?: string;
@@ -382,6 +390,8 @@ function Composer({
   voiceStatus?: VoiceStatus;
   cancelSending?: () => void;
 }) {
+  const value = useDraft(drafts, draftKey);
+  const setValue = useCallback((text: string) => drafts.write(draftKey, text), [drafts, draftKey]);
   const field = useRef<HTMLTextAreaElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
@@ -1692,7 +1702,9 @@ export function Mossline() {
   const renameCancelled = useRef(false);
   const closeRowMenu = useCallback(() => setRowMenu(null), []);
   useDismiss(null, rowMenu !== null, closeRowMenu, { pointerEvent: "click" });
-  const [drafts, setDrafts] = useState(() => localValue<Record<string, string>>("drafts", {}));
+  const [drafts] = useState(() =>
+    createDrafts(localValue("drafts", {}), (values) => saveValue("drafts", values)),
+  );
   const [attachments, setAttachments] = useState<Partial<Record<string, File>>>({});
   const [linked, setLinked] = useState<AgentId[]>(() => localValue("sampleLinked", []));
   const [sampleUnread, setSampleUnread] = useState<AgentId[]>(["fo", "dot"]);
@@ -1789,14 +1801,6 @@ export function Mossline() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [shortcutsOpen]);
-
-  function draft(value: string, key = draftKey) {
-    setDrafts((current) => {
-      const next = { ...current, [key]: value };
-      saveValue("drafts", next);
-      return next;
-    });
-  }
 
   function open(id: AgentId, focusDraft = false) {
     // With your Fo account, Fo is one row whose chats live in its tabs.
@@ -1949,22 +1953,17 @@ export function Mossline() {
   async function submit(event: FormEvent) {
     event.preventDefault();
     const key = draftKey;
-    const original = drafts[key] ?? "";
+    const original = drafts.read(key);
     const message = original.trim();
     const file = attachments[key];
     if ((!message && !file) || blocked) return;
-    draft("", key);
+    drafts.write(key, "");
     if (file) setAttachments((current) => ({ ...current, [key]: undefined }));
     if (!(await inbox.send(active, message, file))) {
       if (file) {
         setAttachments((current) => (current[key] ? current : { ...current, [key]: file }));
       }
-      setDrafts((current) => {
-        if (current[key]) return current;
-        const next = { ...current, [key]: original };
-        saveValue("drafts", next);
-        return next;
-      });
+      if (!drafts.read(key)) drafts.write(key, original);
     }
   }
 
@@ -2474,9 +2473,7 @@ export function Mossline() {
           {label}
           {account && <span className="mossline-nav-detail"> {account}</span>}
         </span>
-        {view !== id && Boolean(drafts[`${inbox.mode}:${id}`]?.trim()) && (
-          <span className="mossline-draft-dot" title="Unsent draft" aria-hidden="true" />
-        )}
+        {view !== id && <DraftIndicator drafts={drafts} draftKey={`${inbox.mode}:${id}`} />}
         {hasUnread ? (
           <>
             <UnreadCount count={unread} />
@@ -3096,8 +3093,8 @@ export function Mossline() {
                     key={`slack-composer:${slack.selected ?? ""}`}
                     agentId="instinct"
                     name="Instinct on Slack"
-                    value={slack.value}
-                    setValue={slack.setDraft}
+                    drafts={slack.drafts}
+                    draftKey={slack.selected ?? ""}
                     submit={(event) => {
                       event.preventDefault();
                       void slack.send();
@@ -3382,8 +3379,8 @@ export function Mossline() {
                 key={draftKey}
                 agentId={active}
                 name={name}
-                value={drafts[draftKey] || ""}
-                setValue={draft}
+                drafts={drafts}
+                draftKey={draftKey}
                 submit={submit}
                 blocked={blocked}
                 placeholder={placeholder}

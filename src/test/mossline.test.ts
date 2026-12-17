@@ -195,7 +195,8 @@ describe("Mossline", () => {
     vi.setSystemTime(new Date(Number(root) * 1000));
     const native = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("isTauri", true);
-    vi.stubGlobal("__TAURI_INTERNALS__", { invoke: native });
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke: native, transformCallback: vi.fn(() => 1) });
+    vi.stubGlobal("__TAURI_EVENT_PLUGIN_INTERNALS__", { unregisterListener: vi.fn() });
     const parent = { id: root, text: "Plan the pilot", self: true, replies: 2, lastReply: root };
     const standalone = {
       id: "1796109099.846839",
@@ -271,6 +272,9 @@ describe("Mossline", () => {
     expect(screen.getByText(reply.text)).toBeVisible();
     expect(screen.getAllByText(confirmation.text)).toHaveLength(1);
     expect(native).toHaveBeenCalledWith("close_slack_composer", {}, undefined);
+    // Let the native listener promises unsubscribe before the Tauri stubs go away.
+    cleanup();
+    await Promise.resolve();
   });
 
   it("shows the original Clovy bubble immediately and renders replies as Markdown in the agent thread", async () => {
@@ -863,6 +867,59 @@ describe("Mossline", () => {
     const animation = screen.getByRole("switch", { name: "Reply animation" });
     fireEvent.click(animation);
     expect(animation).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("persists each edit without rendering the shell and clears an immediate send", async () => {
+    render(createElement(Mossline));
+    const field = screen.getByRole("textbox", { name: "Message Instinct" });
+    const listener = vi.spyOn(window, "addEventListener");
+    try {
+      for (const value of ["a", "ab", "abc"]) {
+        fireEvent.change(field, { target: { value } });
+        expect(field).toHaveValue(value);
+        expect(JSON.parse(localStorage.getItem("mossline:drafts") ?? "{}")["sample:instinct"]).toBe(
+          value,
+        );
+      }
+      expect(listener.mock.calls.filter(([type]) => type === "keydown")).toHaveLength(0);
+    } finally {
+      listener.mockRestore();
+    }
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    });
+    expect(field).toHaveValue("");
+    expect(JSON.parse(localStorage.getItem("mossline:drafts") ?? "{}")["sample:instinct"]).toBe("");
+    expect(screen.getByText("abc", { selector: ".agent-user-turn p" })).toBeVisible();
+  });
+
+  it.each([
+    "",
+    "newer draft",
+  ])("restores failed sends without overwriting edits (%s)", async (next) => {
+    localStorage.removeItem("mossline:mode");
+    let finish!: (response: Response) => void;
+    const response = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, request?: RequestInit) => {
+        if (path === "/api/status")
+          return Response.json({ statuses: { instinct: { label: "Connected", ready: true } } });
+        if (path === "/api/messages/instinct")
+          return request?.method === "POST" ? response : Response.json([]);
+        return Response.json({});
+      }),
+    );
+    render(createElement(Mossline));
+    const field = await screen.findByPlaceholderText("Message Instinct…");
+    fireEvent.change(field, { target: { value: "original" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(field).toHaveValue("");
+    if (next) fireEvent.change(field, { target: { value: next } });
+    await act(async () => finish(Response.json({ error: "offline" }, { status: 500 })));
+    expect(field).toHaveValue(next || "original");
   });
 
   it("keeps a sample draft with its intended agent and hands off from wait to reply", async () => {
