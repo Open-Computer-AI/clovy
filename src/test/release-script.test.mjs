@@ -157,6 +157,23 @@ describe("pnpm release", () => {
     }
   });
 
+  it("never disables WebKitGTK GPU compositing in the packaging layer", () => {
+    // Issue 41: setting WEBKIT_DISABLE_DMABUF_RENDERER=1 for every Linux user
+    // (as 0.2.11 did from the app) stops WebKitGTK compositing on GPU machines,
+    // so typing lags everywhere. The app now sets it only where /dev/dri has no
+    // usable render node; packaging must not re-impose it (or the stronger
+    // WEBKIT_DISABLE_COMPOSITING_MODE) on the AppImage or .deb.
+    for (const file of [
+      "scripts/package-linux-docker.mjs",
+      "scripts/package-desktop.mjs",
+      ".github/workflows/release-desktop.yml",
+    ]) {
+      const source = readFileSync(file, "utf8");
+      expect(source).not.toContain("WEBKIT_DISABLE_DMABUF_RENDERER");
+      expect(source).not.toContain("WEBKIT_DISABLE_COMPOSITING_MODE");
+    }
+  });
+
   it("fails a build whose bundle still holds Python or Agent Hub", () => {
     const mac = readFileSync("scripts/package-desktop.mjs", "utf8");
     const check = mac.indexOf("bundleLeftovers(");

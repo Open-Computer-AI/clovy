@@ -1125,12 +1125,22 @@ fn has_render_node(dri: &std::path::Path) -> bool {
     })
 }
 
+/// The settings [`webkit_settings`] picks for the machine at `dri`: the process's own
+/// environment, and whether that machine has a GPU render node this user can open.
+#[cfg(any(target_os = "linux", test))]
+fn webkit_settings_for_dri(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+    dri: &std::path::Path,
+) -> Vec<(&'static str, &'static str)> {
+    webkit_settings(get, has_render_node(dri))
+}
+
 fn main() {
     // Before any thread or webview starts: set_var is only sound while single-threaded.
     #[cfg(target_os = "linux")]
-    for (name, value) in webkit_settings(
+    for (name, value) in webkit_settings_for_dri(
         |name| std::env::var_os(name),
-        has_render_node(std::path::Path::new("/dev/dri")),
+        std::path::Path::new("/dev/dri"),
     ) {
         std::env::set_var(name, value);
     }
@@ -1246,7 +1256,7 @@ fn main() {
 mod tests {
     use super::{
         error_text, has_render_node, json_string, json_text, packaged_dist, reply_body,
-        webkit_settings,
+        webkit_settings, webkit_settings_for_dri,
     };
 
     #[test]
@@ -1261,6 +1271,30 @@ mod tests {
         // The person's own choice wins either way.
         let chosen = |name: &str| (name == "WEBKIT_DISABLE_DMABUF_RENDERER").then(|| "0".into());
         assert!(webkit_settings(chosen, false).is_empty());
+    }
+
+    #[test]
+    fn a_machine_with_an_openable_render_node_keeps_gpu_compositing() {
+        // The policy main() applies, end to end: the /dev/dri contents decide
+        // whether the DMABUF renderer (and with it GPU compositing) stays on.
+        let dri =
+            std::env::temp_dir().join(format!("clovy-dri-{}", crate::dot::accounts::random_hex(8)));
+        std::fs::create_dir_all(&dri).unwrap();
+        // No render node at all: skip the GPU buffer renderer.
+        assert_eq!(
+            webkit_settings_for_dri(|_| None, &dri),
+            vec![("WEBKIT_DISABLE_DMABUF_RENDERER", "1")]
+        );
+        // An openable render node: keep WebKitGTK's own renderer, or typing
+        // lags on every field (issue 41).
+        std::fs::write(dri.join("renderD128"), b"").unwrap();
+        assert!(webkit_settings_for_dri(|_| None, &dri).is_empty());
+        // The person's own setting still wins where there is no GPU.
+        let chosen = |name: &str| (name == "WEBKIT_DISABLE_DMABUF_RENDERER").then(|| "0".into());
+        let empty = dri.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        assert!(webkit_settings_for_dri(chosen, &empty).is_empty());
+        std::fs::remove_dir_all(&dri).unwrap();
     }
 
     #[test]
