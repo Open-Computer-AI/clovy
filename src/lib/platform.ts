@@ -77,6 +77,11 @@ export function signInHome() {
   return isMacLikePlatform() ? "your Mac's Keychain" : "a private file on this computer";
 }
 
+export function isLinuxPlatform() {
+  const platform = platformString();
+  return /Linux/i.test(platform) && !/Android/i.test(platform);
+}
+
 export function isWindowsPlatform() {
   return /Windows|Win32|Win64/i.test(platformString());
 }

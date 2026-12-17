@@ -1,6 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { pretendPlatform } from "./pretend-platform";
+import { isLinuxPlatform } from "../lib/platform";
 import { Mossline } from "../mossline/App";
 import { ErrorBoundary } from "../mossline/ErrorBoundary";
 import { GrokAvatar } from "../mossline/GrokAvatar";
@@ -1137,7 +1139,21 @@ describe("Mossline", () => {
     expect(screen.getByText("Grok history")).toBeVisible();
   });
 
+  it.each([
+    "Linux x86_64",
+    "MacIntel",
+    "Win32",
+  ] as const)("identifies the Linux renderer on %s", (platform) => {
+    const restore = pretendPlatform(platform);
+    try {
+      expect(isLinuxPlatform()).toBe(platform === "Linux x86_64");
+    } finally {
+      restore();
+    }
+  });
+
   it("keeps Grok avatars, activity, drafts, and messages separate by bot", async () => {
+    localStorage.setItem("mossline:sidebarFolds", JSON.stringify({ grok: true }));
     localStorage.removeItem("mossline:mode");
     const research = "grok-3f0ac3f5-5ff8-4b46-8f81-0f79545d3ef9";
     const ready = { label: "Connected", ready: true, feed: true };
@@ -1183,6 +1199,10 @@ describe("Mossline", () => {
       ),
     );
     const inbox = screen.getByRole("navigation", { name: "Inbox" });
+    const faces = inbox.querySelector(".mossline-family-faces");
+    expect(faces?.querySelector('[data-shape="blob"]')).toHaveAttribute("data-animate");
+    expect(faces?.querySelector('[data-shape="hex"]')).not.toHaveAttribute("data-animate");
+    fireEvent.click(within(inbox).getByRole("button", { name: /^Grok 2/ }));
     expect(inbox.querySelector('[data-shape="blob"]')).toHaveStyle({ color: "rgb(0, 0, 0)" });
     fireEvent.click(screen.getAllByRole("button", { name: "Grok Bot" })[0]);
     expect(screen.getByText("Working")).toBeVisible();

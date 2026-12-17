@@ -66,7 +66,12 @@ import { HoverTip } from "../components/ui/HoverTip";
 import { Spinner } from "../components/ui/Spinner";
 import type { AgentChatTurn } from "../lib/agent-chat-runtime";
 import { clovyHomeDayKey, clovyHomeDayLabel } from "../lib/clovy-home";
-import { isMacLikePlatform, isPrimaryShortcut, primaryShortcutLabel } from "../lib/platform";
+import {
+  isLinuxPlatform,
+  isMacLikePlatform,
+  isPrimaryShortcut,
+  primaryShortcutLabel,
+} from "../lib/platform";
 import { useDismiss } from "../lib/use-dismiss";
 import { useScrollFade } from "../lib/use-scroll-fade";
 import {
@@ -2550,6 +2555,7 @@ export function Mossline() {
   return (
     <div
       className="app-shell mossline-shell"
+      data-webkitgtk={(isTauri() && isLinuxPlatform()) || undefined}
       data-native-titlebar={nativeTitlebar || undefined}
       data-pane={narrowChat ? "detail" : "rail"}
       data-sidebar={sidebarCollapsed ? "collapsed" : "expanded"}
@@ -2666,7 +2672,7 @@ export function Mossline() {
                       dot={usingLive ? inbox.connections[id]?.dotProfile : undefined}
                       dotTyping={isDot(id) ? inbox.dotTyping[id] : undefined}
                       grok={grok[id]}
-                      animate={showOrb}
+                      animate={showOrb && activityOf(id) !== "idle"}
                     />
                   </span>
                 ))}
