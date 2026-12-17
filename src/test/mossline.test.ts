@@ -869,6 +869,36 @@ describe("Mossline", () => {
     expect(animation).toHaveAttribute("aria-checked", "false");
   });
 
+  it("leaves a fitted row alone, then grows and shrinks when the draft wraps", () => {
+    render(createElement(Mossline));
+    const input = screen.getByRole("textbox", { name: "Message Instinct" });
+    const box = input.closest(".mossline-compose-box");
+    input.style.minHeight = "32px";
+    let height = 32;
+    Object.defineProperties(input, {
+      clientHeight: { get: () => 32 },
+      scrollHeight: { get: () => height },
+    });
+    const changes = new MutationObserver(() => {});
+    changes.observe(input, { attributes: true, attributeFilter: ["style"] });
+    fireEvent.change(input, { target: { value: "fits" } });
+    expect(changes.takeRecords()).toHaveLength(0);
+    changes.disconnect();
+    height = 64;
+    fireEvent.change(input, { target: { value: "first\nsecond" } });
+    expect(box).toHaveAttribute("data-multiline");
+    expect(input.style.height).toBe("64px");
+    if (!box) throw new Error("Missing composer box");
+    changes.observe(box, { attributes: true, attributeFilter: ["data-multiline"] });
+    fireEvent.change(input, { target: { value: "first\nsecond!" } });
+    expect(changes.takeRecords()).toHaveLength(0);
+    changes.disconnect();
+    height = 32;
+    fireEvent.change(input, { target: { value: "first" } });
+    expect(box).not.toHaveAttribute("data-multiline");
+    expect(input.style.height).toBe("32px");
+  });
+
   it("persists each edit without rendering the shell and clears an immediate send", async () => {
     render(createElement(Mossline));
     const field = screen.getByRole("textbox", { name: "Message Instinct" });

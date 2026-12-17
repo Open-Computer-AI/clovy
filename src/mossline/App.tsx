@@ -458,10 +458,7 @@ function Composer({
     const input = field.current;
     const frame = box.current;
     if (!input || !frame) return;
-    // Use the compact width to decide whether to wrap. Measuring the expanded
-    // width would let the controls jump between rows near the wrap point.
-    frame.removeAttribute("data-multiline");
-    input.style.height = "auto";
+    const expanded = frame.hasAttribute("data-multiline");
     const style = getComputedStyle(input);
     const padding =
       (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0);
@@ -471,10 +468,20 @@ function Composer({
         (Number.parseFloat(style.lineHeight) || 20) + padding,
       ),
     );
-    frame.toggleAttribute("data-multiline", input.scrollHeight > singleLine + 1);
-    const clamped = Math.min(input.scrollHeight, COMPOSER_MAX_HEIGHT);
+    // A fitted row needs no style writes until it overflows. An expanded
+    // draft can shrink, so measure its natural height before deciding.
+    if (!expanded && input.clientHeight === singleLine && input.scrollHeight <= singleLine) return;
+    input.style.height = "auto";
+    // If it still wraps at full width, it cannot fit beside the controls.
+    // Otherwise check the compact width to avoid oscillating near the break.
+    if (expanded && input.scrollHeight <= singleLine + 1) frame.removeAttribute("data-multiline");
+    if (!frame.hasAttribute("data-multiline") && input.scrollHeight > singleLine + 1) {
+      frame.setAttribute("data-multiline", "");
+    }
+    const contentHeight = input.scrollHeight;
+    const clamped = Math.min(contentHeight, COMPOSER_MAX_HEIGHT);
     input.style.height = `${clamped}px`;
-    input.style.overflowY = input.scrollHeight > COMPOSER_MAX_HEIGHT ? "auto" : "hidden";
+    input.style.overflowY = contentHeight > COMPOSER_MAX_HEIGHT ? "auto" : "hidden";
   }, []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: Measure the DOM after React updates the draft.
   useLayoutEffect(() => {
