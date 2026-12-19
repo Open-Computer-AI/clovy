@@ -67,6 +67,7 @@ async function main() {
         "resources/dist": "dist",
       },
       linux: {
+        appimage: { bundleMediaFramework: true },
         deb: { depends: ["xdg-utils"] },
       },
     },
@@ -78,7 +79,7 @@ async function main() {
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \\
     ca-certificates curl git xz-utils build-essential pkg-config file patchelf \\
-    libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \\
+    gstreamer1.0-plugins-base gstreamer1.0-plugins-good libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \\
     librsvg2-dev libssl-dev libxdo-dev libsoup-3.0-dev \\
     && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL "https://nodejs.org/dist/v22.22.0/node-v22.22.0-linux-${nodeArch}.tar.xz" \\
@@ -127,7 +128,7 @@ WORKDIR /work
     "if ! tauri build --config /work/tauri.conf.json --bundles appimage; then",
     "  TOOLS=/tmp/target/release/bundle/appimage/tools",
     '  for f in "$TOOLS"/*.AppImage; do dd if=/dev/zero of="$f" bs=1 count=3 seek=8 conv=notrunc 2>/dev/null || true; done',
-    `  LDAI_OUTPUT="/out/Clovy_${baseConfig.version}_${appImageArch}.AppImage" "$TOOLS"/linuxdeploy-[0-9a-f]*-*.AppImage --appimage-extract-and-run --verbosity 1 --appdir /tmp/target/release/bundle/appimage/Clovy.AppDir --plugin gtk --output appimage`,
+    `  LDAI_OUTPUT="/out/Clovy_${baseConfig.version}_${appImageArch}.AppImage" "$TOOLS"/linuxdeploy-[0-9a-f]*-*.AppImage --appimage-extract-and-run --verbosity 1 --appdir /tmp/target/release/bundle/appimage/Clovy.AppDir --plugin gtk --plugin gstreamer --output appimage`,
     "else",
     "  cp -a /tmp/target/release/bundle/appimage/*.AppImage /out/",
     "fi",

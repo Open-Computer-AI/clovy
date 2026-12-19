@@ -30,6 +30,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
             libwebkit2gtk-4.1-dev \
             build-essential \
             curl \
@@ -59,6 +61,19 @@ jobs:
 
       - name: Build Clovy package
         run: node scripts/package-desktop.mjs --bundles ${{ matrix.bundles }}
+
+      - name: Verify AppImage audio plugins
+        if: runner.os == 'Linux'
+        run: |
+          image=("$PWD"/.mossline/release/appimage/*.AppImage)
+          cd "$(mktemp -d)"
+          "${image[0]}" --appimage-extract > /dev/null
+          cd squashfs-root
+          test -x usr/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner
+          grep -q linuxdeploy-plugin-gstreamer AppRun
+          for plugin in app autodetect playback pulseaudio wavparse; do
+            test -s "usr/lib/gstreamer-1.0/libgst$plugin.so"
+          done
 
       - name: Upload installers
         uses: actions/upload-artifact@v4

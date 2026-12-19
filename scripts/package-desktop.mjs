@@ -214,6 +214,7 @@ async function main() {
         entitlements: "entitlements.plist",
       },
       linux: {
+        appimage: { bundleMediaFramework: true },
         deb: {
           depends: ["xdg-utils"],
         },

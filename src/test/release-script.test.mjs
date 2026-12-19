@@ -157,6 +157,18 @@ describe("pnpm release", () => {
     }
   });
 
+  it("bundles GStreamer for native and Docker AppImages, including the fallback", () => {
+    const docker = readFileSync("scripts/package-linux-docker.mjs", "utf8");
+    for (const source of [docker, readFileSync("scripts/package-desktop.mjs", "utf8")]) {
+      expect(source).toMatch(/appimage:\s*\{\s*bundleMediaFramework: true/);
+    }
+    expect(docker).toContain("--plugin gtk --plugin gstreamer --output appimage");
+    for (const source of [docker, readFileSync(".github/workflows/release-desktop.yml", "utf8")]) {
+      expect(source).toContain("gstreamer1.0-plugins-base");
+      expect(source).toContain("gstreamer1.0-plugins-good");
+    }
+  });
+
   it("never disables WebKitGTK GPU compositing in the packaging layer", () => {
     // Issue 41: setting WEBKIT_DISABLE_DMABUF_RENDERER=1 for every Linux user
     // (as 0.2.11 did from the app) stops WebKitGTK compositing on GPU machines,
