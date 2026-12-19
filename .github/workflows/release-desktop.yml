@@ -23,13 +23,17 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Linux WebKitGTK / Tauri build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-nice \
             libwebkit2gtk-4.1-dev \
             build-essential \
             curl \
@@ -43,16 +47,16 @@ jobs:
             rpm
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: pnpm
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile --filter clovy --ignore-scripts
@@ -60,8 +64,21 @@ jobs:
       - name: Build Clovy package
         run: node scripts/package-desktop.mjs --bundles ${{ matrix.bundles }}
 
+      - name: Verify AppImage audio plugins
+        if: runner.os == 'Linux'
+        run: |
+          image=("$PWD"/.mossline/release/appimage/*.AppImage)
+          cd "$(mktemp -d)"
+          "${image[0]}" --appimage-extract > /dev/null
+          cd squashfs-root
+          test -x usr/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner
+          grep -q linuxdeploy-plugin-gstreamer AppRun
+          for plugin in app autodetect playback pulseaudio wavparse webrtc nice dtls srtp opus rtpmanager; do
+            test -s "usr/lib/gstreamer-1.0/libgst$plugin.so"
+          done
+
       - name: Upload installers
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.artifact }}
           path: |

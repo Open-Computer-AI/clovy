@@ -1,6 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { pretendPlatform } from "./pretend-platform";
+import { isLinuxPlatform } from "../lib/platform";
 import { Mossline } from "../mossline/App";
 import { ErrorBoundary } from "../mossline/ErrorBoundary";
 import { GrokAvatar } from "../mossline/GrokAvatar";
@@ -13,8 +15,10 @@ import {
   slackTimeBreak,
 } from "../mossline/slackFormat";
 import {
+  indexThread,
   matchesAgent,
   responses,
+  threadMatchesNeedle,
   sampleThreads,
   sidebarLayout,
   unreadCount,
@@ -193,7 +197,8 @@ describe("Mossline", () => {
     vi.setSystemTime(new Date(Number(root) * 1000));
     const native = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("isTauri", true);
-    vi.stubGlobal("__TAURI_INTERNALS__", { invoke: native });
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke: native, transformCallback: vi.fn(() => 1) });
+    vi.stubGlobal("__TAURI_EVENT_PLUGIN_INTERNALS__", { unregisterListener: vi.fn() });
     const parent = { id: root, text: "Plan the pilot", self: true, replies: 2, lastReply: root };
     const standalone = {
       id: "1796109099.846839",
@@ -269,6 +274,9 @@ describe("Mossline", () => {
     expect(screen.getByText(reply.text)).toBeVisible();
     expect(screen.getAllByText(confirmation.text)).toHaveLength(1);
     expect(native).toHaveBeenCalledWith("close_slack_composer", {}, undefined);
+    // Let the native listener promises unsubscribe before the Tauri stubs go away.
+    cleanup();
+    await Promise.resolve();
   });
 
   it("shows the original Clovy bubble immediately and renders replies as Markdown in the agent thread", async () => {
@@ -863,6 +871,89 @@ describe("Mossline", () => {
     expect(animation).toHaveAttribute("aria-checked", "false");
   });
 
+  it("leaves a fitted row alone, then grows and shrinks when the draft wraps", () => {
+    render(createElement(Mossline));
+    const input = screen.getByRole("textbox", { name: "Message Instinct" });
+    const box = input.closest(".mossline-compose-box");
+    input.style.minHeight = "32px";
+    let height = 32;
+    Object.defineProperties(input, {
+      clientHeight: { get: () => 32 },
+      scrollHeight: { get: () => height },
+    });
+    const changes = new MutationObserver(() => {});
+    changes.observe(input, { attributes: true, attributeFilter: ["style"] });
+    fireEvent.change(input, { target: { value: "fits" } });
+    expect(changes.takeRecords()).toHaveLength(0);
+    changes.disconnect();
+    height = 64;
+    fireEvent.change(input, { target: { value: "first\nsecond" } });
+    expect(box).toHaveAttribute("data-multiline");
+    expect(input.style.height).toBe("64px");
+    if (!box) throw new Error("Missing composer box");
+    changes.observe(box, { attributes: true, attributeFilter: ["data-multiline"] });
+    fireEvent.change(input, { target: { value: "first\nsecond!" } });
+    expect(changes.takeRecords()).toHaveLength(0);
+    changes.disconnect();
+    height = 32;
+    fireEvent.change(input, { target: { value: "first" } });
+    expect(box).not.toHaveAttribute("data-multiline");
+    expect(input.style.height).toBe("32px");
+  });
+
+  it("persists each edit without rendering the shell and clears an immediate send", async () => {
+    render(createElement(Mossline));
+    const field = screen.getByRole("textbox", { name: "Message Instinct" });
+    const listener = vi.spyOn(window, "addEventListener");
+    try {
+      for (const value of ["a", "ab", "abc"]) {
+        fireEvent.change(field, { target: { value } });
+        expect(field).toHaveValue(value);
+        expect(JSON.parse(localStorage.getItem("mossline:drafts") ?? "{}")["sample:instinct"]).toBe(
+          value,
+        );
+      }
+      expect(listener.mock.calls.filter(([type]) => type === "keydown")).toHaveLength(0);
+    } finally {
+      listener.mockRestore();
+    }
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    });
+    expect(field).toHaveValue("");
+    expect(JSON.parse(localStorage.getItem("mossline:drafts") ?? "{}")["sample:instinct"]).toBe("");
+    expect(screen.getByText("abc", { selector: ".agent-user-turn p" })).toBeVisible();
+  });
+
+  it.each([
+    "",
+    "newer draft",
+  ])("restores failed sends without overwriting edits (%s)", async (next) => {
+    localStorage.removeItem("mossline:mode");
+    let finish!: (response: Response) => void;
+    const response = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, request?: RequestInit) => {
+        if (path === "/api/status")
+          return Response.json({ statuses: { instinct: { label: "Connected", ready: true } } });
+        if (path === "/api/messages/instinct")
+          return request?.method === "POST" ? response : Response.json([]);
+        return Response.json({});
+      }),
+    );
+    render(createElement(Mossline));
+    const field = await screen.findByPlaceholderText("Message Instinct…");
+    fireEvent.change(field, { target: { value: "original" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(field).toHaveValue("");
+    if (next) fireEvent.change(field, { target: { value: next } });
+    await act(async () => finish(Response.json({ error: "offline" }, { status: 500 })));
+    expect(field).toHaveValue(next || "original");
+  });
+
   it("keeps a sample draft with its intended agent and hands off from wait to reply", async () => {
     localStorage.setItem("mossline:showOrb", "false");
     vi.useFakeTimers();
@@ -1048,7 +1139,21 @@ describe("Mossline", () => {
     expect(screen.getByText("Grok history")).toBeVisible();
   });
 
+  it.each([
+    "Linux x86_64",
+    "MacIntel",
+    "Win32",
+  ] as const)("identifies the Linux renderer on %s", (platform) => {
+    const restore = pretendPlatform(platform);
+    try {
+      expect(isLinuxPlatform()).toBe(platform === "Linux x86_64");
+    } finally {
+      restore();
+    }
+  });
+
   it("keeps Grok avatars, activity, drafts, and messages separate by bot", async () => {
+    localStorage.setItem("mossline:sidebarFolds", JSON.stringify({ grok: true }));
     localStorage.removeItem("mossline:mode");
     const research = "grok-3f0ac3f5-5ff8-4b46-8f81-0f79545d3ef9";
     const ready = { label: "Connected", ready: true, feed: true };
@@ -1094,14 +1199,22 @@ describe("Mossline", () => {
       ),
     );
     const inbox = screen.getByRole("navigation", { name: "Inbox" });
+    const faces = inbox.querySelector(".mossline-family-faces");
+    expect(faces?.querySelector('[data-shape="blob"]')).toHaveAttribute("data-animate");
+    expect(faces?.querySelector('[data-shape="hex"]')).not.toHaveAttribute("data-animate");
+    fireEvent.click(within(inbox).getByRole("button", { name: /^Grok 2/ }));
     expect(inbox.querySelector('[data-shape="blob"]')).toHaveStyle({ color: "rgb(0, 0, 0)" });
     fireEvent.click(screen.getAllByRole("button", { name: "Grok Bot" })[0]);
     expect(screen.getByText("Working")).toBeVisible();
+    const firstAvatar = document.querySelector('.mossline-agent-header [data-shape="blob"]');
+    expect(firstAvatar).toBeInTheDocument();
     fireEvent.change(screen.getByRole("textbox", { name: "Message Grok Bot" }), {
       target: { value: "Main draft" },
     });
     fireEvent.click(screen.getAllByRole("button", { name: "Research Bot" })[0]);
     expect(screen.getByRole("textbox", { name: "Message Research Bot" })).toHaveValue("");
+    expect(firstAvatar).not.toBeInTheDocument();
+    expect(document.querySelector('.mossline-agent-header [data-shape="hex"]')).toBeInTheDocument();
     expect(screen.queryByText("Idle")).toBeNull();
     await act(async () =>
       pushUpdate(
@@ -1202,6 +1315,37 @@ describe("Mossline", () => {
         { id: "theirs", text: "On it", self: false, reactions: [{ emoji: "👍", self: true }] },
       ]),
     ).toEqual(["sent 👀", "theirs"]);
+  });
+
+  it("indexes thread search text once and reuses it across queries", () => {
+    let reads = 0;
+    const entry = {
+      id: "a",
+      self: false,
+      displayText: "Shown text",
+      get text() {
+        reads += 1;
+        return "Raw Meeting Notes";
+      },
+    };
+    const indexed = indexThread([entry]);
+    const afterIndex = reads;
+    // Searching the index per keystroke must not re-read (and re-lowercase)
+    // the source messages: that re-read is what made Ctrl+K typing lag.
+    for (const needle of ["meeting", "raw", "notes", "absent", "shown"]) {
+      threadMatchesNeedle(indexed, needle);
+      indexed[0].messageLower.indexOf(needle);
+    }
+    expect(reads).toBe(afterIndex);
+    // The agent filter searches raw text; the Messages results search displayText.
+    expect(threadMatchesNeedle(indexed, "meeting")).toBe(true);
+    expect(threadMatchesNeedle(indexed, "shown")).toBe(false);
+    expect(indexed[0].messageText).toBe("Shown text");
+    expect(indexed[0].messageLower).toContain("shown");
+    // Approvals index for Messages but never for the agent filter.
+    const approval = indexThread([{ id: "p", approval: "Review the Draft" }]);
+    expect(approval[0].messageLower).toContain("draft");
+    expect(threadMatchesNeedle(approval, "draft")).toBe(false);
   });
 
   it("matches cached message text and changes orb motion at stable boundaries", () => {
@@ -1642,6 +1786,34 @@ describe("Clovy stability and UX upgrades", () => {
     expect(findInput).toBeVisible();
     fireEvent.keyDown(findInput, { key: "Escape" });
     expect(screen.queryByRole("searchbox", { name: "Find in thread" })).toBeNull();
+  });
+
+  it("echoes each palette character without re-rendering the shell behind it", () => {
+    render(createElement(Mossline));
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const palette = screen.getByRole("dialog", { name: "Search" });
+    const input = within(palette).getByRole("textbox", { name: "Search" }) as HTMLInputElement;
+    // The shell's global shortcut effect has no dependency array, so it tears
+    // down and re-adds its window keydown listener on every Mossline render.
+    // Typing in the palette must not re-render Mossline (its query lives in
+    // the prompt now), so no keydown listener churn may appear per character.
+    const addEventListener = vi.spyOn(window, "addEventListener");
+    try {
+      let typed = "";
+      for (const char of "launch") {
+        typed += char;
+        fireEvent.change(input, { target: { value: typed } });
+        expect(input.value).toBe(typed);
+      }
+      const keydownRegistrations = addEventListener.mock.calls.filter(
+        ([type]) => type === "keydown",
+      );
+      expect(keydownRegistrations).toHaveLength(0);
+    } finally {
+      addEventListener.mockRestore();
+    }
+    // Results still follow the final query, messages included.
+    expect(within(palette).getByRole("button", { name: /launch prep/i })).toBeVisible();
   });
 
   it("renders GrokAvatar with visible silver-white ink in dark mode instead of pitch black", async () => {

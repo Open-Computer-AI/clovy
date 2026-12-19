@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { applyBrandVar, BRAND_PRESETS } from "../lib/brand";
+import mosslineCss from "../mossline/mossline.css?raw";
 import appCss from "../styles/app.css?raw";
 import tokensCss from "../styles/tokens.css?raw";
 
@@ -20,6 +21,14 @@ function cssRuleFor(selector: string, css = appCss) {
 }
 
 describe("Home polish styles", () => {
+  it("keeps per-message shadow filters off the Linux WebKit thread", () => {
+    const bubble = cssRuleFor(
+      '.mossline-shell[data-webkitgtk] .agent-timeline[data-home="true"] .agent-user-turn',
+      mosslineCss,
+    );
+    expect(bubble).toContain("filter: none;");
+  });
+
   it("gives the Home thread room at the top edge", () => {
     const timeline = cssRuleFor('.agent-timeline[data-home="true"]');
 

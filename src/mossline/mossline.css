@@ -1049,6 +1049,12 @@ body {
   --scroll-fade-size: var(--sp-6);
   scrollbar-width: thin;
 }
+/* On WebKitGTK the per-message drop shadows can exhaust memory when
+   opening a long thread. Keep the bubble mask and the scroller fades. */
+.mossline-shell[data-webkitgtk] .agent-timeline[data-home="true"] .agent-user-turn {
+  filter: none;
+}
+
 .mossline-thread .agent-main {
   flex: 1 0 auto;
   margin: 0 0 calc(var(--mossline-composer-overlap) + var(--sp-2));

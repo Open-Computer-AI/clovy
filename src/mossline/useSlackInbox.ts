@@ -1,5 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createDrafts } from "./drafts";
 import { localValue, type Message, type Mode, saveValue } from "./model";
 import { slackMarkdown, slackPlain } from "./slackFormat";
 import { inboxRequest } from "./useInbox";
@@ -115,7 +116,7 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
   const [marks, setMarks] = useState<Record<string, Mark>>(() =>
     localValue("slackThreadMarks", {}),
   );
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [drafts] = useState(() => createDrafts());
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [loadingMoreThreads, setLoadingMoreThreads] = useState(false);
@@ -210,9 +211,7 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
         ) {
           clearTimeout(pending.timer);
           pendingSend.current = undefined;
-          setDrafts((previous) =>
-            previous[id] === pending.draft ? { ...previous, [id]: "" } : previous,
-          );
+          if (drafts.read(id) === pending.draft) drafts.write(id, "");
           setSendingThread(null);
           void invoke("close_slack_composer").catch(() => {});
         }
@@ -233,7 +232,7 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
         if (!signal?.aborted) fail(error);
       }
     },
-    [fail],
+    [drafts, fail],
   );
 
   useEffect(() => {
@@ -383,7 +382,6 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
     () => (raw ?? []).map((message) => ({ ...message, text: slackMarkdown(message.text) })),
     [raw],
   );
-  const value = selected ? (drafts[selected] ?? "") : "";
 
   const sending = Boolean(selected && sendingThread === selected);
 
@@ -395,7 +393,7 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
     select,
     thread,
     messages,
-    value,
+    drafts,
     error,
     loading,
     loadingMoreThreads,
@@ -458,9 +456,6 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
             });
           }
         : undefined,
-    setDraft(text: string) {
-      if (selected) setDrafts((previous) => ({ ...previous, [selected]: text }));
-    },
     async connect(credentials: { userToken: string; appToken: string; conversation: string }) {
       setError("");
       try {
@@ -480,6 +475,7 @@ export function useSlackInbox(mode: Mode, visible: boolean) {
       }
     },
     async send() {
+      const value = selected ? drafts.read(selected) : "";
       const text = value.trim();
       if (sample || !selected || !text || pendingSend.current) return;
       const id = selected;

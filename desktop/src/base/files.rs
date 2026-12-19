@@ -214,6 +214,11 @@ fn served(found: &Found, data: Vec<u8>, public: u16, session: &str) -> Reply {
         headers.insert(name, HeaderValue::from_static(value));
     }
     if index {
+        // The viewer iframe uses a different origin and must not inherit microphone access.
+        headers.insert(
+            "permissions-policy",
+            HeaderValue::from_static("microphone=(self), camera=(), display-capture=()"),
+        );
         if let Ok(csp) = HeaderValue::from_str(&index_csp(public)) {
             headers.insert("content-security-policy", csp);
         }
@@ -367,6 +372,10 @@ mod tests {
         let index = dist.answer("/", 4391, "tok").unwrap();
         assert_eq!(index.status(), 200);
         assert_eq!(header(&index, "cache-control"), "no-store");
+        assert_eq!(
+            header(&index, "permissions-policy"),
+            "microphone=(self), camera=(), display-capture=()"
+        );
         assert_eq!(
             header(&index, "content-security-policy"),
             "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; worker-src 'self' blob:; font-src 'self'; connect-src 'self' wss://api.x.ai; frame-src 'self' http://localhost:4391; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"

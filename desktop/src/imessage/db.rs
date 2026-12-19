@@ -1119,19 +1119,23 @@ mod tests {
 
     #[test]
     fn the_database_missing_never_reaches_sqlite() {
+        #[cfg(target_os = "macos")]
+        let expected = NOT_FOUND;
+        #[cfg(not(target_os = "macos"))]
+        let expected = ONLY_MACOS;
         let c = canny(|_| panic!("sqlite3 must not run"));
         fs::remove_file(&c.database).unwrap();
         let error = c.messages.history("fo").unwrap_err();
-        assert_eq!(error.message, NOT_FOUND);
+        assert_eq!(error.message, expected);
         assert!(!error.can_link && !error.needs_access);
-        assert_eq!(c.messages.check(&["fo"]).unwrap_err().message, NOT_FOUND);
+        assert_eq!(c.messages.check(&["fo"]).unwrap_err().message, expected);
         // A file where a folder should be is missing too.
         let beyond = Messages::new(
             c.run.clone(),
             c.dir.join("imessage.json/chat.db"),
             c.dir.join("x.json"),
         );
-        assert_eq!(beyond.history("fo").unwrap_err().message, NOT_FOUND);
+        assert_eq!(beyond.history("fo").unwrap_err().message, expected);
         let _ = fs::remove_dir_all(&c.dir);
     }
 
