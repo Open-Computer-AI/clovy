@@ -52,6 +52,10 @@ You only do this once per Mac. Updates from inside Clovy install without it. If 
 - **`.deb`:** `sudo apt install ./Clovy_<version>_amd64.deb` (or `arm64.deb`)
 - **`.AppImage`:** `chmod +x Clovy_<version>_amd64.AppImage && ./Clovy_<version>_amd64.AppImage`
 
+Clovy asks before using your microphone for a call or dictation. Choose **Cancel** to deny the request. Camera and screen capture are not requested by this permission dialog.
+
+WebRTC calls require a WebKitGTK 4.1 build with peer connections enabled, plus the GStreamer Opus, ICE, DTLS and SRTP plugins. The standard AppImage uses its bundled WebKitGTK. If that runtime lacks WebRTC, use the native package or the system WebKit AppImage on a compatible host. Installing plugins alone cannot enable peer connections in a WebKit build that omitted them.
+
 ---
 
 ## Run From Source
@@ -115,7 +119,15 @@ node scripts/package-linux-docker.mjs amd64
 node scripts/package-linux-docker.mjs arm64
 ```
 
-Outputs to `.mossline/release/linux-amd64/` and `.mossline/release/linux-arm64/`. Each build compiles the Rust shell natively for Linux; the packages depend only on `xdg-utils`.
+Outputs to `.mossline/release/linux-amd64/` and `.mossline/release/linux-arm64/`. The Debian package declares its desktop and GStreamer dependencies.
+
+To test against a WebRTC-enabled system WebKitGTK, build an optional AppImage from the same Debian package using `dpkg-deb` and `appimagetool`:
+
+```sh
+scripts/package-linux-system-webkit.sh .mossline/release/linux-amd64/*.deb Clovy-system-amd64.AppImage
+```
+
+This variant relies on the host's GTK, WebKitGTK, app indicator and GStreamer libraries. It is separate from the self-contained release AppImage.
 
 Automated cross-platform builds are also configured in [`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml).
 

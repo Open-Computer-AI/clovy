@@ -19,6 +19,8 @@ mod dot;
 mod fo;
 mod grok;
 mod imessage;
+#[cfg(target_os = "linux")]
+mod linux_media;
 mod slack;
 mod tray;
 
@@ -1176,6 +1178,10 @@ fn main() {
                 .find(|window| window.label == "main")
                 .cloned()
                 .ok_or("The Clovy window is missing from the config")?;
+            #[cfg(target_os = "linux")]
+            let media_origin = packaged_url
+                .clone()
+                .or_else(|| app.config().build.dev_url.clone());
             if let Some(url) = packaged_url {
                 config.url = WebviewUrl::External(url);
             }
@@ -1201,8 +1207,10 @@ fn main() {
             use_own_quit_item(app.handle())?;
             #[cfg(target_os = "macos")]
             enable_media_capture(&window);
-            #[cfg(not(target_os = "macos"))]
-            let _ = window;
+            #[cfg(target_os = "linux")]
+            if let Some(origin) = media_origin {
+                linux_media::install(&window, origin)?;
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

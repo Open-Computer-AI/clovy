@@ -32,6 +32,8 @@ jobs:
           sudo apt-get install -y \
             gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-nice \
             libwebkit2gtk-4.1-dev \
             build-essential \
             curl \
@@ -71,7 +73,7 @@ jobs:
           cd squashfs-root
           test -x usr/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner
           grep -q linuxdeploy-plugin-gstreamer AppRun
-          for plugin in app autodetect playback pulseaudio wavparse; do
+          for plugin in app autodetect playback pulseaudio wavparse webrtc nice dtls srtp opus rtpmanager; do
             test -s "usr/lib/gstreamer-1.0/libgst$plugin.so"
           done
 

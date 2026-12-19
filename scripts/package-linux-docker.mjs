@@ -68,7 +68,14 @@ async function main() {
       },
       linux: {
         appimage: { bundleMediaFramework: true },
-        deb: { depends: ["xdg-utils"] },
+        deb: {
+          depends: [
+            "xdg-utils",
+            "gstreamer1.0-plugins-good",
+            "gstreamer1.0-plugins-bad",
+            "gstreamer1.0-nice",
+          ],
+        },
       },
     },
   };
@@ -79,7 +86,8 @@ async function main() {
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \\
     ca-certificates curl git xz-utils build-essential pkg-config file patchelf \\
-    gstreamer1.0-plugins-base gstreamer1.0-plugins-good libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \\
+    gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-nice \\
+    libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \\
     librsvg2-dev libssl-dev libxdo-dev libsoup-3.0-dev \\
     && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL "https://nodejs.org/dist/v22.22.0/node-v22.22.0-linux-${nodeArch}.tar.xz" \\

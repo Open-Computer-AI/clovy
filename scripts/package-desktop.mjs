@@ -216,10 +216,20 @@ async function main() {
       linux: {
         appimage: { bundleMediaFramework: true },
         deb: {
-          depends: ["xdg-utils"],
+          depends: [
+            "xdg-utils",
+            "gstreamer1.0-plugins-good",
+            "gstreamer1.0-plugins-bad",
+            "gstreamer1.0-nice",
+          ],
         },
         rpm: {
-          depends: ["xdg-utils"],
+          depends: [
+            "xdg-utils",
+            "gstreamer1-plugins-good",
+            "gstreamer1-plugins-bad-free",
+            "libnice-gstreamer1",
+          ],
         },
       },
     },

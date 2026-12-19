@@ -166,6 +166,8 @@ describe("pnpm release", () => {
     for (const source of [docker, readFileSync(".github/workflows/release-desktop.yml", "utf8")]) {
       expect(source).toContain("gstreamer1.0-plugins-base");
       expect(source).toContain("gstreamer1.0-plugins-good");
+      expect(source).toContain("gstreamer1.0-plugins-bad");
+      expect(source).toContain("gstreamer1.0-nice");
     }
   });
 
